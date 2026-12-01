@@ -8,6 +8,10 @@ import (
 	"github.com/surebetter/api-gateway/internal/arbfilter"
 )
 
+// botMatchStates are the match_state values the Telegram bot takes ("" = all). arbfilter's only_interrupted is for the
+// bots' auto mode only (set on the app's Bots › Auto page), never the Telegram bot's preset.
+var botMatchStates = []string{"", "all", "hide_break", "hide_interrupted"}
+
 // PresetRef names the frontend filter preset the bot follows.
 type PresetRef struct {
 	ID   string `json:"id"`
@@ -64,8 +68,8 @@ func (c BotConfig) Validate() error {
 	default:
 		return fmt.Errorf("filter.live_state %q: want all, live or prematch", c.Filter.LiveState)
 	}
-	if !slices.Contains(arbfilter.MatchStateModes, c.Filter.MatchState) {
-		return fmt.Errorf("filter.match_state %q: want all, hide_break, hide_interrupted or only_interrupted", c.Filter.MatchState)
+	if !slices.Contains(botMatchStates, c.Filter.MatchState) {
+		return fmt.Errorf("filter.match_state %q: want all, hide_break or hide_interrupted", c.Filter.MatchState)
 	}
 	if c.Filter.ThreeLeg != "include" && c.Filter.ThreeLeg != "exclude" {
 		return fmt.Errorf("filter.three_leg %q: want include or exclude", c.Filter.ThreeLeg)

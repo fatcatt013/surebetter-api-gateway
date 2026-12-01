@@ -121,7 +121,8 @@ func Reject(a Arb, f Filter, nowMs int64) string {
 	return ""
 }
 
-// MatchStateModes are the values Filter.MatchState may be saved with ("" = all).
+// MatchStateModes are the values the auto mode's Filter.MatchState may be saved with ("" = all). only_interrupted is set
+// from the app's Bots › Auto page, never a preset; the Telegram bot takes the others only (telegram.BotConfig.Validate).
 var MatchStateModes = []string{"", "all", "hide_break", "hide_interrupted", "only_interrupted"}
 
 // isMatchState reports whether the arb's own state or any stake's is state (the alternatives are not read) — the

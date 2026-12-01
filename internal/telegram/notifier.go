@@ -168,6 +168,10 @@ func (n *Notifier) Load(ctx context.Context) error {
 		return fmt.Errorf("telegram config: %w", err)
 	}
 	cfg.Normalize()
+	if !slices.Contains(botMatchStates, cfg.Filter.MatchState) {
+		// only_interrupted, stored on 2026-12-01 before it became an auto-mode-only value: the bot reads it as all
+		cfg.Filter.MatchState = "all"
+	}
 	n.cfgMu.Lock()
 	n.cfg = cfg
 	n.cfgMu.Unlock()
