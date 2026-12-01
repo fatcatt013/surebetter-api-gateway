@@ -11,7 +11,7 @@ import (
 type BotAlertRow struct {
 	ID          string
 	UserID      int64
-	Kind        string // attention, window, agent or order
+	Kind        string // attention, window, agent, order or balance (migration 17)
 	Severity    string // attention, problem or info
 	AgentCodeID int64
 	WindowID    string
@@ -193,6 +193,17 @@ func (s *Service) SaveBotAlertSettings(userID int64, js string) error {
 func (s *Service) OpenBotLoginAlerts() ([]BotAlertRow, error) {
 	rows, err := s.db.Query(`SELECT ` + botAlertCols + ` FROM bot_alerts WHERE kind = 'attention' AND window_id <> '' AND order_id = ''
 		AND resolved_at = 0 AND dismissed_at = 0 ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	return collectBotAlerts(rows)
+}
+
+// OpenBotBalanceAlerts returns every user's balance alerts that are not resolved (dismissed or not), oldest first: the
+// gateway reads them back at start so each keeps its window's scope (a dismissed one too: it must not come back while
+// the balance stays below).
+func (s *Service) OpenBotBalanceAlerts() ([]BotAlertRow, error) {
+	rows, err := s.db.Query(`SELECT ` + botAlertCols + ` FROM bot_alerts WHERE kind = 'balance' AND resolved_at = 0 ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}

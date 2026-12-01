@@ -378,6 +378,31 @@ var migrations = []string{
 	DROP TABLE bot_ledger_legs;
 	ALTER TABLE bot_ledger_legs_v16 RENAME TO bot_ledger_legs;
 	CREATE INDEX bot_ledger_legs_user_placed ON bot_ledger_legs (user_id, placed_at);`,
+	// 17: the low-balance alert: bot_alerts.kind gains 'balance'. SQLite cannot change a CHECK in place, so bot_alerts is
+	// rebuilt like bot_ledger_legs in migration 16: a copy with the new CHECK, every row copied, the old table dropped,
+	// the copy renamed and its index created again (nothing references bot_alerts). It runs in migrate's transaction:
+	// all or nothing. Back up accounts.db before deploying it.
+	`CREATE TABLE bot_alerts_v17 (
+		id            TEXT    PRIMARY KEY,
+		user_id       INTEGER NOT NULL REFERENCES users (id),
+		kind          TEXT    NOT NULL CHECK (kind IN ('attention', 'window', 'agent', 'order', 'balance')),
+		severity      TEXT    NOT NULL CHECK (severity IN ('attention', 'problem', 'info')),
+		agent_code_id INTEGER NOT NULL DEFAULT 0,
+		window_id     TEXT    NOT NULL DEFAULT '',
+		order_id      TEXT    NOT NULL DEFAULT '',
+		title         TEXT    NOT NULL,
+		detail        TEXT    NOT NULL DEFAULT '',
+		created_at    INTEGER NOT NULL,
+		resolved_at   INTEGER NOT NULL DEFAULT 0,
+		dismissed_at  INTEGER NOT NULL DEFAULT 0
+	);
+	INSERT INTO bot_alerts_v17 (id, user_id, kind, severity, agent_code_id, window_id, order_id, title, detail, created_at,
+			resolved_at, dismissed_at)
+		SELECT id, user_id, kind, severity, agent_code_id, window_id, order_id, title, detail, created_at,
+			resolved_at, dismissed_at FROM bot_alerts;
+	DROP TABLE bot_alerts;
+	ALTER TABLE bot_alerts_v17 RENAME TO bot_alerts;
+	CREATE INDEX bot_alerts_user_created ON bot_alerts (user_id, created_at);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

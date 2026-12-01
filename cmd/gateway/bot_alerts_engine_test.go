@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -190,7 +191,7 @@ func TestBotAlerts_SettingsReadFromTheDB(t *testing.T) {
 	r.b.mu.Unlock()
 	want := defaultAlertSettings()
 	want.Order = alertChannels{App: false, Telegram: true}
-	if st != want {
+	if !reflect.DeepEqual(st, want) {
 		t.Fatalf("settings %+v, want %+v", st, want)
 	}
 	if got := r.b.agentNameLocked(42); got != "Agent 42" {

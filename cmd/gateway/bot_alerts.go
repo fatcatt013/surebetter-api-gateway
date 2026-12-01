@@ -7,12 +7,14 @@ import (
 	"github.com/surebetter/api-gateway/internal/accounts"
 )
 
-// The four kinds of bot alert (spec 2026-11-23-bot-alerts-design.md) and the severities.
+// The kinds of bot alert (spec 2026-11-23-bot-alerts-design.md; balance: contract 2026-12-01-bot-balance-alert-contract.md)
+// and the severities.
 const (
 	alertAttention = "attention" // needs your attention: an outcome unknown, a stuck order
 	alertWindow    = "window"    // a window logged out, blocked or down for 60 s
 	alertAgent     = "agent"     // an agent offline for 2 min, and back
 	alertOrder     = "order"     // a real order placed, cashed out, or stopped after it was accepted
+	alertBalance   = "balance"   // a window's balance read below its bookmaker's limit
 
 	severityAttention = "attention"
 	severityProblem   = "problem"
@@ -74,13 +76,21 @@ type alertSettings struct {
 	Window    alertChannels `json:"window"`
 	Agent     alertChannels `json:"agent"`
 	Order     alertChannels `json:"order"`
+	Balance   balanceAlerts `json:"balance"`
 }
 
-// defaultAlertSettings is what a user without a row has: everything in the app; attention and window problems to
-// Telegram too.
+// balanceAlerts is the balance kind's switches and each bookmaker's limit (bookmaker id → whole Kč; no entry = no
+// limit). Limits is never nil (the app gets {}).
+type balanceAlerts struct {
+	alertChannels
+	Limits map[string]int64 `json:"limits"`
+}
+
+// defaultAlertSettings is what a user without a row has: everything in the app; attention, window problems and low
+// balances to Telegram too; no balance limit.
 func defaultAlertSettings() alertSettings {
 	return alertSettings{Attention: alertChannels{true, true}, Window: alertChannels{true, true}, Agent: alertChannels{true, false},
-		Order: alertChannels{true, false}}
+		Order: alertChannels{true, false}, Balance: balanceAlerts{alertChannels{true, true}, map[string]int64{}}}
 }
 
 // of is kind's switches (none for an unknown kind).
@@ -94,6 +104,8 @@ func (s alertSettings) of(kind string) alertChannels {
 		return s.Agent
 	case alertOrder:
 		return s.Order
+	case alertBalance:
+		return s.Balance.alertChannels
 	}
 	return alertChannels{}
 }
@@ -104,6 +116,9 @@ func alertSettingsOf(js string) alertSettings {
 	st := defaultAlertSettings()
 	if json.Unmarshal([]byte(js), &st) != nil {
 		return defaultAlertSettings()
+	}
+	if st.Balance.Limits == nil { // "limits": null
+		st.Balance.Limits = map[string]int64{}
 	}
 	return st
 }

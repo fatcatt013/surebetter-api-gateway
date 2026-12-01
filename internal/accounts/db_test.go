@@ -683,3 +683,57 @@ func TestMigrate_LedgerNotPlaced(t *testing.T) {
 		t.Fatal("the primary key was lost")
 	}
 }
+
+func TestMigrate_17BotAlertsKindBalance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The schema at version 16 with one user and two alerts.
+	steps := append(append([]string{}, migrations[:16]...), `PRAGMA user_version = 16`,
+		`INSERT INTO users (id, email, password_hash, role, created_at) VALUES (1, 'u@example.com', 'x', 'user', 0)`,
+		`INSERT INTO bot_alerts (id, user_id, kind, severity, agent_code_id, window_id, order_id, title, detail, created_at, resolved_at, dismissed_at)
+			VALUES ('a', 1, 'window', 'problem', 7, 'tipsport-1', '', 'Logged out', 'Tipsport 1 (Home PC)', 5, 6, 0)`,
+		`INSERT INTO bot_alerts (id, user_id, kind, severity, order_id, title, created_at, dismissed_at) VALUES ('b', 1, 'attention', 'attention', 'o1', 'Outcome unknown', 8, 9)`)
+	for _, q := range steps {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%.60s: %v", q, err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO bot_alerts (id, user_id, kind, severity, title, created_at) VALUES ('x', 1, 'balance', 'problem', 'x', 5)`); err == nil {
+		t.Fatal("version 16 accepted kind balance")
+	}
+	db.Close()
+
+	db, err = OpenDB(path)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d (err %v), want %d", version, err, len(migrations))
+	}
+	var kept string
+	if err := db.QueryRow(`SELECT group_concat(id || '/' || kind || '/' || agent_code_id || '/' || window_id || '/' || order_id || '/' || title || '/' ||
+		detail || '/' || created_at || '/' || resolved_at || '/' || dismissed_at, '|') FROM (SELECT * FROM bot_alerts ORDER BY id)`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if want := "a/window/7/tipsport-1//Logged out/Tipsport 1 (Home PC)/5/6/0|b/attention/0//o1/Outcome unknown//8/0/9"; kept != want {
+		t.Fatalf("rows:\n got %s\nwant %s", kept, want)
+	}
+	if _, err := db.Exec(`INSERT INTO bot_alerts (id, user_id, kind, severity, title, created_at) VALUES ('c', 1, 'balance', 'problem', 'x', 5)`); err != nil {
+		t.Fatalf("kind balance: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bot_alerts (id, user_id, kind, severity, title, created_at) VALUES ('d', 1, 'weather', 'problem', 'x', 5)`); err == nil {
+		t.Fatal("accepted kind weather")
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'bot_alerts_user_created'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("index: %d (err %v)", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'bot_alerts_v17'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("copy left: %d (err %v)", n, err)
+	}
+}

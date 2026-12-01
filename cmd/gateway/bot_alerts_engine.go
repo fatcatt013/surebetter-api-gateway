@@ -19,10 +19,10 @@ const (
 
 // alertScope names what a window or agent alert is about: at most one is open per scope.
 type alertScope struct {
-	kind     string // alertWindow or alertAgent
+	kind     string // alertWindow, alertAgent, alertLogin or alertBalance
 	userID   int64
 	codeID   int64
-	windowID string // window alerts only
+	windowID string // window, login and balance alerts only
 }
 
 // pendingAlert is a grace timer: the alert fires at due unless the state changes back first.
@@ -47,6 +47,7 @@ type alertEngine struct {
 	open     map[alertScope]*openAlert
 	pauseTil map[alertScope]time.Time // window scope → no new alert before then
 	names    map[int64]string         // code id → agent name (from its bot socket)
+	balReads map[alertScope]balRead   // balance scope → the window's latest balance read (bot_alerts_balance.go)
 	revoked  map[int64]bool           // code ids revoked since the start: never alerted about again
 	disabled map[int64]bool           // users disabled since the start: none of their agents alerts until one connects again
 	// settingsErr: the user's switches could not be read (and are not cached): alerts go to the app only.
@@ -61,7 +62,7 @@ type alertEngine struct {
 
 func newAlertEngine(started time.Time) *alertEngine {
 	return &alertEngine{started: started, settings: map[int64]alertSettings{}, pending: map[alertScope]*pendingAlert{},
-		open: map[alertScope]*openAlert{}, pauseTil: map[alertScope]time.Time{}, names: map[int64]string{},
+		open: map[alertScope]*openAlert{}, pauseTil: map[alertScope]time.Time{}, names: map[int64]string{}, balReads: map[alertScope]balRead{},
 		revoked: map[int64]bool{}, disabled: map[int64]bool{}, settingsErr: map[int64]bool{}}
 }
 
@@ -108,7 +109,7 @@ func (b *botHub) alertSettingsLocked(userID int64) alertSettings {
 	}
 	if b.alerts.settingsErr[userID] {
 		app := alertChannels{App: true}
-		return alertSettings{Attention: app, Window: app, Agent: app, Order: app}
+		return alertSettings{Attention: app, Window: app, Agent: app, Order: app, Balance: balanceAlerts{app, map[string]int64{}}}
 	}
 	return defaultAlertSettings()
 }
@@ -163,9 +164,14 @@ func (b *botHub) alertsUserClosed(userID int64) {
 	b.release(fx)
 }
 
-// forgetAgentsLocked drops the graces, resolves the open window and agent alerts, and drops the pauses of the scopes
-// that match. b.mu must be held; b.alerts not nil.
+// forgetAgentsLocked drops the graces and balance reads, resolves the open window, agent, login and balance alerts,
+// and drops the pauses of the scopes that match. b.mu must be held; b.alerts not nil.
 func (b *botHub) forgetAgentsLocked(match func(alertScope) bool, fx *effects) {
+	for sc := range b.alerts.balReads {
+		if match(sc) {
+			delete(b.alerts.balReads, sc)
+		}
+	}
 	for sc := range b.alerts.pending {
 		if match(sc) {
 			delete(b.alerts.pending, sc)

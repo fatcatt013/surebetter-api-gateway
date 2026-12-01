@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -11,17 +12,17 @@ func TestAlertSettings_DefaultsAndStoredJSON(t *testing.T) {
 		d.Order != (alertChannels{true, false}) {
 		t.Fatalf("defaults: %+v", d)
 	}
-	if got := alertSettingsOf(""); got != d {
+	if got := alertSettingsOf(""); !reflect.DeepEqual(got, d) {
 		t.Fatalf("empty: %+v", got)
 	}
-	if got := alertSettingsOf("not json"); got != d {
+	if got := alertSettingsOf("not json"); !reflect.DeepEqual(got, d) {
 		t.Fatalf("unreadable: %+v", got)
 	}
 	got := alertSettingsOf(`{"window":{"app":false},"order":{"telegram":true}}`)
-	want := d
+	want := defaultAlertSettings()
 	want.Window = alertChannels{App: false, Telegram: true}
 	want.Order = alertChannels{App: true, Telegram: true}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("partial row: %+v, want %+v (missing keys keep their default)", got, want)
 	}
 	if got.of(alertWindow) != want.Window || got.of(alertOrder) != want.Order || got.of(alertAgent) != want.Agent ||
@@ -29,7 +30,7 @@ func TestAlertSettings_DefaultsAndStoredJSON(t *testing.T) {
 		t.Fatal("of() maps the kinds")
 	}
 	js, _ := json.Marshal(d)
-	if string(js) != `{"attention":{"app":true,"telegram":true},"window":{"app":true,"telegram":true},"agent":{"app":true,"telegram":false},"order":{"app":true,"telegram":false}}` {
+	if string(js) != `{"attention":{"app":true,"telegram":true},"window":{"app":true,"telegram":true},"agent":{"app":true,"telegram":false},"order":{"app":true,"telegram":false},"balance":{"app":true,"telegram":true,"limits":{}}}` {
 		t.Fatalf("JSON: %s", js)
 	}
 }

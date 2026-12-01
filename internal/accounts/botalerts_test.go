@@ -181,3 +181,26 @@ func TestBotAlerts_ResolveTitled(t *testing.T) {
 		t.Fatalf("resolved: %+v %v", got, err)
 	}
 }
+
+func TestBotAlerts_OpenBalanceAlerts(t *testing.T) {
+	s, _, _ := newTestService(t)
+	user, _ := mustUser(t, s, "user@example.com", RoleUser)
+	insertAlerts(t, s,
+		alertRow("b1", user.UserID, "balance", "problem", 100),
+		alertRow("b2", user.UserID, "balance", "problem", 200),
+		alertRow("b3", user.UserID, "balance", "problem", 300),
+		alertRow("w1", user.UserID, "window", "problem", 50))
+	if err := s.ResolveBotAlert("b2", 250); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.DismissBotAlert(user.UserID, "b3", 350); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.OpenBotBalanceAlerts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids := alertIDs(got); len(ids) != 2 || ids[0] != "b1" || ids[1] != "b3" || got[1].DismissedAt != 350 {
+		t.Fatalf("open balance alerts: %+v", got)
+	}
+}

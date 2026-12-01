@@ -28,7 +28,8 @@ type telegramAlerts struct {
 // severityIcons start each alert message.
 var severityIcons = map[string]string{severityAttention: "⚠️", severityProblem: "🔴", severityInfo: "🟢"}
 
-// alertPath is where an alert opens in the app: the auto page, its order (Orders), an SMS code prompt's Fleet row, or the Fleet.
+// alertPath is where an alert opens in the app: the auto page, its order (Orders), an SMS code prompt's or a low
+// balance's Fleet row, or the Fleet.
 func alertPath(a botAlert) string {
 	if a.Title == titleAutoPaused {
 		return "/app/bots/auto"
@@ -36,7 +37,7 @@ func alertPath(a botAlert) string {
 	if a.OrderID != "" {
 		return "/app/bots/orders?order=" + url.QueryEscape(a.OrderID)
 	}
-	if a.Title == titleCodeNeeded && a.AgentID != 0 && a.WindowID != "" { // the row where the SMS code is typed
+	if (a.Title == titleCodeNeeded || a.Kind == alertBalance) && a.AgentID != 0 && a.WindowID != "" { // the window's row
 		return "/app/bots/fleet?agent=" + strconv.FormatInt(a.AgentID, 10) + "&window=" + url.QueryEscape(a.WindowID)
 	}
 	return "/app/bots/fleet"

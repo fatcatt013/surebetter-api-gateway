@@ -209,6 +209,7 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	p.windowsKey, p.humanActs, p.humanJSON = st.windowsKey, st.humanActs, st.humanJSON
 	b.alertLoginsLocked(userID, codeID, p, fx)
 	b.alertWindowsLocked(userID, codeID, p, fx)
+	b.alertBalancesLocked(userID, codeID, p, fx)
 	b.recordBalancesLocked(userID, codeID, st.proto, st.windows, fx)
 	if st.boot != "" {
 		for _, o := range b.ordersLocked(userID, orderRunning) {
