@@ -317,6 +317,8 @@ func newBotAPI(acc *accounts.Service, b *botHub) http.Handler {
 	mux.Handle("GET /api/me/bot/bankroll", acc.RequireSession(http.HandlerFunc(b.handleBankroll)))
 	mux.Handle("GET /api/me/bot/bankroll/orders", acc.RequireSession(http.HandlerFunc(b.handleBankrollOrders)))
 	mux.Handle("PUT /api/me/bot/bankroll/orders/{orderId}/legs/{leg}", acc.RequireSession(http.HandlerFunc(b.handleBankrollResult)))
+	mux.Handle("GET /api/me/bot/results/open", acc.RequireBotCode(http.HandlerFunc(b.handleOpenLegs)))
+	mux.Handle("POST /api/me/bot/results", acc.RequireBotCode(http.HandlerFunc(b.handlePostResults)))
 	mux.Handle("GET /api/me/bot/alerts", acc.RequireSession(http.HandlerFunc(b.handleGetAlerts)))
 	mux.Handle("POST /api/me/bot/alerts/dismiss-all", acc.RequireSession(http.HandlerFunc(b.handleDismissAllAlerts)))
 	mux.Handle("POST /api/me/bot/alerts/{id}/dismiss", acc.RequireSession(http.HandlerFunc(b.handleDismissAlert)))

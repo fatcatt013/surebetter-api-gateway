@@ -88,7 +88,8 @@ func (b *botHub) recordBalancesLocked(userID, codeID int64, proto int, windows [
 func ledgerLeg(orderID string, userID, codeID int64, source string, info orderInfo, i int, l storedLeg, placedAt int64) accounts.BotLedgerLeg {
 	return accounts.BotLedgerLeg{OrderID: orderID, Leg: i, UserID: userID, CodeID: codeID, WindowID: l.WindowID, Bookmaker: l.Bookmaker,
 		Source: rowSource(source), Match: info.Match, Market: info.Market, MarketType: info.MarketType, Line: info.Line, Label: l.Label,
-		Odds: l.Odds, Stake: l.Stake, PlacedAt: placedAt, Voidable: voidable(info.MarketType, info.Line), Result: "open", UpdatedAt: placedAt}
+		Odds: l.Odds, Stake: l.Stake, PlacedAt: placedAt, Voidable: voidable(info.MarketType, info.Line), TicketID: ticketIDOf(l.TicketID),
+		Result: "open", UpdatedAt: placedAt}
 }
 
 // placedLedgerLegs are the ledger rows of the legs reported placed of an order.

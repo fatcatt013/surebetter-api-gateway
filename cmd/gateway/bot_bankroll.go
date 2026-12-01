@@ -67,8 +67,30 @@ func legPayout(result string, stake, odds float64, cashed *float64) *float64 {
 	return roundPtr(v, 2)
 }
 
-// pendingAfterMs: a leg still open this long after it was placed puts its order on the Pending list.
+// pendingAfterMs: a leg still open this long after its match's expected end (legExpectedEnd) puts its order on the
+// Pending list (bankroll P2 contract §3).
 const pendingAfterMs = 24 * 3600 * 1000
+
+// sportMinutes is how long a match of a sport typically runs, kick-off to the final whistle with its breaks (minutes;
+// bankroll P2 contract §1). A sport not listed (or none) runs defaultSportMinutes.
+var sportMinutes = map[string]int64{"football": 115, "ice-hockey": 150, "basketball": 140, "tennis": 180, "table-tennis": 60,
+	"volleyball": 120, "handball": 100, "american-football": 210, "esports": 120}
+
+const defaultSportMinutes = 180
+
+// legExpectedEnd is when the match of a leg placed at placedAt is expected to have ended (Unix ms): the order's start
+// (else placedAt) plus the sport's typical length, never before placedAt.
+func legExpectedEnd(info orderInfo, placedAt int64) int64 {
+	minutes, ok := sportMinutes[info.Sport]
+	if !ok {
+		minutes = defaultSportMinutes
+	}
+	base := placedAt
+	if info.StartTime > 0 {
+		base = info.StartTime
+	}
+	return max(placedAt, base+minutes*60_000)
+}
 
 // ledgerOrder is one order as the bankroll reads it: its stored row and info, its ledger legs (by leg index; none
 // for an order that only needs a check; not_placed ones included), its stored legs and whether it needs a check
@@ -87,7 +109,7 @@ const (
 	pendingStuck    = "stuck"           // a check order (stuck flow) with a leg nobody answered yet
 	pendingVoidable = "voidable"        // a real leg open on a market that can push
 	pendingOneSided = "one_sided"       // a real leg open, the order's only one
-	pendingOverdue  = "overdue"         // a real leg open more than 24 h after it was placed
+	pendingOverdue  = "overdue"         // a real leg open more than 24 h after its match's expected end
 )
 
 // orderEval is an order's state for the bankroll at one time.
@@ -156,7 +178,7 @@ func booking(legs []accounts.BotLedgerLeg) float64 {
 
 // eval is o's state at now (Unix ms), over its real legs. Pending, with the first reason that applies: a check order
 // with a leg not answered yet (outcome_unknown or stuck), a real leg open on a voidable market (voidable) or on a
-// one-sided order (one_sided), a real leg open more than 24 h after it was placed (overdue). Settled: every leg
+// one-sided order (one_sided), a real leg open more than 24 h after its match's expected end (overdue). Settled: every leg
 // answered and every real leg settled (a check order whose legs were all not placed: profit 0). The status is
 // settled, else pending, else booked, else open.
 func (o *ledgerOrder) eval(now int64) orderEval {
@@ -172,7 +194,7 @@ func (o *ledgerOrder) eval(now int64) orderEval {
 			continue
 		}
 		e.open = true
-		if now-l.PlacedAt > pendingAfterMs {
+		if now > legExpectedEnd(o.info, l.PlacedAt)+pendingAfterMs {
 			overdue = true
 		}
 	}

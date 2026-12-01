@@ -388,6 +388,9 @@ func autoOrderIn(opp ArbOpportunity, r arbfilter.Arb, stakes []float64, cfg auto
 		Live: live, ProfitPct: r.ProfitPct, MarketType: truncRunes(opp.MarketType, 64), Line: &line, IsLive: live,
 		Sport: truncRunes(arbfilter.BaseSport(opp.Sport), 40), Rounding: &rounding, MinProfitPct: &minProfit, Bankroll: &br,
 		EventID: truncRunes(opp.EventID, 128), MatchState: orderMatchState(r.MatchState)}
+	if opp.StartTime > 0 && opp.StartTime <= maxStartTime {
+		in.StartTime = json.RawMessage(strconv.FormatInt(opp.StartTime, 10))
+	}
 	for i, s := range r.Stakes {
 		market := s.MarketName
 		if market == "" {

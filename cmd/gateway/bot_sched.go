@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -102,6 +104,21 @@ type botOrderIn struct {
 	EventID string `json:"event_id"`
 	// MatchState is the arb's match state (its match_state, see botLeg.MatchState); "" = not sent = unknown.
 	MatchState string `json:"match_state"`
+	// StartTime is the match's start (the arb's start_time, Unix ms; bankroll P2 contract §2.1). A value that is not a
+	// positive whole number is dropped (startTimeOf), never refused.
+	StartTime json.RawMessage `json:"start_time"`
+}
+
+// maxStartTime bounds a start_time (Unix ms, the year 5138): anything larger is not a time.
+const maxStartTime = 1e14
+
+// startTimeOf is a start_time as sent: a positive whole number of Unix ms, else 0 (absent, null, a string, a fraction).
+func startTimeOf(raw json.RawMessage) int64 {
+	var v float64
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil || !(v > 0) || v != math.Trunc(v) || v > maxStartTime {
+		return 0
+	}
+	return int64(v)
 }
 
 // agentLeg is a leg as the agent receives it: the app's leg plus the window the gateway reserved.
@@ -135,6 +152,8 @@ type botOrderMsg struct {
 	Source       string       `json:"source"` // "app" or "auto" (the automatic mode); agents that do not know it ignore it
 	// MatchState is the arb's match state as the order was posted with it; omitted when it was not sent (unknown).
 	MatchState string `json:"match_state,omitempty"`
+	// StartTime is the match's start (Unix ms); omitted when unknown (bankroll P2 contract §2.1).
+	StartTime int64 `json:"start_time,omitempty"`
 }
 
 // orderInfo is an order's display fields and the arb's fields the agent gets (bot_orders.info_json).
@@ -157,6 +176,8 @@ type orderInfo struct {
 	FirstDetectedAt int64 `json:"firstDetectedAt,omitempty"`
 	// MatchState is the arb's match state the order was posted with ("" = not sent = unknown).
 	MatchState string `json:"matchState,omitempty"`
+	// StartTime is the match's start (Unix ms, 0 = unknown): the bankroll's expected end of a leg (legExpectedEnd).
+	StartTime int64 `json:"startTime,omitempty"`
 }
 
 // infoOf is in's display and arb fields as info_json keeps them (rounding 1 when absent), with its
@@ -167,7 +188,8 @@ func infoOf(in botOrderIn) orderInfo {
 		rounding = *in.Rounding
 	}
 	info := orderInfo{Match: in.Match, Market: in.Market, Live: in.Live, ProfitPct: in.ProfitPct, MarketType: in.MarketType, Line: in.Line,
-		IsLive: in.IsLive, Sport: in.Sport, Rounding: rounding, Bankroll: in.Bankroll, MatchState: in.MatchState}
+		IsLive: in.IsLive, Sport: in.Sport, Rounding: rounding, Bankroll: in.Bankroll, MatchState: in.MatchState,
+		StartTime: startTimeOf(in.StartTime)}
 	if in.MinProfitPct != nil {
 		info.MinProfitPct = *in.MinProfitPct
 	}
@@ -192,6 +214,9 @@ type storedLeg struct {
 	Step     string `json:"step"`
 	StepAt   int64  `json:"stepAt"` // Unix ms; 0 = no step yet
 	Placed   *bool  `json:"placed"` // nil: not reported (running, or an agent older than Phase 3)
+	// TicketID is the ticket number the site's slip confirmation showed for this leg (a final event's ticket_id,
+	// bankroll P2 contract §2.2); "" = none.
+	TicketID string `json:"ticketId,omitempty"`
 	// Released: the agent will never play this leg (leg_step "released", rule 5); its window is no
 	// longer reserved and Placed is false.
 	Released bool `json:"released,omitempty"`
@@ -245,7 +270,7 @@ func (o *botOrder) message(st accounts.BotSettings, windows [2]string, levels [2
 	msg := botOrderMsg{OrderID: o.id, ArbKey: o.arbKey, DryRun: st.DryRun || o.forceDry, MarketType: o.info.MarketType, Line: o.info.Line,
 		IsLive: o.info.IsLive, Sport: o.info.Sport, Match: o.info.Match, Rounding: o.info.Rounding, MaxLeg: st.MaxLeg,
 		RulesOn: rules, OddsDrop: oddsDropOf(st, o.info), Bankroll: o.info.Bankroll, MaxOrder: st.MaxOrder, Source: o.sourceOrApp(),
-		MatchState: o.info.MatchState}
+		MatchState: o.info.MatchState, StartTime: o.info.StartTime}
 	if o.info.MinProfitPct > 0 {
 		min := o.info.MinProfitPct
 		msg.MinProfitPct = &min
@@ -1118,6 +1143,19 @@ type finalLeg struct {
 	Stake     float64 `json:"stake"`
 	Odds      float64 `json:"odds"` // 0 = not known (the ordered odds stay)
 	Placed    bool    `json:"placed"`
+	// TicketID is the leg's ticket number (protocol 8); kept only when ticketIDOf accepts it.
+	TicketID string `json:"ticket_id"`
+}
+
+// maxTicketID is the longest ticket id kept (characters).
+const maxTicketID = 64
+
+// ticketIDOf is a ticket id as an agent sent it when it may be kept: 1–64 characters, no control character; else "".
+func ticketIDOf(s string) string {
+	if s == "" || runeLen(s) > maxTicketID || strings.ContainsFunc(s, unicode.IsControl) || !utf8.ValidString(s) {
+		return ""
+	}
+	return s
 }
 
 // maxFlow is the largest flow object (compact JSON) an agent may post.
@@ -1173,6 +1211,9 @@ func (o *botOrder) applyFinalLegs(legs []finalLeg) {
 			}
 			placed := fl.Placed
 			l.Stake, l.Placed = fl.Stake, &placed
+			if id := ticketIDOf(fl.TicketID); id != "" {
+				l.TicketID = id
+			}
 			if fl.Odds > 0 {
 				l.Odds = fl.Odds
 			}

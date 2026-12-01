@@ -242,3 +242,23 @@ func scanOrderRows(rows *sql.Rows, err error) ([]BotOrderRow, error) {
 	}
 	return out, rows.Err()
 }
+
+// SetBotLedgerResultByBot stores the agent's result on userID's ledger leg (orderID, leg): result, payout, settledAt,
+// result source bot, updated_at, and ticketID when the row has none ("" = leave it). A manual leg (result source manual,
+// result not open) is left as it is. false: no row was changed.
+func (s *Service) SetBotLedgerResultByBot(userID int64, orderID string, leg int, result string, payout float64, settledAt int64,
+	ticketID string, updatedAt int64) (bool, error) {
+	var ticket any
+	if ticketID != "" {
+		ticket = ticketID
+	}
+	res, err := s.db.Exec(`UPDATE bot_ledger_legs SET result = ?, payout = ?, settled_at = ?, result_source = 'bot', updated_at = ?,
+		ticket_id = COALESCE(ticket_id, ?)
+		WHERE order_id = ? AND leg = ? AND user_id = ? AND NOT (result_source = 'manual' AND result <> 'open')`,
+		result, payout, settledAt, updatedAt, ticket, orderID, leg, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
