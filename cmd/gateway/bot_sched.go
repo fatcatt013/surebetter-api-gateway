@@ -1352,6 +1352,10 @@ func (b *botHub) handleEvent(w http.ResponseWriter, r *http.Request) {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_event")
 		return
 	}
+	if in.Event == eventConfirmedLate {
+		b.handleConfirmedLate(w, r, in)
+		return
+	}
 	flow := ""
 	if in.Event == "flow" {
 		flow = compactFlow(in.Flow)

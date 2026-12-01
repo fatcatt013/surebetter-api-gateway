@@ -127,6 +127,14 @@ func (s *Service) InsertBotLedgerLegs(legs []BotLedgerLeg) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertLedgerLegs(tx, legs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// insertLedgerLegs inserts legs in tx; a leg already stored (order id + leg) is left as it is.
+func insertLedgerLegs(tx *sql.Tx, legs []BotLedgerLeg) error {
 	for _, l := range legs {
 		var ticket any
 		if l.TicketID != "" {
@@ -144,7 +152,7 @@ func (s *Service) InsertBotLedgerLegs(legs []BotLedgerLeg) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 const ledgerColumns = `order_id, leg, user_id, code_id, window_id, bookmaker, source, match, market, market_type, line, label,
@@ -261,6 +269,44 @@ func (s *Service) SetBotLedgerResultByBot(userID int64, orderID string, leg int,
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// ConfirmBotOrderLate, in one transaction: userID's order id moves from outcome_unknown to placed (the agent found the
+// unconfirmed leg's ticket in its bet history, protocol 9) with its reason, legs and counted stake, checked at `at`
+// unless it already is (the history read was the check: the agent's needs-check windows clear; ended_at is kept); each
+// of `ledger` is inserted (a stored leg kept) and a stored open leg that is not manual takes its stake and odds (the
+// site may have taken higher odds) and its ticket id when it has none. false (nothing written): the order is not
+// outcome_unknown (any more) or not userID's.
+func (s *Service) ConfirmBotOrderLate(userID int64, id, reason, legsJSON string, stake, at int64, ledger []BotLedgerLeg) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE bot_orders SET state = 'placed', reason = ?, legs_json = ?, stake = ?,
+			checked_at = CASE WHEN checked_at = 0 THEN ? ELSE checked_at END
+		WHERE id = ? AND user_id = ? AND state = 'outcome_unknown'`, reason, legsJSON, stake, at, id, userID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := insertLedgerLegs(tx, ledger); err != nil {
+		return false, err
+	}
+	for _, l := range ledger {
+		var ticket any
+		if l.TicketID != "" {
+			ticket = l.TicketID
+		}
+		if _, err := tx.Exec(`UPDATE bot_ledger_legs SET stake = ?, odds = ?, ticket_id = COALESCE(ticket_id, ?), updated_at = ?
+			WHERE order_id = ? AND leg = ? AND user_id = ? AND result = 'open' AND result_source <> 'manual'`,
+			l.Stake, l.Odds, ticket, at, l.OrderID, l.Leg, userID); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 // BotLedgerTicketElsewhere: ticketID is stored on another ledger leg of userID than (orderID, leg).
