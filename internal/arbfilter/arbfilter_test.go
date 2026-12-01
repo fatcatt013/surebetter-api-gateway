@@ -31,7 +31,11 @@ func TestReject_StepsInOrder(t *testing.T) {
 	}{
 		{"passes", a, func(*Filter) {}, ""},
 		{"three legs excluded", three, func(f *Filter) { f.ThreeLeg = "exclude"; f.LiveState = "prematch" }, StepThreeLeg},
-		{"live state", a, func(f *Filter) { f.LiveState = "prematch"; f.Sports = []string{"football"} }, StepLiveState},
+		{"live state", a, func(f *Filter) {
+			f.LiveState = "prematch"
+			f.MatchState = "only_interrupted"
+		}, StepLiveState},
+		{"match state", a, func(f *Filter) { f.MatchState = "only_interrupted"; f.Sports = []string{"football"} }, StepMatchState},
 		{"sport", a, func(f *Filter) {
 			f.Sports = []string{"football"}
 			f.BlockedMarkets = map[string][]string{"tennis": {"TOTAL_GAMES"}}
@@ -50,6 +54,51 @@ func TestReject_StepsInOrder(t *testing.T) {
 		c.f(&f)
 		if got := Reject(c.arb, f, nowMs); got != c.want {
 			t.Errorf("%s: Reject = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The match_state step, as the app's passesMatchState: the arb's own state or any stake's (never an alternative's).
+func TestReject_MatchState(t *testing.T) {
+	arb := func(arbState, leg0, leg1, alt string) Arb {
+		a := twoLegs("tennis-live", "TOTAL_GAMES", 3)
+		a.MatchState = arbState
+		a.Stakes[0].MatchState, a.Stakes[1].MatchState = leg0, leg1
+		a.Stakes[1].Alternatives = []Quote{{Bookmaker: "betano", DecimalOdds: 2.0, MatchState: alt}}
+		return a
+	}
+	arbs := map[string]Arb{
+		"running":           arb("running", "running", "running", ""),
+		"arb interrupted":   arb("interrupted", "", "", ""),
+		"leg interrupted":   arb("running", "running", "interrupted", ""),
+		"arb break":         arb("break", "", "", ""),
+		"leg break":         arb("", "break", "", ""),
+		"unknown":           arb("", "", "", ""),
+		"unknown words":     arb("unknown", "unknown", "", ""),
+		"alt interrupted":   arb("running", "running", "running", "interrupted"),
+		"alt break":         arb("", "", "", "break"),
+		"break+interrupted": arb("break", "break", "interrupted", ""),
+	}
+	// The arbs each mode rejects; every other arb passes.
+	rejects := map[string][]string{
+		"":                 nil,
+		"all":              nil,
+		"bogus":            nil,
+		"hide_break":       {"arb break", "leg break", "break+interrupted"},
+		"hide_interrupted": {"arb interrupted", "leg interrupted", "break+interrupted"},
+		"only_interrupted": {"running", "arb break", "leg break", "unknown", "unknown words", "alt interrupted", "alt break"},
+	}
+	for mode, rejected := range rejects {
+		for name, a := range arbs {
+			f := openFilter()
+			f.MatchState = mode
+			want := ""
+			if slices.Contains(rejected, name) {
+				want = StepMatchState
+			}
+			if got := Reject(a, f, nowMs); got != want {
+				t.Errorf("mode %q, arb %q: Reject = %q, want %q", mode, name, got, want)
+			}
 		}
 	}
 }

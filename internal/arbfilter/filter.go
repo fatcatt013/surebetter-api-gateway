@@ -77,19 +77,20 @@ func ForBookList(a Arb, books []string) (Arb, bool) {
 
 // The filter steps Reject names, in the order it checks them (auto mode counts by them).
 const (
-	StepThreeLeg  = "three_legs"
-	StepLiveState = "live_state"
-	StepSport     = "sport"
-	StepMarket    = "market"
-	StepProfitMin = "profit_min"
-	StepProfitMax = "profit_max"
-	StepMinAge    = "min_age"
+	StepThreeLeg   = "three_legs"
+	StepLiveState  = "live_state"
+	StepMatchState = "match_state"
+	StepSport      = "sport"
+	StepMarket     = "market"
+	StepProfitMin  = "profit_min"
+	StepProfitMax  = "profit_max"
+	StepMinAge     = "min_age"
 )
 
 // Reject is the first filter step (apply-filters.ts steps 3–7) the arb fails at nowMs, "" when it
-// passes them all: 3-leg exclusion, live/prematch, sport (base sport), blocked market, profit min,
-// profit max, min age (from first_detected_at). The bookmakers (ForBooks) and the stakes rounding
-// (LosesAfterRounding) are the caller's.
+// passes them all: 3-leg exclusion, live/prematch, match state (Filter.MatchState), sport (base
+// sport), blocked market, profit min, profit max, min age (from first_detected_at). The bookmakers
+// (ForBooks) and the stakes rounding (LosesAfterRounding) are the caller's.
 func Reject(a Arb, f Filter, nowMs int64) string {
 	if f.ThreeLeg == "exclude" && len(a.Stakes) >= 3 {
 		return StepThreeLeg
@@ -97,6 +98,9 @@ func Reject(a Arb, f Filter, nowMs int64) string {
 	live := IsLive(a.Sport)
 	if (f.LiveState == "live" && !live) || (f.LiveState == "prematch" && live) {
 		return StepLiveState
+	}
+	if !passesMatchState(a, f.MatchState) {
+		return StepMatchState
 	}
 	base := BaseSport(a.Sport)
 	if f.Sports != nil && !slices.Contains(f.Sports, base) {
@@ -115,4 +119,35 @@ func Reject(a Arb, f Filter, nowMs int64) string {
 		return StepMinAge
 	}
 	return ""
+}
+
+// MatchStateModes are the values Filter.MatchState may be saved with ("" = all).
+var MatchStateModes = []string{"", "all", "hide_break", "hide_interrupted", "only_interrupted"}
+
+// isMatchState reports whether the arb's own state or any stake's is state (the alternatives are not read) — the
+// app's passesMatchState (surebetter-frontend util/match-state.ts).
+func isMatchState(a Arb, state string) bool {
+	if a.MatchState == state {
+		return true
+	}
+	for _, s := range a.Stakes {
+		if s.MatchState == state {
+			return true
+		}
+	}
+	return false
+}
+
+// passesMatchState is the filter's match_state step: "hide_break" drops a break arb, "hide_interrupted" an
+// interrupted one, "only_interrupted" every arb that is not interrupted; "", "all" or anything else keeps it.
+func passesMatchState(a Arb, mode string) bool {
+	switch mode {
+	case "hide_break":
+		return !isMatchState(a, "break")
+	case "hide_interrupted":
+		return !isMatchState(a, "interrupted")
+	case "only_interrupted":
+		return isMatchState(a, "interrupted")
+	}
+	return true
 }

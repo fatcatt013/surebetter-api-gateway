@@ -14,6 +14,7 @@ import (
 	"nhooyr.io/websocket"
 
 	"github.com/surebetter/api-gateway/internal/accounts"
+	"github.com/surebetter/api-gateway/internal/arbfilter"
 )
 
 // autoEnv is a gateway with one user, a fake clock and (agent) one protocol-2 agent, for the automatic mode.
@@ -252,6 +253,49 @@ func TestAuto_Stage1CountsInOrder(t *testing.T) {
 	e.eval(ok)
 	if l := e.last(); l.Kind != "would_send" || l.Legs[0].Stake != 500 {
 		t.Fatalf("line %+v, want would_send", l)
+	}
+}
+
+func TestValidAutoFilter_MatchState(t *testing.T) {
+	for m, want := range map[string]bool{"": true, "all": true, "hide_break": true, "hide_interrupted": true, "only_interrupted": true,
+		"only_break": false, "interrupted": false, "ALL": false, " all": false} {
+		f := arbfilter.Filter{Bookmakers: []string{"tipsport"}, LiveState: "all", ThreeLeg: "include", MatchState: m}
+		if got := validAutoFilter(f); got != want {
+			t.Errorf("match_state %q: valid = %v, want %v", m, got, want)
+		}
+	}
+}
+
+// only_interrupted: stage 1 judges the arb re-picked at the bot's books — a leg that is re-picked away takes its
+// interrupted state with it — and counts the rest under match_state.
+func TestAuto_Stage1MatchStateOnlyInterrupted(t *testing.T) {
+	e := newAutoEnv(t, "A")
+	e.agent(tipFortIdle...)
+	e.setAuto("log", strings.Replace(autoFilterJSON, `"live_state":"all"`, `"live_state":"all","match_state":"only_interrupted"`, 1), "", "")
+	interrupted := e.arbOf("tennis-live:aa", "TOTAL_GAMES", 22.5, sl("tipsport", "OVER", 2.1), sl("fortuna", "UNDER", 2.1))
+	interrupted.Stakes[0].MatchState = "interrupted"
+	running := e.arbOf("tennis-live:bb", "TOTAL_GAMES", 22.5, sl("tipsport", "OVER", 2.1), sl("fortuna", "UNDER", 2.1))
+	running.MatchState, running.Stakes[0].MatchState, running.Stakes[1].MatchState = "running", "running", "running"
+	// kingsbet (no agent window) is the interrupted leg; at the bot's books the arb is tipsport + fortuna, both running.
+	repicked := e.arbOf("tennis-live:cc", "TOTAL_GAMES", 22.5, sl("tipsport", "OVER", 2.1), sl("kingsbet", "UNDER", 2.2,
+		AltQuote{Bookmaker: "fortuna", DecimalOdds: 2.1, SourceID: "f", MatchURL: "u", MatchState: "running"}))
+	repicked.MatchState, repicked.Stakes[0].MatchState, repicked.Stakes[1].MatchState = "interrupted", "running", "interrupted"
+	for _, c := range []struct {
+		name string
+		opp  ArbOpportunity
+		inc  int
+	}{{"interrupted", interrupted, 0}, {"running", running, 1}, {"re-picked away", repicked, 1}} {
+		before := e.counts()["match_state"]
+		e.eval(c.opp)
+		if got := e.counts()["match_state"]; got != before+c.inc {
+			t.Fatalf("%s: match_state count %d → %d (all %v)", c.name, before, got, e.counts())
+		}
+	}
+	if l := e.lines(); len(l) != 1 || l[0].EventID != "tennis-live:aa" {
+		t.Fatalf("only the interrupted arb reaches stage 2: %+v", l)
+	}
+	if s, b := request(t, e.srv, "GET", "/api/me/bot/auto/log?reason=match_state", e.token, "", nil); s != 200 || !strings.Contains(b, `"match_state":2`) {
+		t.Fatalf("log by reason: %d %s", s, b)
 	}
 }
 
@@ -657,6 +701,7 @@ func TestAuto_PutChecks(t *testing.T) {
 		"profit_max":         `{"preset":{"id":"p","name":"n"},"filter":` + strings.Replace(autoFilterJSON, `"profit_max":null`, `"profit_max":101`, 1) + `}`,
 		"min_age":            `{"preset":{"id":"p","name":"n"},"filter":` + strings.Replace(autoFilterJSON, `"min_age_sec":0`, `"min_age_sec":3601`, 1) + `}`,
 		"three_leg":          `{"preset":{"id":"p","name":"n"},"filter":` + strings.Replace(autoFilterJSON, `"include"`, `"all"`, 1) + `}`,
+		"match_state":        `{"preset":{"id":"p","name":"n"},"filter":` + strings.Replace(autoFilterJSON, `"live_state":"all"`, `"live_state":"all","match_state":"break"`, 1) + `}`,
 		"bankroll whole":     `{"bankroll":{"mode":"split","total":100.5,"max_leg":0,"anchor_book":null,"rounding":1}}`,
 		"bankroll split 0":   `{"bankroll":{"mode":"split","total":0,"max_leg":500,"anchor_book":null,"rounding":1}}`,
 		"bankroll maxleg 0":  `{"bankroll":{"mode":"maxleg","total":500,"max_leg":0,"anchor_book":null,"rounding":1}}`,

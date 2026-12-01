@@ -25,7 +25,8 @@ type Arb struct {
 	StartTime       int64   `json:"start_time"`
 	// MatchState, MatchStateText, MatchStateSince: the match's state ("running", "break", "interrupted",
 	// "unknown"; "" = unknown), the book's own text and since when (ms) — the arb's (the engine's pick among the
-	// stakes; Repick picks again among the re-picked stakes). Information only: no filter step reads them.
+	// stakes; Repick picks again among the re-picked stakes). Read by the filter's match_state step (with the
+	// stakes' states).
 	MatchState      string `json:"match_state,omitempty"`
 	MatchStateText  string `json:"match_state_text,omitempty"`
 	MatchStateSince int64  `json:"match_state_since,omitempty"`
@@ -85,7 +86,8 @@ func (a Arb) FirstSeen() int64 {
 type Filter struct {
 	Bookmakers     []string            `json:"bookmakers"`
 	Sports         []string            `json:"sports"`
-	LiveState      string              `json:"live_state"` // all | live | prematch
+	LiveState      string              `json:"live_state"`  // all | live | prematch
+	MatchState     string              `json:"match_state"` // "" | all | hide_break | hide_interrupted | only_interrupted
 	ProfitMin      *float64            `json:"profit_min"`
 	ProfitMax      *float64            `json:"profit_max"`
 	MinAgeSec      int                 `json:"min_age_sec"`

@@ -14,6 +14,16 @@ func TestValidate_AcceptsValidAndDisabled(t *testing.T) {
 	}
 }
 
+func TestValidate_AcceptsMatchStates(t *testing.T) {
+	for _, m := range []string{"", "all", "hide_break", "hide_interrupted", "only_interrupted"} {
+		c := validConfig()
+		c.Filter.MatchState = m
+		if err := c.Validate(); err != nil {
+			t.Errorf("match_state %q rejected: %v", m, err)
+		}
+	}
+}
+
 func TestValidate_RejectsBadFields(t *testing.T) {
 	cases := map[string]func(c *BotConfig){
 		"no preset":    func(c *BotConfig) { c.Preset = nil },
@@ -21,6 +31,7 @@ func TestValidate_RejectsBadFields(t *testing.T) {
 		"live state":   func(c *BotConfig) { c.Filter.LiveState = "sometimes" },
 		"min age":      func(c *BotConfig) { c.Filter.MinAgeSec = -1 },
 		"three leg":    func(c *BotConfig) { c.Filter.ThreeLeg = "sometimes" },
+		"match state":  func(c *BotConfig) { c.Filter.MatchState = "only_break" },
 		"mode":         func(c *BotConfig) { c.Bankroll.Mode = "yolo" },
 		"split total":  func(c *BotConfig) { c.Bankroll.Total = 0 },
 		"maxleg max":   func(c *BotConfig) { c.Bankroll.Mode = "maxleg"; c.Bankroll.MaxLeg = 0 },

@@ -315,12 +315,13 @@ func validAutoPreset(p autoPreset) bool {
 	return runeLen(p.ID) >= 1 && runeLen(p.ID) <= 64 && runeLen(p.Name) >= 1 && runeLen(p.Name) <= 100
 }
 
-// validAutoFilter: bookmakers 1–20 ids, sports null or ≤ 40 of ≤ 40 characters, live_state, profit bounds null or
-// 0–100, min_age_sec 0–3600, three_leg, blocked_markets ≤ 40 sports × ≤ 200 types of ≤ 64 characters.
+// validAutoFilter: bookmakers 1–20 ids, sports null or ≤ 40 of ≤ 40 characters, live_state, match_state (one of
+// arbfilter.MatchStateModes), profit bounds null or 0–100, min_age_sec 0–3600, three_leg, blocked_markets ≤ 40
+// sports × ≤ 200 types of ≤ 64 characters.
 func validAutoFilter(f arbfilter.Filter) bool {
 	if len(f.Bookmakers) < 1 || len(f.Bookmakers) > 20 || len(f.Sports) > 40 || len(f.BlockedMarkets) > 40 ||
 		f.MinAgeSec < 0 || f.MinAgeSec > 3600 || (f.ThreeLeg != "include" && f.ThreeLeg != "exclude") ||
-		(f.LiveState != "all" && f.LiveState != "live" && f.LiveState != "prematch") {
+		(f.LiveState != "all" && f.LiveState != "live" && f.LiveState != "prematch") || !slices.Contains(arbfilter.MatchStateModes, f.MatchState) {
 		return false
 	}
 	for _, id := range f.Bookmakers {

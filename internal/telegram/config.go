@@ -3,6 +3,7 @@ package telegram
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/surebetter/api-gateway/internal/arbfilter"
 )
@@ -62,6 +63,9 @@ func (c BotConfig) Validate() error {
 	case "all", "live", "prematch":
 	default:
 		return fmt.Errorf("filter.live_state %q: want all, live or prematch", c.Filter.LiveState)
+	}
+	if !slices.Contains(arbfilter.MatchStateModes, c.Filter.MatchState) {
+		return fmt.Errorf("filter.match_state %q: want all, hide_break, hide_interrupted or only_interrupted", c.Filter.MatchState)
 	}
 	if c.Filter.ThreeLeg != "include" && c.Filter.ThreeLeg != "exclude" {
 		return fmt.Errorf("filter.three_leg %q: want include or exclude", c.Filter.ThreeLeg)
