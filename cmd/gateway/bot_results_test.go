@@ -194,23 +194,28 @@ func TestBot_ResultsOpenAndPost(t *testing.T) {
 
 	// Validation: bad items answered one by one.
 	s, rs := post(code, `{"results":[`+strings.Join([]string{
-		item(0, "tipsport-1", "won", 2000, ""),            // payout far from 2080
-		item(0, "tipsport-1", "half_won", 1540, ""),       // half on a market that cannot push
-		item(0, "tipsport-1", "open", 0, ""),              // not a result
-		item(0, "tipsport-1", "won", -1, ""),              // negative
-		item(0, "tipsport-2", "won", 2080, ""),            // another window
-		item(1, "betano-1", "lost", 0, `,"settledAt":0`),  // no time (the later key wins in Go's decoder)
+		item(0, "tipsport-1", "won", 2000, ""),           // payout far from 2080
+		item(0, "tipsport-1", "half_won", 1540, ""),      // half on a market that cannot push
+		item(0, "tipsport-1", "open", 0, ""),             // not a result
+		item(0, "tipsport-1", "cashed_out", 2100, ""),    // more than the win (2080)
+		item(0, "tipsport-1", "won", -1, ""),             // negative
+		item(0, "tipsport-2", "won", 2080, ""),           // another window
+		item(1, "betano-1", "lost", 0, `,"settledAt":0`), // no time (the later key wins in Go's decoder)
 		`{"orderId":"nope","leg":0,"windowId":"tipsport-1","result":"won","payout":1,"settledAt":1}`,
 	}, ",")+`]}`)
-	if s != 200 || statuses(rs) != "bad_result,bad_result,bad_result,bad_result,not_found,bad_result,not_found" {
+	if s != 200 || statuses(rs) != "bad_result,bad_result,bad_result,bad_result,bad_result,not_found,bad_result,not_found" {
 		t.Fatalf("validation: %d %v", s, rs)
 	}
 	if s, rs := post(other, `{"results":[`+item(0, "tipsport-1", "won", 2080, "")+`]}`); s != 200 || statuses(rs) != "not_found" {
 		t.Fatalf("another agent: %d %v", s, rs)
 	}
 
+	// A ticket id: another than the leg's own, or one another leg holds, is refused.
+	if _, rs := post(code, `{"results":[`+item(0, "tipsport-1", "won", 2080, `,"ticketId":"OTHER"`)+`,`+item(1, "betano-1", "lost", 0, `,"ticketId":"T-1"`)+`]}`); statuses(rs) != "bad_result,bad_result" {
+		t.Fatalf("ticket ids: %v", rs)
+	}
 	// Stored: won within the 1 Kč slack (as reported), lost with a ticket id for a leg that has none.
-	s, rs = post(code, `{"results":[`+item(0, "tipsport-1", "won", 2079.5, `,"ticketId":"OTHER"`)+`,`+item(1, "betano-1", "lost", 0, `,"ticketId":"B-7"`)+`]}`)
+	s, rs = post(code, `{"results":[`+item(0, "tipsport-1", "won", 2079.5, `,"ticketId":"T-1"`)+`,`+item(1, "betano-1", "lost", 0, `,"ticketId":"B-7"`)+`]}`)
 	if s != 200 || statuses(rs) != "ok,ok" {
 		t.Fatalf("store: %d %v", s, rs)
 	}

@@ -132,7 +132,8 @@ type resultStatus struct {
 }
 
 // validResult checks an item against its stored leg l at now: a known result, a finite payout 0–maxKc within
-// payoutSlack of the computed one (not for cashed_out), half results on a voidable leg only, settledAt in (0, now + 5 min].
+// payoutSlack of the computed one (cashed_out: at most the win), half results on a voidable leg only, settledAt in
+// (0, now + 5 min].
 func validResult(in resultItem, l accounts.BotLedgerLeg, now int64) bool {
 	if !botResults[in.Result] || in.Payout == nil || in.SettledAt == nil {
 		return false
@@ -145,7 +146,7 @@ func validResult(in resultItem, l accounts.BotLedgerLeg, now int64) bool {
 		return false
 	}
 	if in.Result == "cashed_out" {
-		return true
+		return p <= l.Stake*l.Odds+payoutSlack // a cashout never pays more than the win
 	}
 	want := legPayout(in.Result, l.Stake, l.Odds, nil)
 	return want != nil && math.Abs(p-*want) <= payoutSlack+1e-9
@@ -169,11 +170,25 @@ func (b *botHub) applyResult(userID, codeID int64, in resultItem, now int64) (st
 	if !validResult(in, l, now) {
 		return resultBad, nil
 	}
+	// A ticket id is one leg's: another than the leg's own, or one another leg of the user holds, is refused.
+	ticket := ticketIDOf(in.TicketID)
+	if ticket != "" {
+		if l.TicketID != "" && l.TicketID != ticket {
+			return resultBad, nil
+		}
+		elsewhere, err := b.acc.BotLedgerTicketElsewhere(userID, ticket, in.OrderID, in.Leg)
+		if err != nil {
+			return "", err
+		}
+		if elsewhere {
+			return resultBad, nil
+		}
+	}
 	payout := round(*in.Payout, 2)
 	if l.ResultSource == "bot" && l.Result == in.Result && l.Payout != nil && cents(*l.Payout) == cents(payout) {
 		return resultSame, nil
 	}
-	ok, err := b.acc.SetBotLedgerResultByBot(userID, in.OrderID, in.Leg, in.Result, payout, *in.SettledAt, ticketIDOf(in.TicketID), now)
+	ok, err := b.acc.SetBotLedgerResultByBot(userID, in.OrderID, in.Leg, in.Result, payout, *in.SettledAt, ticket, now)
 	if err != nil {
 		return "", err
 	}

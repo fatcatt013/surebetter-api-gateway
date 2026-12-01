@@ -262,3 +262,11 @@ func (s *Service) SetBotLedgerResultByBot(userID int64, orderID string, leg int,
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+// BotLedgerTicketElsewhere: ticketID is stored on another ledger leg of userID than (orderID, leg).
+func (s *Service) BotLedgerTicketElsewhere(userID int64, ticketID, orderID string, leg int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM bot_ledger_legs WHERE user_id = ? AND ticket_id = ? AND NOT (order_id = ? AND leg = ?)`,
+		userID, ticketID, orderID, leg).Scan(&n)
+	return n > 0, err
+}
