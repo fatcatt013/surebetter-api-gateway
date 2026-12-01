@@ -169,7 +169,7 @@ func (n *Notifier) Load(ctx context.Context) error {
 	}
 	cfg.Normalize()
 	if !slices.Contains(botMatchStates, cfg.Filter.MatchState) {
-		// only_interrupted, stored on 2026-12-01 before it became an auto-mode-only value: the bot reads it as all
+		// an auto-mode-only value (only_interrupted, stored on 2026-12-01 before it became one): the bot reads it as all
 		cfg.Filter.MatchState = "all"
 	}
 	n.cfgMu.Lock()

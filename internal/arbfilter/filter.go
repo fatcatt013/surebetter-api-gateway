@@ -121,9 +121,10 @@ func Reject(a Arb, f Filter, nowMs int64) string {
 	return ""
 }
 
-// MatchStateModes are the values the auto mode's Filter.MatchState may be saved with ("" = all). only_interrupted is set
-// from the app's Bots › Auto page, never a preset; the Telegram bot takes the others only (telegram.BotConfig.Validate).
-var MatchStateModes = []string{"", "all", "hide_break", "hide_interrupted", "only_interrupted"}
+// MatchStateModes are the values the auto mode's Filter.MatchState may be saved with ("" = all). only_stopped is set
+// from the app's Bots › Auto page, never a preset; only_interrupted is legacy (saved on 2026-12-01, the app no longer
+// offers it) and still applied. The Telegram bot takes neither (telegram.BotConfig.Validate).
+var MatchStateModes = []string{"", "all", "hide_break", "hide_interrupted", "only_stopped", "only_interrupted"}
 
 // isMatchState reports whether the arb's own state or any stake's is state (the alternatives are not read) — the
 // app's passesMatchState (surebetter-frontend util/match-state.ts).
@@ -140,13 +141,17 @@ func isMatchState(a Arb, state string) bool {
 }
 
 // passesMatchState is the filter's match_state step: "hide_break" drops a break arb, "hide_interrupted" an
-// interrupted one, "only_interrupted" every arb that is not interrupted; "", "all" or anything else keeps it.
+// interrupted one, "only_stopped" every arb that is neither break nor interrupted (the match stopped: half-time, a
+// period break, rain…), "only_interrupted" (legacy) every arb that is not interrupted; "", "all" or anything else
+// keeps it.
 func passesMatchState(a Arb, mode string) bool {
 	switch mode {
 	case "hide_break":
 		return !isMatchState(a, "break")
 	case "hide_interrupted":
 		return !isMatchState(a, "interrupted")
+	case "only_stopped":
+		return isMatchState(a, "break") || isMatchState(a, "interrupted")
 	case "only_interrupted":
 		return isMatchState(a, "interrupted")
 	}

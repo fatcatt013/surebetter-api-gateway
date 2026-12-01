@@ -87,7 +87,7 @@ type Filter struct {
 	Bookmakers     []string            `json:"bookmakers"`
 	Sports         []string            `json:"sports"`
 	LiveState      string              `json:"live_state"`  // all | live | prematch
-	MatchState     string              `json:"match_state"` // "" | all | hide_break | hide_interrupted | only_interrupted (auto mode only)
+	MatchState     string              `json:"match_state"` // "" | all | hide_break | hide_interrupted | only_stopped | only_interrupted (the last two auto mode only)
 	ProfitMin      *float64            `json:"profit_min"`
 	ProfitMax      *float64            `json:"profit_max"`
 	MinAgeSec      int                 `json:"min_age_sec"`

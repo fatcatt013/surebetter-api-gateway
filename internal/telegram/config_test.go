@@ -24,12 +24,14 @@ func TestValidate_AcceptsMatchStates(t *testing.T) {
 	}
 }
 
-// only_interrupted is the bots' auto mode's (Bots › Auto), not the Telegram bot's.
-func TestValidate_RejectsOnlyInterrupted(t *testing.T) {
-	c := validConfig()
-	c.Filter.MatchState = "only_interrupted"
-	if err := c.Validate(); err == nil {
-		t.Fatal("match_state only_interrupted accepted")
+// only_stopped and the legacy only_interrupted are the bots' auto mode's (Bots › Auto), not the Telegram bot's.
+func TestValidate_RejectsAutoOnlyMatchStates(t *testing.T) {
+	for _, m := range []string{"only_stopped", "only_interrupted"} {
+		c := validConfig()
+		c.Filter.MatchState = m
+		if err := c.Validate(); err == nil {
+			t.Errorf("match_state %s accepted", m)
+		}
 	}
 }
 

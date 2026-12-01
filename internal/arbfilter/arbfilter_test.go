@@ -36,6 +36,7 @@ func TestReject_StepsInOrder(t *testing.T) {
 			f.MatchState = "only_interrupted"
 		}, StepLiveState},
 		{"match state", a, func(f *Filter) { f.MatchState = "only_interrupted"; f.Sports = []string{"football"} }, StepMatchState},
+		{"match state only stopped", a, func(f *Filter) { f.MatchState = "only_stopped"; f.Sports = []string{"football"} }, StepMatchState},
 		{"sport", a, func(f *Filter) {
 			f.Sports = []string{"football"}
 			f.BlockedMarkets = map[string][]string{"tennis": {"TOTAL_GAMES"}}
@@ -87,6 +88,7 @@ func TestReject_MatchState(t *testing.T) {
 		"hide_break":       {"arb break", "leg break", "break+interrupted"},
 		"hide_interrupted": {"arb interrupted", "leg interrupted", "break+interrupted"},
 		"only_interrupted": {"running", "arb break", "leg break", "unknown", "unknown words", "alt interrupted", "alt break"},
+		"only_stopped":     {"running", "unknown", "unknown words", "alt interrupted", "alt break"},
 	}
 	for mode, rejected := range rejects {
 		for name, a := range arbs {

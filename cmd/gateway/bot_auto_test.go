@@ -258,7 +258,7 @@ func TestAuto_Stage1CountsInOrder(t *testing.T) {
 
 func TestValidAutoFilter_MatchState(t *testing.T) {
 	for m, want := range map[string]bool{"": true, "all": true, "hide_break": true, "hide_interrupted": true, "only_interrupted": true,
-		"only_break": false, "interrupted": false, "ALL": false, " all": false} {
+		"only_stopped": true, "only_break": false, "interrupted": false, "ALL": false, " all": false} {
 		f := arbfilter.Filter{Bookmakers: []string{"tipsport"}, LiveState: "all", ThreeLeg: "include", MatchState: m}
 		if got := validAutoFilter(f); got != want {
 			t.Errorf("match_state %q: valid = %v, want %v", m, got, want)
@@ -296,6 +296,46 @@ func TestAuto_Stage1MatchStateOnlyInterrupted(t *testing.T) {
 	}
 	if s, b := request(t, e.srv, "GET", "/api/me/bot/auto/log?reason=match_state", e.token, "", nil); s != 200 || !strings.Contains(b, `"match_state":2`) {
 		t.Fatalf("log by reason: %d %s", s, b)
+	}
+}
+
+// only_stopped: a break or an interrupted match (the arb's or a stake's, after the re-pick) reaches stage 2; a running
+// one, an unknown one and one whose stopped leg was re-picked away are counted under match_state.
+func TestAuto_Stage1MatchStateOnlyStopped(t *testing.T) {
+	e := newAutoEnv(t, "A")
+	e.agent(tipFortIdle...)
+	e.setAuto("log", strings.Replace(autoFilterJSON, `"live_state":"all"`, `"live_state":"all","match_state":"only_stopped"`, 1), "", "")
+	two := func(id string) ArbOpportunity {
+		return e.arbOf(id, "TOTAL_GAMES", 22.5, sl("tipsport", "OVER", 2.1), sl("fortuna", "UNDER", 2.1))
+	}
+	brk := two("tennis-live:aa")
+	brk.MatchState, brk.Stakes[0].MatchState = "break", "break"
+	interrupted := two("tennis-live:bb")
+	interrupted.Stakes[1].MatchState = "interrupted"
+	running := two("tennis-live:cc")
+	running.MatchState, running.Stakes[0].MatchState, running.Stakes[1].MatchState = "running", "running", "running"
+	unknown := two("tennis-live:dd")
+	// kingsbet (no agent window) is the break leg; at the bot's books the arb is tipsport + fortuna, both running.
+	repicked := e.arbOf("tennis-live:ee", "TOTAL_GAMES", 22.5, sl("tipsport", "OVER", 2.1), sl("kingsbet", "UNDER", 2.2,
+		AltQuote{Bookmaker: "fortuna", DecimalOdds: 2.1, SourceID: "f", MatchURL: "u", MatchState: "running"}))
+	repicked.MatchState, repicked.Stakes[0].MatchState, repicked.Stakes[1].MatchState = "break", "running", "break"
+	for _, c := range []struct {
+		name string
+		opp  ArbOpportunity
+		inc  int
+	}{{"break", brk, 0}, {"interrupted", interrupted, 0}, {"running", running, 1}, {"unknown", unknown, 1}, {"re-picked away", repicked, 1}} {
+		before := e.counts()["match_state"]
+		e.eval(c.opp)
+		if got := e.counts()["match_state"]; got != before+c.inc {
+			t.Fatalf("%s: match_state count %d → %d (all %v)", c.name, before, got, e.counts())
+		}
+	}
+	got := map[string]bool{}
+	for _, l := range e.lines() {
+		got[l.EventID] = true
+	}
+	if len(got) != 2 || !got["tennis-live:aa"] || !got["tennis-live:bb"] {
+		t.Fatalf("only the break and the interrupted arb reach stage 2: %+v", e.lines())
 	}
 }
 
