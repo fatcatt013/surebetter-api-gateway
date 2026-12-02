@@ -11,7 +11,7 @@ import (
 )
 
 // JobKind is a job's kind. The numbers say nothing about priority: next() sets the order, gone queue (JobGone,
-// JobDelete, JobOrphan in arrival order) > JobTest > JobAlert > JobSend > JobEdit > JobReply.
+// JobDelete, JobDeleteMany, JobOrphan in arrival order) > JobTest > JobAlert > JobSend > JobEdit > JobReply.
 type JobKind int
 
 const (
@@ -32,7 +32,13 @@ const (
 	// result dropped. It runs last, after every arb job (gone > delete > test > alert > send > edit > reply), and at most
 	// maxQueuedReplies wait: anyone can message the bot, so its answers must never delay arb posts or alerts.
 	JobReply
+	// JobDeleteMany deletes the kept GONE messages Job.MessageIDs (≤ 100, Job.Keys their "gone:" keys) in one
+	// deleteMessages call, so clearing a backlog costs one token per hundred. Runs in the gone queue.
+	JobDeleteMany
 )
+
+// deleteManyMax is the Bot API's deleteMessages limit.
+const deleteManyMax = 100
 
 const (
 	maxQueuedReplies = 20  // more JobReply jobs than this waiting: the new one is dropped
@@ -50,14 +56,16 @@ const AlertNoRetry = 3
 
 // Job is one Bot API call. Reply, when set, receives the Result instead of the outbox callback.
 type Job struct {
-	Kind      JobKind
-	Key       string
-	MessageID int64
-	Text      string
-	Reply     chan<- Result
-	ChatID    int64        // JobAlert: the private chat
-	Done      func(Result) // JobAlert: receives the final result (nil: nobody)
-	Attempt   int          // JobAlert: retries already made (0 to AlertNoRetry)
+	Kind       JobKind
+	Key        string
+	MessageID  int64
+	Text       string
+	Reply      chan<- Result
+	ChatID     int64        // JobAlert: the private chat
+	Done       func(Result) // JobAlert: receives the final result (nil: nobody)
+	Attempt    int          // JobAlert: retries already made (0 to AlertNoRetry)
+	MessageIDs []int64      // JobDeleteMany: the messages
+	Keys       []string     // JobDeleteMany: their "gone:" keys, in the same order
 }
 
 // Result is the outcome of a Job. MessageID is the new id for sends.
@@ -114,7 +122,7 @@ func (o *Outbox) Enqueue(j Job) {
 	var dropped *Job
 	o.mu.Lock()
 	switch j.Kind {
-	case JobGone, JobDelete, JobOrphan:
+	case JobGone, JobDelete, JobDeleteMany, JobOrphan:
 		o.dropEdit(j.Key)
 		o.gone = append(o.gone, j)
 	case JobTest:
@@ -276,6 +284,8 @@ func (o *Outbox) call(ctx context.Context, j Job) (int64, error) {
 		return o.client.Send(ctx, j.Text)
 	case JobDelete:
 		return j.MessageID, o.client.Delete(ctx, j.MessageID)
+	case JobDeleteMany:
+		return 0, o.client.DeleteMany(ctx, j.MessageIDs)
 	case JobAlert, JobReply:
 		return o.client.SendTo(ctx, j.ChatID, j.Text)
 	default:

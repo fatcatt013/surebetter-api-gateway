@@ -106,3 +106,22 @@ func TestHTTPClient_DeleteAlreadyGoneIsSuccess(t *testing.T) {
 		t.Fatalf("already deleted must be nil, got %v", err)
 	}
 }
+
+func TestHTTPClient_DeleteManyPostsIDs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/deleteMessages") {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), `"message_ids":[3,4]`) {
+			t.Errorf("body = %s", body)
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+	}))
+	defer srv.Close()
+	c := NewHTTPClient("T", "1")
+	c.BaseURL = srv.URL
+	if err := c.DeleteMany(context.Background(), []int64{3, 4}); err != nil {
+		t.Fatal(err)
+	}
+}

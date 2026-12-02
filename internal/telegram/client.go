@@ -20,6 +20,7 @@ type Client interface {
 	Send(ctx context.Context, text string) (int64, error)
 	Edit(ctx context.Context, messageID int64, text string) error
 	Delete(ctx context.Context, messageID int64) error
+	DeleteMany(ctx context.Context, messageIDs []int64) error
 	SendTo(ctx context.Context, chatID int64, text string) (int64, error)
 }
 
@@ -184,6 +185,12 @@ func (c *HTTPClient) Delete(ctx context.Context, messageID int64) error {
 	if descContains(err, "message to delete not found") {
 		return nil
 	}
+	return err
+}
+
+// DeleteMany removes up to 100 messages in one call (deleteMessages); ids not found are skipped by Telegram.
+func (c *HTTPClient) DeleteMany(ctx context.Context, messageIDs []int64) error {
+	_, err := c.call(ctx, "deleteMessages", map[string]any{"chat_id": c.ChatID, "message_ids": messageIDs})
 	return err
 }
 

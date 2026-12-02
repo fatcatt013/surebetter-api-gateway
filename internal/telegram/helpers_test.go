@@ -84,6 +84,13 @@ func (s *scriptedClient) Delete(_ context.Context, id int64) error {
 	return s.pop()
 }
 
+func (s *scriptedClient) DeleteMany(_ context.Context, ids []int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, fmt.Sprintf("deleteMany:%v", ids))
+	return s.pop()
+}
+
 func (s *scriptedClient) SendTo(_ context.Context, chatID int64, text string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

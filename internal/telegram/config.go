@@ -29,12 +29,15 @@ var DefaultBankroll = Bankroll{Mode: "split", Total: 10000, MaxLeg: 3000, Curren
 
 // BotConfig is stored in Redis (telegram:bot_config) and edited through PUT /api/telegram/config.
 type BotConfig struct {
-	Enabled   bool       `json:"enabled"`
-	Preset    *PresetRef `json:"preset"`
-	Filter    Filter     `json:"filter"`
-	Bankroll  Bankroll   `json:"bankroll"`
-	UpdatedAt int64      `json:"updated_at"`
-	UpdatedBy int64      `json:"updated_by,omitempty"` // user id of the admin who saved it (0 = unknown); set by the server
+	Enabled  bool       `json:"enabled"`
+	Preset   *PresetRef `json:"preset"`
+	Filter   Filter     `json:"filter"`
+	Bankroll Bankroll   `json:"bankroll"`
+	// KeepMessages: an ended arb's message stays in the chat (edited to GONE) instead of being deleted. Switched
+	// off again, every kept message is deleted (the live ones stay). A PUT without the field keeps the stored value.
+	KeepMessages bool  `json:"keep_messages"`
+	UpdatedAt    int64 `json:"updated_at"`
+	UpdatedBy    int64 `json:"updated_by,omitempty"` // user id of the admin who saved it (0 = unknown); set by the server
 }
 
 // ValidationError marks a config the caller got wrong (HTTP 400), as opposed to a storage failure.

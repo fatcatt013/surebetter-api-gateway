@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 )
@@ -32,10 +33,22 @@ func Handler(n *Notifier, userOf func(*http.Request) int64) http.Handler {
 			unconfigured(w)
 			return
 		}
-		var c BotConfig
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&c); err != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
+		}
+		var c BotConfig
+		var has struct {
+			KeepMessages *bool `json:"keep_messages"`
+		}
+		if err := json.Unmarshal(raw, &c); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		_ = json.Unmarshal(raw, &has) // it decoded into c above
+		if has.KeepMessages == nil {
+			c.KeepMessages = n.Config().KeepMessages // an app that does not know the switch never resets it
 		}
 		c.UpdatedBy = 0
 		if userOf != nil {

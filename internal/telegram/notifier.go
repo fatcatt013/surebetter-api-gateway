@@ -33,7 +33,8 @@ type Options struct {
 	StartupGrace   time.Duration // no reconcile before this; EVICTION_TTL_S + 5s (default 125s)
 	SendPause      time.Duration // pause new sends after a permanent send failure (default 60s)
 	// GoneDeleteAfter: a gone arb's message shows GONE this long, then is deleted. 0 deletes it at
-	// once without the GONE edit (TELEGRAM_GONE_DELETE_AFTER_S).
+	// once without the GONE edit (TELEGRAM_GONE_DELETE_AFTER_S). With the config's keep_messages on, it
+	// shows GONE and stays until keep_messages is switched off (or it is too old to delete).
 	GoneDeleteAfter time.Duration
 	Present         func(key string) bool // is the arb still in the gateway's hub? (hub.Has)
 	Now             func() time.Time
@@ -46,6 +47,7 @@ type Status struct {
 	Enabled     bool   `json:"enabled"`
 	PresetName  string `json:"preset_name"`
 	Tracked     int64  `json:"tracked"`
+	Kept        int64  `json:"kept"` // ended messages still in the chat (GONE, delete pending or kept)
 	SentTotal   int64  `json:"sent_total"`
 	EditsTotal  int64  `json:"edits_total"`
 	LastSentAt  int64  `json:"last_sent_at"`
@@ -75,13 +77,18 @@ type entry struct {
 	restored  bool   // loaded at start and not seen since: an absence says nothing about when it ended
 }
 
-// fade is a message already edited to GONE; it is deleted GoneDeleteAfter later.
+// fade is a message already edited to GONE; it is deleted GoneDeleteAfter later, or, with keep_messages on,
+// once keep_messages is switched off.
 type fade struct {
 	Tracked
 	queued bool
 }
 
 const fadePrefix = "gone:"
+
+// deletableFor is how long after its send Telegram lets a bot delete a message (48 h). A kept message older
+// than this is forgotten: it stays in the chat for good.
+const deletableFor = 48 * time.Hour
 
 // orphanProbeMax bounds how many message ids after an ambiguous send are probed. One ambiguous
 // send posts at most one orphan (sends are not retried); the slack covers a few in a row.
@@ -115,7 +122,7 @@ type Notifier struct {
 	suspectAfter int64  // >0: an ambiguous send may have posted an id above this
 	suspect      *entry // the arb of that send, for the orphan's GONE text
 
-	trackedN, sentN, editsN, errorsN, droppedN atomic.Int64
+	trackedN, keptN, sentN, editsN, errorsN, droppedN atomic.Int64
 
 	stMu       sync.Mutex
 	lastSentAt int64
@@ -182,7 +189,7 @@ func (n *Notifier) Load(ctx context.Context) error {
 	now := n.opts.Now()
 	for key, t := range msgs {
 		n.maxMsgID = max(n.maxMsgID, t.MessageID)
-		if now.Sub(time.UnixMilli(t.SentAt)) > 48*time.Hour {
+		if now.Sub(time.UnixMilli(t.SentAt)) > deletableFor {
 			_ = n.store.DeleteMessage(ctx, key)
 			continue
 		}
@@ -193,6 +200,7 @@ func (n *Notifier) Load(ctx context.Context) error {
 		n.tracked[key] = &entry{Tracked: t, state: stateLive, restored: true}
 	}
 	n.trackedN.Store(int64(len(n.tracked)))
+	n.keptN.Store(int64(len(n.fading)))
 	if n.opts.Stats != nil {
 		keep := make([]int64, 0, len(n.tracked))
 		for _, e := range n.tracked {
@@ -331,7 +339,7 @@ func (n *Notifier) goGone(key string, e *entry, now time.Time, reason string) {
 		}
 		n.recordEnd(e, at, reason)
 		e.state = stateGone
-		if n.opts.GoneDeleteAfter <= 0 {
+		if n.opts.GoneDeleteAfter <= 0 && !n.Config().KeepMessages {
 			n.out.Enqueue(Job{Kind: JobDelete, Key: key, MessageID: e.MessageID})
 			return
 		}
@@ -351,11 +359,14 @@ func (n *Notifier) onResult(ctx context.Context, r Result, now time.Time) {
 			n.recordErr(r.Err, now)
 		}
 		if _, ok := n.fading[key]; ok {
-			delete(n.fading, key)
-			n.dropStored(ctx, key)
+			n.forgetFade(ctx, key)
 		} else if n.tracked[key] != nil {
 			n.untrack(ctx, key, true)
 		}
+		return
+	}
+	if r.Job.Kind == JobDeleteMany {
+		n.onDeleteMany(ctx, r, now)
 		return
 	}
 	e := n.tracked[key]
@@ -419,8 +430,35 @@ func (n *Notifier) onResult(ctx context.Context, r Result, now time.Time) {
 		fk := fadePrefix + strconv.FormatInt(e.MessageID, 10)
 		f := &fade{Tracked: Tracked{MessageID: e.MessageID, SentAt: e.SentAt, GoneAt: now.UnixMilli()}}
 		n.fading[fk] = f
+		n.keptN.Store(int64(len(n.fading)))
 		n.persist(ctx, fk, &entry{Tracked: f.Tracked})
 	}
+}
+
+// onDeleteMany: the batch is done (Telegram skips ids already deleted by hand). A batch refused as a whole
+// (e.g. one message no longer deletable) is retried one message at a time, so the rest still go.
+func (n *Notifier) onDeleteMany(ctx context.Context, r Result, now time.Time) {
+	if r.Err != nil && !retryable(r.Err) && len(r.Job.Keys) > 1 {
+		log.Warn().Err(r.Err).Int("messages", len(r.Job.Keys)).Msg("telegram: batch delete refused, deleting one by one")
+		for i, key := range r.Job.Keys {
+			n.out.Enqueue(Job{Kind: JobDelete, Key: key, MessageID: r.Job.MessageIDs[i]})
+		}
+		return
+	}
+	if r.Err != nil {
+		n.recordErr(r.Err, now)
+	}
+	for _, key := range r.Job.Keys {
+		if _, ok := n.fading[key]; ok {
+			n.forgetFade(ctx, key)
+		}
+	}
+}
+
+func (n *Notifier) forgetFade(ctx context.Context, key string) {
+	delete(n.fading, key)
+	n.keptN.Store(int64(len(n.fading)))
+	n.dropStored(ctx, key)
 }
 
 // noteSuspect records an ambiguous send. Without a known id to start from the gap cannot be
@@ -464,6 +502,7 @@ func (n *Notifier) onOrphanProbe(ctx context.Context, r Result, now time.Time) {
 	fk := fadePrefix + strconv.FormatInt(id, 10)
 	f := &fade{Tracked: Tracked{MessageID: id, SentAt: now.UnixMilli(), GoneAt: now.UnixMilli()}}
 	n.fading[fk] = f
+	n.keptN.Store(int64(len(n.fading)))
 	n.persist(ctx, fk, &entry{Tracked: f.Tracked})
 }
 
@@ -480,11 +519,42 @@ func (n *Notifier) tick(now time.Time) {
 			n.maybeSend(key, a, now)
 		}
 	}
+	n.deleteFades(now)
+}
+
+// deleteFades deletes the GONE messages whose time is up: one JobDelete, or batches of deleteManyMax when
+// several are due at once (keep_messages just switched off). With keep_messages on nothing is deleted; a
+// kept message Telegram no longer lets us delete is forgotten.
+func (n *Notifier) deleteFades(now time.Time) {
+	keep := n.Config().KeepMessages
+	var due []string
 	for fk, f := range n.fading {
-		if !f.queued && now.Sub(time.UnixMilli(f.GoneAt)) >= n.opts.GoneDeleteAfter {
-			f.queued = true
-			n.out.Enqueue(Job{Kind: JobDelete, Key: fk, MessageID: f.MessageID})
+		switch {
+		case f.queued:
+		case keep && now.Sub(time.UnixMilli(f.SentAt)) >= deletableFor:
+			n.forgetFade(context.Background(), fk)
+		case keep:
+		case now.Sub(time.UnixMilli(f.GoneAt)) >= n.opts.GoneDeleteAfter:
+			due = append(due, fk)
 		}
+	}
+	if len(due) == 1 {
+		f := n.fading[due[0]]
+		f.queued = true
+		n.out.Enqueue(Job{Kind: JobDelete, Key: due[0], MessageID: f.MessageID})
+		return
+	}
+	slices.Sort(due)
+	for len(due) > 0 {
+		chunk := due[:min(len(due), deleteManyMax)]
+		due = due[len(chunk):]
+		j := Job{Kind: JobDeleteMany, Keys: chunk, MessageIDs: make([]int64, len(chunk))}
+		for i, fk := range chunk {
+			f := n.fading[fk]
+			f.queued = true
+			j.MessageIDs[i] = f.MessageID
+		}
+		n.out.Enqueue(j)
 	}
 }
 
@@ -574,7 +644,7 @@ func (n *Notifier) Status() Status {
 	n.stMu.Lock()
 	defer n.stMu.Unlock()
 	s := Status{
-		Configured: true, Enabled: c.Enabled, Tracked: n.trackedN.Load(),
+		Configured: true, Enabled: c.Enabled, Tracked: n.trackedN.Load(), Kept: n.keptN.Load(),
 		SentTotal: n.sentN.Load(), EditsTotal: n.editsN.Load(),
 		LastSentAt: n.lastSentAt, LastError: n.lastErr, LastErrorAt: n.lastErrAt,
 	}
