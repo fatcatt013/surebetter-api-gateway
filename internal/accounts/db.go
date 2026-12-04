@@ -403,6 +403,37 @@ var migrations = []string{
 	DROP TABLE bot_alerts;
 	ALTER TABLE bot_alerts_v17 RENAME TO bot_alerts;
 	CREATE INDEX bot_alerts_user_created ON bot_alerts (user_id, created_at);`,
+	// 18: bot proxies (contract 2026-12-04-bot-proxies-contract.md §3): each user's named upstream proxies (the login
+	// sealed like the bot logins, additional data "proxy:<id>"; user_tag the masked user name; the last check result;
+	// the Prague day's reveal count) and each window's assignment (deleted with its window or its code).
+	`CREATE TABLE bot_proxies (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id     INTEGER NOT NULL REFERENCES users (id),
+		name        TEXT    NOT NULL,
+		type        TEXT    NOT NULL CHECK (type IN ('http', 'socks5')),
+		host        TEXT    NOT NULL,
+		port        INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+		secret      BLOB,
+		key_id      TEXT    NOT NULL DEFAULT '',
+		user_tag    TEXT    NOT NULL DEFAULT '',
+		updated_at  INTEGER NOT NULL,
+		check_ok    INTEGER,
+		check_ms    INTEGER NOT NULL DEFAULT 0,
+		check_ip    TEXT    NOT NULL DEFAULT '',
+		check_error TEXT    NOT NULL DEFAULT '',
+		check_at    INTEGER NOT NULL DEFAULT 0,
+		reveals_day TEXT    NOT NULL DEFAULT '',
+		reveals     INTEGER NOT NULL DEFAULT 0,
+		UNIQUE (user_id, name)
+	);
+	CREATE TABLE bot_window_proxies (
+		user_id     INTEGER NOT NULL REFERENCES users (id),
+		code_id     INTEGER NOT NULL,
+		window_id   TEXT    NOT NULL,
+		proxy_id    INTEGER NOT NULL REFERENCES bot_proxies (id),
+		PRIMARY KEY (code_id, window_id)
+	);
+	CREATE INDEX bot_window_proxies_proxy ON bot_window_proxies (proxy_id);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

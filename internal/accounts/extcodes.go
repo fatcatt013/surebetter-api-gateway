@@ -234,7 +234,7 @@ func (s *Service) ResealCodes(reseal func(SealedCode) (sealed []byte, ok bool)) 
 }
 
 // RevokeExtensionCode revokes one of userID's own codes, forgets its sealed copy (it can no longer be shown) and deletes
-// its agent's bookmaker logins (one transaction), then closes its sockets.
+// its agent's bookmaker logins and proxy assignments (one transaction), then closes its sockets.
 func (s *Service) RevokeExtensionCode(userID, id int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -252,6 +252,9 @@ func (s *Service) RevokeExtensionCode(userID, id int64) error {
 	if _, err := tx.Exec(`DELETE FROM bot_logins WHERE code_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM bot_window_proxies WHERE code_id = ?`, id); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -260,7 +263,7 @@ func (s *Service) RevokeExtensionCode(userID, id int64) error {
 }
 
 // DeleteExtensionCode deletes one of userID's own codes for good, revoked or not (ErrNotFound when none of theirs).
-// One transaction: its agent's bookmaker logins, recordings and agent row (bot_agents and bot_recordings reference the
+// One transaction: its agent's bookmaker logins, proxy assignments, recordings and agent row (bot_agents and bot_recordings reference the
 // code), the code's row, and the id raised into extension_code_ids so it is never handed out again. Then, as a revoke,
 // its sockets close (the bot alerts forget the agent first). Its orders, logs and alerts stay (their code_id is kept;
 // the agent's name reads empty from then on).
@@ -280,6 +283,7 @@ func (s *Service) DeleteExtensionCode(userID, id int64) error {
 	}
 	for _, q := range []string{
 		`DELETE FROM bot_logins WHERE code_id = ?`,
+		`DELETE FROM bot_window_proxies WHERE code_id = ?`,
 		`DELETE FROM bot_recordings WHERE code_id = ?`,
 		`DELETE FROM bot_agents WHERE code_id = ?`,
 		`DELETE FROM extension_codes WHERE id = ?`,
