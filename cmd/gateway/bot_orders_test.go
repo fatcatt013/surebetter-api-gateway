@@ -19,6 +19,7 @@ type ordersAnswer struct {
 	NextBefore *string     `json:"nextBefore"`
 	Range      botRange    `json:"range"`
 	Today      botToday    `json:"today"`
+	Target     *orderView  `json:"target"`
 }
 
 func getOrders(t *testing.T, srv *httptest.Server, token, query string) ordersAnswer {
@@ -379,5 +380,56 @@ func TestBotOrders_HistoryPages(t *testing.T) {
 	if got := getOrders(t, srv, token, "?range=all&result=placed&before="+url.QueryEscape(strconv.FormatInt(end, 10)+".a2")); histIDs(got.History) != "a1,c1" ||
 		got.NextBefore != nil {
 		t.Fatalf("the last page: %s %v", histIDs(got.History), got.NextBefore)
+	}
+}
+
+func TestBotOrders_Target(t *testing.T) {
+	srv, svc, bots := newBotServer(t)
+	clk := &botClock{t: time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)}
+	bots.now = clk.now
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, token)
+	other := userIDOf(t, svc, newUser(t, svc, "o@example.com", accounts.RoleUser))
+	add := func(id string, user int64, ended time.Time) {
+		t.Helper()
+		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: id, UserID: user, ArbKey: "arb-" + id, State: "outcome_unknown",
+			InfoJSON: `{"match":"Old"}`, LegsJSON: "[]", CreatedAt: ended.Add(-time.Minute).UnixMilli(), SentAt: ended.Add(-30 * time.Second).UnixMilli(),
+			EndedAt: ended.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Date(2026, 10, 25, 22, 59, 0, 0, time.UTC) // 25.10. 23:59 in Prague, weeks ago
+	add("3f2a91c0deadbeef", uid, old)
+	add("3f2a91c0deadbee0", uid, old) // shares the 15-character start with the one above
+	add("aa00000000000001", other, old)
+
+	// Whatever the filters (today, live only, placed only), the target is there; the history keeps its filters.
+	got := getOrders(t, srv, token, "?order=3f2a91c0deadbeef&mode=live&result=placed")
+	if got.Target == nil || got.Target.ID != "3f2a91c0deadbeef" || got.Target.EndedAt != old.UnixMilli() || got.Target.State != "outcome_unknown" ||
+		got.Target.Match != "Old" || len(got.History) != 0 {
+		t.Fatalf("target: %+v history %s", got.Target, histIDs(got.History))
+	}
+	if got := getOrders(t, srv, token, "?order=3f2a91c0deadbee"); got.Target != nil { // two ids start so
+		t.Fatalf("an ambiguous start: %+v", got.Target)
+	}
+	if got := getOrders(t, srv, token, "?order=3f2a91c0deadbee0"); got.Target == nil || got.Target.ID != "3f2a91c0deadbee0" {
+		t.Fatalf("an exact id: %+v", got.Target)
+	}
+	if got := getOrders(t, srv, token, "?order=3f2a91c0dead"); got.Target != nil {
+		t.Fatalf("an ambiguous short start: %+v", got.Target)
+	}
+	add("b1b1b1b1deadbeef", uid, old)
+	if got := getOrders(t, srv, token, "?order=b1b1b1b1"); got.Target == nil || got.Target.ID != "b1b1b1b1deadbeef" {
+		t.Fatalf("a unique start: %+v", got.Target)
+	}
+	for _, q := range []string{"?order=aa00000000000001", "?order=cccccccccccccccc", ""} { // another user's, unknown, not asked
+		if got := getOrders(t, srv, token, q); got.Target != nil {
+			t.Errorf("%q: %+v", q, got.Target)
+		}
+	}
+	for _, q := range []string{"?order=3F2A91C0DEADBEEF", "?order=3f2a91c", "?order=3f2a91c0%25", "?order=" + strings.Repeat("a", 33)} {
+		if s, b := request(t, srv, "GET", "/api/me/bot/orders"+q, token, "", nil); s != 400 || !strings.Contains(b, `"bad_query"`) {
+			t.Errorf("%s: %d %s", q, s, b)
+		}
 	}
 }

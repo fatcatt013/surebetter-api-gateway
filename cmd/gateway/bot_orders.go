@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +164,13 @@ type ordersView struct {
 	NextBefore *string  `json:"nextBefore"`
 	Range      botRange `json:"range"`
 	Today      botToday `json:"today"`
+	// Target is the order ?order= names (the user's own, any state, any day, whatever the filters); null when not
+	// asked, unknown, another user's, or a start that several ids share.
+	Target *orderView `json:"target"`
 }
+
+// orderParam is ?order=: 8–32 lower-case hex (an order id or its start, as the app's alert links carry it).
+var orderParam = regexp.MustCompile(`^[0-9a-f]{8,32}$`)
 
 // botRange counts the ended orders of the history's range, mode and source (whatever the result filter and the page).
 type botRange struct {
@@ -265,14 +272,16 @@ func parseCursor(s string) (int64, string, bool) {
 // history's range counts and today's counts. The history's range is by end time, Prague calendar days, inclusive:
 // ?from=&to= (YYYY-MM-DD; one left out = no bound on that side), ?day= (from = to = day), ?range=all (no bound), none
 // of these = today. ?mode=live|dry|all, ?result=placed|problem|all (accounts.BotOrderHistory's classes),
-// ?source=app|auto|all, ?before= a nextBefore. 400 bad_query: a date that is not one, from after to, day or range=all
-// with from/to, another mode, result, source or range, a malformed cursor. Orders are never deleted (see prune), so the history goes back to the first.
+// ?source=app|auto|all, ?before= a nextBefore, ?order= an order id or its start (target: that order, for the app to
+// open its day). 400 bad_query: a date that is not one, from after to, day or range=all with from/to, another mode,
+// result, source or range, a malformed cursor, an order that is not 8–32 lower-case hex. Orders are never deleted (see prune), so the history goes back to the first.
 func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 	userID := principalOf(r).UserID
 	now := b.now()
 	todayFrom, todayTo := pragueDayOf(now)
 	hq, ok := historyQuery(r.URL.Query(), now)
-	if !ok {
+	target := r.URL.Query().Get("order")
+	if !ok || (target != "" && !orderParam.MatchString(target)) {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_query")
 		return
 	}
@@ -303,6 +312,14 @@ func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 		var rg accounts.BotOrderRangeStats
 		if rg, err = b.acc.BotOrderRange(userID, hq); err == nil {
 			out.Range = botRange{Orders: rg.Orders, Placed: rg.Placed, Problem: rg.Problem}
+		}
+	}
+	if err == nil && target != "" {
+		var row accounts.BotOrderRow
+		var found bool
+		if row, found, err = b.acc.BotOrderByPrefix(userID, target); found {
+			v := rowView(row)
+			out.Target = &v
 		}
 	}
 	if err == nil {

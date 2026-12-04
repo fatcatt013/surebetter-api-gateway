@@ -112,6 +112,32 @@ func (s *Service) BotOrderByID(userID int64, id string) (BotOrderRow, bool, erro
 	return r, err == nil, err
 }
 
+// BotOrderByPrefix returns userID's order whose id is q or, when no id is q, the one order whose id starts with q (q is
+// lower-case hex, so LIKE needs no escaping); found false when none or several match, or q is another user's.
+func (s *Service) BotOrderByPrefix(userID int64, q string) (BotOrderRow, bool, error) {
+	if r, found, err := s.BotOrderByID(userID, q); found || err != nil {
+		return r, found, err
+	}
+	rows, err := s.db.Query(`SELECT `+botOrderColumns+` FROM bot_orders o LEFT JOIN extension_codes c ON c.id = o.code_id
+		WHERE o.user_id = ? AND o.id LIKE ? ORDER BY o.id LIMIT 2`, userID, q+"%")
+	if err != nil {
+		return BotOrderRow{}, false, err
+	}
+	defer rows.Close()
+	var got []BotOrderRow
+	for rows.Next() {
+		r, err := scanBotOrder(rows)
+		if err != nil {
+			return BotOrderRow{}, false, err
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil || len(got) != 1 {
+		return BotOrderRow{}, false, err
+	}
+	return got[0], true, nil
+}
+
 // MarkBotOrderChecked sets userID's order id checked at at, unless it already is, and returns its
 // checked time (the first one; 0 when it is not userID's order).
 func (s *Service) MarkBotOrderChecked(userID int64, id string, at int64) (int64, error) {
