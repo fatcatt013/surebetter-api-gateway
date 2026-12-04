@@ -121,6 +121,9 @@ type botHub struct {
 	// proxyGrants: when a proxy_check command went to an agent for a proxy (bot_proxies.go: it may reveal and report that
 	// proxy for 120 s). Guarded by mu.
 	proxyGrants map[proxyGrantKey]time.Time
+	// proxyBusy: the windows with a proxy command in flight, from its send until its row is written (bot_proxies.go:
+	// a second one gets 409 window_busy, so the stored row is always the agent's last applied assignment). Guarded by mu.
+	proxyBusy map[codeKey]bool
 	// ipChecks are the open one-time IP check tokens (bot_ipcheck.go), memory only, under their own mutex.
 	ipChecks *ipChecks
 }
@@ -130,7 +133,8 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 		settings: map[int64]accounts.BotSettings{}, memPause: map[int64]string{}, commands: map[string]*pendingCommand{},
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
-		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, ipChecks: newIPChecks()}
+		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},
+		ipChecks: newIPChecks()}
 }
 
 // view is userID's GET /api/me/bot body.

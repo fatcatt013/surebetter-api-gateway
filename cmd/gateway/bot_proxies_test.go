@@ -671,6 +671,68 @@ func TestBotProxies_CheckResult(t *testing.T) {
 	if c := r.list()[0].Check; c == nil || c.OK || c.Error != "not seen" || c.IP != "" {
 		t.Fatalf("failed stored: %+v", c)
 	}
+	// An empty ip is "no IP" (contract §4.2).
+	if s, b := r.agentReq("POST", path, `{"ok":true,"ip":"203.0.113.7"}`); s != 204 {
+		t.Fatalf("check: %d %s", s, b)
+	}
+	expectBot(t, r.app, "after check with an ip")
+	if s, b := r.agentReq("POST", path, `{"ok":false,"ms":20000,"ip":"","error":"check failed"}`); s != 204 {
+		t.Fatalf("empty ip: %d %s", s, b)
+	}
+	expectBot(t, r.app, "after check with an empty ip")
+	if c := r.list()[0].Check; c == nil || c.OK || c.IP != "" || c.Error != "check failed" {
+		t.Fatalf("empty ip stored: %+v", c)
+	}
+}
+
+// Proxy commands are serialised per window (contract §10): a second one for the same window while the first awaits
+// the agent's answer is 409 window_busy and never reaches the agent; another window is not held.
+func TestBotProxies_ProxyCommandsSerialisedPerWindow(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	home := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	office := r.create("office", "", "")
+	expectBot(t, r.app, "POST")
+	first := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":`+i64s(home.ID)+`}`)
+	cmd := readCommand(t, agent)
+	for _, body := range []string{`{"proxyId":` + i64s(office.ID) + `}`, `{"proxyId":null}`} {
+		if s, b := r.appReq("PUT", r.windowProxyPath(r.agent, "tipsport-1"), body); s != 409 || !strings.Contains(b, `"window_busy"`) {
+			t.Fatalf("second while the first waits: %d %s", s, b)
+		}
+	}
+	// Another window goes through meanwhile.
+	other := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-2"), `{"proxyId":`+i64s(office.ID)+`}`)
+	cmd2 := readCommand(t, agent)
+	if cmd2.WindowID != "tipsport-2" {
+		t.Fatalf("other window: %+v", cmd2)
+	}
+	postAck(t, r.srv, r.code, `{"id":"`+cmd2.ID+`","ok":true,"windowId":"tipsport-2"}`)
+	if a := <-other; a.status != 200 {
+		t.Fatalf("other window: %+v", a)
+	}
+	readType(t, agent) // proxies
+	expectBot(t, r.app, "after the other window")
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`)
+	if a := <-first; a.status != 200 {
+		t.Fatalf("first: %+v", a)
+	}
+	readType(t, agent) // proxies
+	expectBot(t, r.app, "after the first")
+	// Free again once the first is stored.
+	r.assign(agent, r.code, r.agent, "tipsport-1", i64s(office.ID))
+	mine, _ := r.svc.ListProxiesOfCode(r.agent)
+	if len(mine) != 2 || mine[0].Proxy.ID != office.ID || mine[1].Proxy.ID != office.ID {
+		t.Fatalf("rows: %+v", mine)
+	}
+	// A refused or timed-out command frees the window too.
+	done := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":null}`)
+	cmd = readCommand(t, agent)
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":false,"error":"bad_state"}`)
+	if a := <-done; a.status != 409 || !strings.Contains(a.body, "agent_refused") {
+		t.Fatalf("refused: %+v", a)
+	}
+	r.assign(agent, r.code, r.agent, "tipsport-1", "null")
 }
 
 func TestBotProxies_ProxiesMessageOnlyToTheRightProtocol10Agent(t *testing.T) {

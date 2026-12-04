@@ -488,7 +488,8 @@ func (b *botHub) storeAssignment(w http.ResponseWriter, userID, codeID int64, wi
 
 // handlePutWindowProxy is PUT /api/me/bot/agents/{agentId}/windows/{windowId}/proxy {"proxyId": n|null}: a proxy
 // command to the agent (protocol 10); only after its ok the assignment is written or deleted. 200 {"ok":true}; the
-// agent's refusal is 409 agent_refused with its message.
+// agent's refusal is 409 agent_refused with its message. One at a time per window (409 window_busy): the window is
+// held from the send until the row is written, so rows are written in the order the agent applied the commands.
 func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 	codeID, ok := agentParam(r)
 	windowID := r.PathValue("windowId")
@@ -515,6 +516,11 @@ func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 	if proxyID != nil && !b.ownProxy(w, userID, *proxyID) {
 		return
 	}
+	if !b.holdProxyWindow(codeID, windowID) {
+		accounts.WriteError(w, http.StatusConflict, "window_busy")
+		return
+	}
+	defer b.releaseProxyWindow(codeID, windowID)
 	cmd := botCommand{Action: "proxy", WindowID: windowID, ProxyID: json.RawMessage("null")}
 	if proxyID != nil {
 		cmd.ProxyID = json.RawMessage(strconv.FormatInt(*proxyID, 10))
@@ -530,6 +536,25 @@ func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 	if b.storeAssignment(w, userID, codeID, windowID, proxyID) {
 		accounts.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
+}
+
+// holdProxyWindow marks codeID's window as having a proxy command in flight; false: one already is.
+func (b *botHub) holdProxyWindow(codeID int64, windowID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := codeKey{codeID, windowID}
+	if b.proxyBusy[k] {
+		return false
+	}
+	b.proxyBusy[k] = true
+	return true
+}
+
+// releaseProxyWindow ends holdProxyWindow.
+func (b *botHub) releaseProxyWindow(codeID int64, windowID string) {
+	b.mu.Lock()
+	delete(b.proxyBusy, codeKey{codeID, windowID})
+	b.mu.Unlock()
 }
 
 // proxyCheckRoute is POST /api/me/bot/proxies/{id}/check for both callers: a Bearer code is the agent's result

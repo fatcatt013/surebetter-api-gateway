@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sync"
 	"time"
 
@@ -182,11 +183,12 @@ func (b *botHub) handleIPCheckPage(w http.ResponseWriter, r *http.Request) {
 	if ipCheckTokenPattern.MatchString(token) {
 		x = c.lookupLocked(token, b.now())
 	}
-	if x != nil && !x.seen {
+	found := x != nil
+	if found && !x.seen {
 		x.seen, x.seenIP = true, accounts.ClientIP(r)
 	}
 	c.mu.Unlock()
-	if x == nil {
+	if !found {
 		accounts.WriteError(w, http.StatusNotFound, "not_found")
 		return
 	}
@@ -197,29 +199,34 @@ func (b *botHub) handleIPCheckPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleIPCheckResult is GET /api/ipcheck/{token}/result: {"seen":false} while not seen; once seen {"seen":true, ip,
-// sameAsAgent} and the token is deleted. 404 for an unknown or expired token.
+// sameAsAgent} and the token is deleted. 404 for an unknown or expired token. What the answer says, and the deletion,
+// are decided under c.mu from copies, so a visit landing meanwhile can neither be half-read nor keep a seen token.
 func (b *botHub) handleIPCheckResult(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	c := b.ipChecks
+	var found, seen bool
+	var seenIP string
+	var agentIPs []string
 	c.mu.Lock()
-	var x *ipCheck
 	if ipCheckTokenPattern.MatchString(token) {
-		x = c.lookupLocked(token, b.now())
-	}
-	if x != nil && x.seen {
-		delete(c.m, token)
+		if x := c.lookupLocked(token, b.now()); x != nil {
+			found, seen, seenIP, agentIPs = true, x.seen, x.seenIP, slices.Clone(x.agentIPs)
+			if seen {
+				delete(c.m, token)
+			}
+		}
 	}
 	c.mu.Unlock()
 	switch {
-	case x == nil:
+	case !found:
 		accounts.WriteError(w, http.StatusNotFound, "not_found")
-	case !x.seen:
+	case !seen:
 		accounts.WriteJSON(w, http.StatusOK, map[string]bool{"seen": false})
 	default:
 		accounts.WriteJSON(w, http.StatusOK, struct {
 			Seen        bool   `json:"seen"`
 			IP          string `json:"ip"`
 			SameAsAgent bool   `json:"sameAsAgent"`
-		}{true, x.seenIP, sameAsAgent(x.seenIP, x.agentIPs)})
+		}{true, seenIP, sameAsAgent(seenIP, agentIPs)})
 	}
 }

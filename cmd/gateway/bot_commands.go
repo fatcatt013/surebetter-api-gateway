@@ -98,6 +98,15 @@ func (b *botHub) handleAddWindow(w http.ResponseWriter, r *http.Request) {
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	// The new window is held while its row is written. A proxy command already in flight for it (the app saw the
+	// window in a status before this answer) is applied after this add by the agent: its own write decides the row.
+	if !b.holdProxyWindow(codeID, res.windowID) {
+		log.Warn().Int64("user", userID).Int64("code", codeID).Str("window", res.windowID).
+			Msg("bot add with a proxy: a proxy command for the new window is in flight; its answer decides the assignment")
+		answerCommand(w, false, res)
+		return
+	}
+	defer b.releaseProxyWindow(codeID, res.windowID)
 	if !b.storeAssignment(w, userID, codeID, res.windowID, in.ProxyID) {
 		return
 	}

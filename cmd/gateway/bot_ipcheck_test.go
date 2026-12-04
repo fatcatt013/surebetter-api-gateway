@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -168,5 +170,63 @@ func TestIPCheck_PublicRoutesNeedNoSession(t *testing.T) {
 	s, b, _ := r.do("GET", "/api/ipcheck/"+a.Token, "not-a-session", "", "", map[string]string{"X-Real-IP": "203.0.113.7"})
 	if s != 200 || !strings.Contains(b, "<title>ok</title>") {
 		t.Fatalf("with a bogus cookie: %d %s", s, b)
+	}
+}
+
+// Visits and result polls race: every token answers seen:true exactly once (then 404), and a seen:false never
+// follows the visit's answer. Run with -race.
+func TestIPCheck_ConcurrentVisitAndResultStayOneTime(t *testing.T) {
+	b := newBotHub(newConnRegistry(), nil)
+	api := newIPCheckAPI(b)
+	get := func(path, ip string) (int, string) {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("X-Real-IP", ip)
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		return rec.Code, strings.TrimSpace(rec.Body.String())
+	}
+	for round := 0; round < 50; round++ {
+		a, ok := b.ipChecks.create(1, []string{"198.51.100.9"}, b.now())
+		if !ok {
+			t.Fatal("create")
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		seenTrue := 0
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if s, _ := get("/api/ipcheck/"+a.Token, "203.0.113.7"); s != 200 {
+				t.Errorf("visit: %d", s)
+			}
+		}()
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					s, body := get("/api/ipcheck/"+a.Token+"/result", "198.51.100.9")
+					if s == 404 {
+						return
+					}
+					if strings.Contains(body, `"seen":true`) {
+						if body != `{"seen":true,"ip":"203.0.113.7","sameAsAgent":false}` {
+							t.Errorf("result: %s", body)
+						}
+						mu.Lock()
+						seenTrue++
+						mu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if seenTrue != 1 {
+			t.Fatalf("round %d: seen:true answered %d times", round, seenTrue)
+		}
+		if s, _ := get("/api/ipcheck/"+a.Token+"/result", "198.51.100.9"); s != 404 {
+			t.Fatalf("round %d: token kept after its result: %d", round, s)
+		}
 	}
 }
