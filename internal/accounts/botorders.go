@@ -188,17 +188,18 @@ const (
 
 // BotOrderQuery selects ended orders for the history: ended in [From, To) (Unix ms; math.MinInt64 / math.MaxInt64 for
 // no bound), Mode "live" (not a dry run), "dry" or "" (both), Result "placed", "problem" or "" (all; see the classes
-// above), and, for a next page, ended before the cursor (BeforeEnded, BeforeID) in (ended_at, id) order (BeforeID ""
+// above), Source "app", "auto" or "" (both), and, for a next page, ended before the cursor (BeforeEnded, BeforeID) in (ended_at, id) order (BeforeID ""
 // = the first page).
 type BotOrderQuery struct {
 	From, To    int64
 	Mode        string
 	Result      string
+	Source      string
 	BeforeEnded int64
 	BeforeID    string
 }
 
-// BotOrderRangeStats counts the ended orders of a range (mode applied, result not): all, placed, problems.
+// BotOrderRangeStats counts the ended orders of a range (mode and source applied, result not): all, placed, problems.
 type BotOrderRangeStats struct {
 	Orders  int
 	Placed  int
@@ -214,6 +215,10 @@ func (q BotOrderQuery) where(userID int64) (string, []any) {
 		w += ` AND o.dry_run = 0`
 	case "dry":
 		w += ` AND o.dry_run = 1`
+	}
+	if q.Source != "" {
+		w += ` AND o.source = ?`
+		args = append(args, q.Source)
 	}
 	return w, args
 }
@@ -248,7 +253,7 @@ func (s *Service) BotOrderHistory(userID int64, q BotOrderQuery, limit int) ([]B
 	return out, rows.Err()
 }
 
-// BotOrderRange counts userID's ended orders in q's range and mode (q's result and cursor are ignored).
+// BotOrderRange counts userID's ended orders in q's range, mode and source (q's result and cursor are ignored).
 func (s *Service) BotOrderRange(userID int64, q BotOrderQuery) (BotOrderRangeStats, error) {
 	w, args := q.where(userID)
 	var st BotOrderRangeStats

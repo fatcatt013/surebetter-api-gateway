@@ -257,7 +257,11 @@ func TestBotOrders_HistoryRangeFiltersAndCounts(t *testing.T) {
 		if sent {
 			sentAt = ended.Add(-10 * time.Second).UnixMilli()
 		}
-		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: id, UserID: user, ArbKey: "arb-" + id, State: state, DryRun: dry,
+		source := sourceApp
+		if id == "a03" || id == "a09" || id == "a10" {
+			source = sourceAuto
+		}
+		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: id, UserID: user, ArbKey: "arb-" + id, State: state, DryRun: dry, Source: source,
 			InfoJSON: `{"match":"M","market":"","live":false,"profitPct":1}`, LegsJSON: "[]", FlowJSON: flow,
 			CreatedAt: ended.Add(-time.Minute).UnixMilli(), SentAt: sentAt, EndedAt: ended.UnixMilli()}); err != nil {
 			t.Fatal(err)
@@ -302,6 +306,9 @@ func TestBotOrders_HistoryRangeFiltersAndCounts(t *testing.T) {
 		{"?day=2026-10-25&result=placed", "a10,a09,a02", botRange{9, 3, 4}}, // a09: rule 5 placed
 		{"?day=2026-10-25&result=problem", "a08,a07,a05,a03", botRange{9, 3, 4}},
 		{"?day=2026-10-25&mode=live&result=problem", "a03", botRange{5, 2, 1}},
+		{"?day=2026-10-25&source=auto", "a10,a09,a03", botRange{3, 2, 1}},
+		{"?day=2026-10-25&source=app&mode=live", "a06,a04,a02", botRange{3, 1, 0}},
+		{"?day=2026-10-25&source=all", day, botRange{9, 3, 4}},
 		{"?from=2026-10-26", "c04,c03,c02,c01,a11", botRange{5, 4, 1}},
 		{"?to=2026-10-24", "a01", botRange{1, 1, 0}},
 		{"?range=all&result=placed", "c04,c03,c02,c01,a10,a09,a02,a01", botRange{15, 8, 5}},
@@ -318,7 +325,7 @@ func TestBotOrders_HistoryRangeFiltersAndCounts(t *testing.T) {
 		}
 	}
 	for _, q := range []string{"?from=2026-10-26&to=2026-10-25", "?from=2026-02-30", "?to=26-10-2026", "?mode=real", "?result=lost",
-		"?range=week", "?range=all&to=2026-10-25", "?day=2026-10-25&from=2026-10-25", "?before=abc", "?before=1.", "?before=-1.a02",
+		"?range=week", "?source=bot", "?range=all&to=2026-10-25", "?day=2026-10-25&from=2026-10-25", "?before=abc", "?before=1.", "?before=-1.a02",
 		"?before=x.a02"} {
 		if s, b := request(t, srv, "GET", "/api/me/bot/orders"+q, token, "", nil); s != 400 || !strings.Contains(b, `"bad_query"`) {
 			t.Errorf("%s: %d %s", q, s, b)

@@ -165,7 +165,7 @@ type ordersView struct {
 	Today      botToday `json:"today"`
 }
 
-// botRange counts the ended orders of the history's range and mode (whatever the result filter and the page).
+// botRange counts the ended orders of the history's range, mode and source (whatever the result filter and the page).
 type botRange struct {
 	Orders  int `json:"orders"`
 	Placed  int `json:"placed"`
@@ -229,6 +229,13 @@ func historyQuery(v url.Values, now time.Time) (accounts.BotOrderQuery, bool) {
 	default:
 		return q, false
 	}
+	switch q.Source = v.Get("source"); q.Source {
+	case "", "all":
+		q.Source = ""
+	case sourceApp, sourceAuto:
+	default:
+		return q, false
+	}
 	if b := v.Get("before"); b != "" {
 		var ok bool
 		if q.BeforeEnded, q.BeforeID, ok = parseCursor(b); !ok {
@@ -257,9 +264,9 @@ func parseCursor(s string) (int64, string, bool) {
 // ended orders the query selects, newest end first: historyPage at most, nextBefore the next page's cursor), the
 // history's range counts and today's counts. The history's range is by end time, Prague calendar days, inclusive:
 // ?from=&to= (YYYY-MM-DD; one left out = no bound on that side), ?day= (from = to = day), ?range=all (no bound), none
-// of these = today. ?mode=live|dry|all, ?result=placed|problem|all (accounts.BotOrderHistory's classes), ?before= a
-// nextBefore. 400 bad_query: a date that is not one, from after to, day or range=all with from/to, another mode,
-// result or range, a malformed cursor. Orders are never deleted (see prune), so the history goes back to the first.
+// of these = today. ?mode=live|dry|all, ?result=placed|problem|all (accounts.BotOrderHistory's classes),
+// ?source=app|auto|all, ?before= a nextBefore. 400 bad_query: a date that is not one, from after to, day or range=all
+// with from/to, another mode, result, source or range, a malformed cursor. Orders are never deleted (see prune), so the history goes back to the first.
 func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 	userID := principalOf(r).UserID
 	now := b.now()
