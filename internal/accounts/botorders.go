@@ -113,13 +113,18 @@ func (s *Service) BotOrderByID(userID int64, id string) (BotOrderRow, bool, erro
 }
 
 // BotOrderByPrefix returns userID's order whose id is q or, when no id is q, the one order whose id starts with q (q is
-// lower-case hex, so LIKE needs no escaping); found false when none or several match, or q is another user's.
+// lower-case hex: a range on the primary key); found false when none or several match, or q is another user's.
 func (s *Service) BotOrderByPrefix(userID int64, q string) (BotOrderRow, bool, error) {
 	if r, found, err := s.BotOrderByID(userID, q); found || err != nil {
 		return r, found, err
 	}
+	if q == "" {
+		return BotOrderRow{}, false, nil
+	}
+	// the ids starting with q: [q, q with its last byte one higher), on the primary key
+	upper := q[:len(q)-1] + string(rune(q[len(q)-1]+1))
 	rows, err := s.db.Query(`SELECT `+botOrderColumns+` FROM bot_orders o LEFT JOIN extension_codes c ON c.id = o.code_id
-		WHERE o.user_id = ? AND o.id LIKE ? ORDER BY o.id LIMIT 2`, userID, q+"%")
+		WHERE o.id >= ? AND o.id < ? AND o.user_id = ? ORDER BY o.id LIMIT 2`, q, upper, userID)
 	if err != nil {
 		return BotOrderRow{}, false, err
 	}
@@ -193,21 +198,33 @@ func (s *Service) EndedBotOrders(userID, from, to int64, limit int) ([]BotOrderR
 	return out, rows.Err()
 }
 
-// The history's result classes (GET /api/me/bot/orders ?result=), over an ended order's state, reason-free:
+// The history's result classes (GET /api/me/bot/orders ?result=), over an ended order's state, reason and legs:
 //   - placed: state placed (also an order confirmed late: it is turned placed).
 //   - problem: state outcome_unknown (every reason: the agent's, "No result from the agent", "agent restarted",
-//     "Gateway restarted" for a running one); state stopped once sent (sent_at > 0: only the agent stops a sent
-//     order: its error, an odds drop, a leg placed and the other not, a pause it obeyed); state cashed_out, except
-//     rule 5 (giant error: its last flow's rule "giant-error" or playbook "singleLeg"), whose cash-out is its way out.
+//     "Gateway restarted" for a running one); state stopped once sent (sent_at > 0: only the agent stops a sent order),
+//     except a harmless stop (below); state cashed_out, except rule 5 (giant error: its last flow's rule "giant-error"
+//     or playbook "singleLeg"), whose cash-out is its way out.
 //   - neither: stopped never sent (the gateway's Expired, Cancelled, Paused, Over the leg / order / day limit, and
-//     waiting orders closed as "Gateway restarted") and rule 5 cashed out.
+//     waiting orders closed as "Gateway restarted"); a harmless stop; rule 5 cashed out.
+//
+// A harmless stop (the owner's decision, 2026-12-04): a sent order the agent stopped with no leg placed, because the
+// odds dropped or because the owner paused it; nothing went wrong and no money was at risk. By the agent's reasons
+// (surebettor-bot): a pause is exactly "Paused" (Controller.pauseAll); an odds drop contains "odds dropped" (strict
+// "Tipsport odds dropped 2.10 → 2.05", "Tipsport ready: odds dropped 2.07 → 1.90 while waiting", keep mode
+// "odds dropped 2.10 → 2.02 · 3.9 % < 4 %", "Betano odds dropped 2.05 → 2.00 · …"). No leg placed: legs_json is
+// readable and none of its legs says placed: true (a leg the agent never reported, null, counts as not placed). An
+// agent error with nothing placed (any other reason) stays a problem: it errored out.
 //
 // The app's orderResult tones agree: problem = its danger (stopped) and warn (outcome unknown, cashed out) results,
-// apart from a placed order with a loss (warn, but placed) and rule 5 (ok when cashed out).
+// apart from a placed order with a loss (warn, but placed), rule 5 (ok when cashed out) and a harmless stop (danger).
 const (
-	botOrderEndedSQL   = `o.state IN ('placed', 'stopped', 'outcome_unknown', 'cashed_out')`
-	botOrderPlacedSQL  = `o.state = 'placed'`
-	botOrderProblemSQL = `(o.state = 'outcome_unknown' OR (o.state = 'stopped' AND o.sent_at > 0) OR (o.state = 'cashed_out' AND NOT
+	botOrderEndedSQL    = `o.state IN ('placed', 'stopped', 'outcome_unknown', 'cashed_out')`
+	botOrderPlacedSQL   = `o.state = 'placed'`
+	botOrderHarmlessSQL = `((o.reason = 'Paused' OR instr(o.reason, 'odds dropped') > 0) AND
+		CASE WHEN json_valid(o.legs_json) THEN NOT EXISTS (SELECT 1 FROM json_each(o.legs_json) l
+			WHERE json_extract(l.value, '$.placed') = 1) ELSE 0 END)`
+	botOrderProblemSQL = `(o.state = 'outcome_unknown' OR (o.state = 'stopped' AND o.sent_at > 0 AND NOT ` + botOrderHarmlessSQL + `)
+		OR (o.state = 'cashed_out' AND NOT
 		CASE WHEN json_valid(o.flow_json) THEN COALESCE(json_extract(o.flow_json, '$.rule') = 'giant-error'
 			OR json_extract(o.flow_json, '$.playbook') = 'singleLeg', 0) ELSE 0 END))`
 )

@@ -433,3 +433,44 @@ func TestBotOrders_Target(t *testing.T) {
 		}
 	}
 }
+
+func TestBotOrders_HarmlessStopsAreNoProblem(t *testing.T) {
+	srv, svc, bots := newBotServer(t)
+	clk := &botClock{t: time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)}
+	bots.now = clk.now
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, token)
+	end := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	const none = `[{"bookmaker":"tipsport","placed":false},{"bookmaker":"betano","placed":false}]`
+	const one = `[{"bookmaker":"tipsport","placed":true},{"bookmaker":"betano","placed":false}]`
+	const unreported = `[{"bookmaker":"tipsport"},{"bookmaker":"betano"}]`
+	for i, r := range []struct {
+		id, reason, legs string
+		dry              bool
+	}{
+		{"h1", "Paused", none, false},                                                       // the owner paused it
+		{"h2", "Tipsport odds dropped 2.10 → 2.05", none, false},                            // strict
+		{"h3", "Tipsport ready: odds dropped 2.07 → 1.90 while waiting", unreported, false}, // an agent that did not report the legs
+		{"h4", "odds dropped 2.10 → 2.02 · 3.9 % < 4 %", none, true},                        // keep mode, a dry run
+		{"p1", "Tipsport odds dropped 2.10 → 2.05", one, false},                             // a leg was placed
+		{"p2", "Paused", one, false},
+		{"p3", "Betano placeBet: stake field not found", none, false}, // an agent error, nothing placed
+		{"p4", "", none, false},
+		{"p5", "Paused", "not json", false}, // legs unreadable: not proven harmless
+		{"p6", "paused", none, false},       // not the agent's pause
+	} {
+		at := end.Add(time.Duration(i) * time.Second)
+		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: r.id, UserID: uid, ArbKey: r.id, State: "stopped", Reason: r.reason, DryRun: r.dry,
+			InfoJSON: "{}", LegsJSON: r.legs, CreatedAt: at.Add(-time.Minute).UnixMilli(), SentAt: at.Add(-30 * time.Second).UnixMilli(),
+			EndedAt: at.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := getOrders(t, srv, token, "?result=problem")
+	if ids := histIDs(got.History); ids != "p6,p5,p4,p3,p2,p1" || got.Range != (botRange{Orders: 10, Placed: 0, Problem: 6}) {
+		t.Fatalf("problems: %s %+v", ids, got.Range)
+	}
+	if got := getOrders(t, srv, token, "?mode=dry"); got.Range != (botRange{Orders: 1}) {
+		t.Fatalf("a dry odds drop: %+v", got.Range)
+	}
+}
