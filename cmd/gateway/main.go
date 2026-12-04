@@ -889,6 +889,7 @@ func main() {
 	}
 	// The open login alerts stay open: the agents do not post their results again.
 	bots.loadLoginAlerts()
+	bots.loadProxySafetyAlerts()
 	// So do the balance alerts (dismissed too): a balance still below raises nothing new after a restart.
 	bots.loadBalanceAlerts()
 	// Orders the previous process left waiting or running end now (it lost them from memory).

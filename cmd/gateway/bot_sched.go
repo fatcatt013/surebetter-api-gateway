@@ -426,7 +426,9 @@ type botEventMsg struct {
 	Bookmaker string          `json:"bookmaker,omitempty"`
 	Reason    string          `json:"reason,omitempty"`
 	Step      string          `json:"step,omitempty"`
-	Flow      json.RawMessage `json:"flow,omitempty"` // event flow only
+	Flow      json.RawMessage `json:"flow,omitempty"`      // event flow only
+	WindowID  string          `json:"window_id,omitempty"` // proxy_safety_close only
+	AgentID   int64           `json:"agent_id,omitempty"`  // proxy_safety_close only
 }
 
 // relayLocked queues ev as a botEvent of o for the user's non-bot sockets. b.mu must be held.
@@ -1135,6 +1137,7 @@ type botEventIn struct {
 	Step      string          `json:"step"`
 	Flow      json.RawMessage `json:"flow"`
 	Legs      []finalLeg      `json:"legs"`
+	WindowID  string          `json:"window_id"` // proxy_safety_close only
 }
 
 // finalLeg is one leg as a final event reports it: what was really staked.
@@ -1354,6 +1357,10 @@ func (b *botHub) handleEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Event == eventConfirmedLate {
 		b.handleConfirmedLate(w, r, in)
+		return
+	}
+	if in.Event == eventProxySafetyClose {
+		b.handleProxySafetyClose(w, r, in)
 		return
 	}
 	flow := ""

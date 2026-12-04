@@ -204,3 +204,50 @@ func TestBotAlerts_OpenBalanceAlerts(t *testing.T) {
 		t.Fatalf("open balance alerts: %+v", got)
 	}
 }
+
+// Proxy safety alerts (attention, a window, titled "Proxy safety: …") are read back on their own, never as login
+// alerts, are left open when their order is marked Checked, and a repeat updates their detail and time.
+func TestBotAlerts_ProxySafety(t *testing.T) {
+	s, _, _ := newTestService(t)
+	user, _ := mustUser(t, s, "user@example.com", RoleUser)
+	ps := func(id, window, order string, created int64) BotAlertRow {
+		return BotAlertRow{ID: id, UserID: user.UserID, Kind: "attention", Severity: "attention", AgentCodeID: 7, WindowID: window, OrderID: order,
+			Title: ProxySafetyTitlePrefix + "Betano 2 closed", Detail: "Proxy home shows the real IP", CreatedAt: created}
+	}
+	login := BotAlertRow{ID: "l1", UserID: user.UserID, Kind: "attention", Severity: "attention", AgentCodeID: 7, WindowID: "tipsport-1",
+		Title: "Log in needed", Detail: "Tipsport 1 (Home PC) · captcha", CreatedAt: 50}
+	insertAlerts(t, s, login, ps("p1", "betano-2", "", 100), ps("p2", "betano-3", "ord-1", 200), ps("p3", "betano-4", "", 300))
+	if _, _, err := s.DismissBotAlert(user.UserID, "p3", 310); err != nil {
+		t.Fatal(err)
+	}
+	logins, err := s.OpenBotLoginAlerts()
+	if err != nil || len(logins) != 1 || logins[0].ID != "l1" {
+		t.Fatalf("login read back: %v %v", alertIDs(logins), err)
+	}
+	open, err := s.OpenBotProxySafetyAlerts()
+	if err != nil || len(open) != 2 || open[0].ID != "p1" || open[1].ID != "p2" {
+		t.Fatalf("proxy safety read back: %v %v", alertIDs(open), err)
+	}
+	// The order Checked: its proxy safety alert stays open (the owner dismisses it).
+	if rows, err := s.ResolveBotOrderAlerts(user.UserID, "ord-1", 400); err != nil || len(rows) != 0 {
+		t.Fatalf("order resolve: %v %v", alertIDs(rows), err)
+	}
+	if err := s.UpdateBotAlertDetail("p1", "Chrome ran without proxy home", 500); err != nil {
+		t.Fatal(err)
+	}
+	if open, _ = s.OpenBotProxySafetyAlerts(); open[1].ID != "p1" || open[1].Detail != "Chrome ran without proxy home" || open[1].CreatedAt != 500 {
+		t.Fatalf("updated: %+v", open)
+	}
+	// A resolved alert is not updated.
+	if err := s.ResolveBotAlert("p2", 600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateBotAlertDetail("p2", "changed", 700); err != nil {
+		t.Fatal(err)
+	}
+	var detail string
+	s.db.QueryRow(`SELECT detail FROM bot_alerts WHERE id = 'p2'`).Scan(&detail)
+	if detail != "Proxy home shows the real IP" {
+		t.Fatalf("resolved alert changed: %q", detail)
+	}
+}

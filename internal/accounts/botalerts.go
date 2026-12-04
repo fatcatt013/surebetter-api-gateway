@@ -132,7 +132,30 @@ func (s *Service) DismissAllBotAlerts(userID, at int64) ([]BotAlertRow, error) {
 // returns them.
 func (s *Service) ResolveBotOrderAlerts(userID int64, orderID string, at int64) ([]BotAlertRow, error) {
 	return s.changeBotAlerts("resolved_at",
-		`user_id = ? AND order_id = ? AND kind = 'attention' AND resolved_at = 0 AND dismissed_at = 0`, at, userID, orderID)
+		`user_id = ? AND order_id = ? AND kind = 'attention' AND title NOT LIKE ? AND resolved_at = 0 AND dismissed_at = 0`, at, userID,
+		orderID, ProxySafetyTitlePrefix+"%")
+}
+
+// ProxySafetyTitlePrefix starts the title of a proxy safety alert (contract §8.9: "Proxy safety: Betano 2 closed"):
+// an attention alert about a window, at most one open per window, that only the owner's dismissal ends (an order
+// marked Checked leaves it open; the login read-back skips it).
+const ProxySafetyTitlePrefix = "Proxy safety: "
+
+// OpenBotProxySafetyAlerts returns every user's proxy safety alerts that are neither resolved nor dismissed, oldest
+// first: the gateway reads them back at start so each keeps its window's scope.
+func (s *Service) OpenBotProxySafetyAlerts() ([]BotAlertRow, error) {
+	rows, err := s.db.Query(`SELECT `+botAlertCols+` FROM bot_alerts WHERE kind = 'attention' AND window_id <> '' AND title LIKE ?
+		AND resolved_at = 0 AND dismissed_at = 0 ORDER BY created_at, id`, ProxySafetyTitlePrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	return collectBotAlerts(rows)
+}
+
+// UpdateBotAlertDetail sets an unresolved alert's detail and time (a repeat of an open proxy safety alert).
+func (s *Service) UpdateBotAlertDetail(id, detail string, at int64) error {
+	_, err := s.db.Exec(`UPDATE bot_alerts SET detail = ?, created_at = ? WHERE id = ? AND resolved_at = 0`, detail, at, id)
+	return err
 }
 
 // ResolveBotAlertsTitled resolves userID's open (not resolved, not dismissed) alerts titled title (Resume of the auto
@@ -191,8 +214,8 @@ func (s *Service) SaveBotAlertSettings(userID int64, js string) error {
 // OpenBotLoginAlerts returns every user's open login alerts (kind attention about a window and no order, neither
 // resolved nor dismissed), oldest first: the gateway reads them back at start so they keep their scope.
 func (s *Service) OpenBotLoginAlerts() ([]BotAlertRow, error) {
-	rows, err := s.db.Query(`SELECT ` + botAlertCols + ` FROM bot_alerts WHERE kind = 'attention' AND window_id <> '' AND order_id = ''
-		AND resolved_at = 0 AND dismissed_at = 0 ORDER BY created_at, id`)
+	rows, err := s.db.Query(`SELECT `+botAlertCols+` FROM bot_alerts WHERE kind = 'attention' AND window_id <> '' AND order_id = ''
+		AND title NOT LIKE ? AND resolved_at = 0 AND dismissed_at = 0 ORDER BY created_at, id`, ProxySafetyTitlePrefix+"%")
 	if err != nil {
 		return nil, err
 	}

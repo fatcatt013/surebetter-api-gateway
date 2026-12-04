@@ -19,7 +19,7 @@ const (
 
 // alertScope names what a window or agent alert is about: at most one is open per scope.
 type alertScope struct {
-	kind     string // alertWindow, alertAgent, alertLogin or alertBalance
+	kind     string // alertWindow, alertAgent, alertLogin, alertBalance or alertProxySafety
 	userID   int64
 	codeID   int64
 	windowID string // window, login and balance alerts only
@@ -253,8 +253,8 @@ func (b *botHub) resolveLocked(scope alertScope, fx *effects) {
 
 // alertsDismissed copies the dismissal of rows (just dismissed in the database) onto the engine's open window and
 // agent alerts, so their later resolution does not bring them back to the app. They stay open in the engine (one per
-// scope, and the re-alert pause after it resolves). A dismissed login alert resolves (its row only): the window's next
-// result may alert again. Call it without b.mu, before telling the app.
+// scope, and the re-alert pause after it resolves). A dismissed login or proxy safety alert resolves (its row only):
+// the window's next result or safety close may alert again. Call it without b.mu, before telling the app.
 func (b *botHub) alertsDismissed(userID int64, rows []accounts.BotAlertRow) {
 	b.mu.Lock()
 	if b.alerts == nil {
@@ -270,7 +270,7 @@ func (b *botHub) alertsDismissed(userID int64, rows []accounts.BotAlertRow) {
 	for sc, oa := range b.alerts.open {
 		if t, ok := at[oa.alert.ID]; ok && sc.userID == userID && oa.alert.DismissedAt == 0 {
 			oa.alert.DismissedAt = t
-			if sc.kind == alertLogin {
+			if sc.kind == alertLogin || sc.kind == alertProxySafety {
 				logins = append(logins, sc)
 			}
 		}
