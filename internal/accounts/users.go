@@ -115,8 +115,9 @@ func (s *Service) ListUsers() ([]UserInfo, error) {
 	return out, rows.Err()
 }
 
-// SetDisabled disables or re-enables a user. Disabling ends their sessions, deletes their bots' bookmaker logins and
-// closes their sockets; their extension codes stop authenticating while disabled. Admins cannot disable themselves.
+// SetDisabled disables or re-enables a user. Disabling ends their sessions, deletes their bots' bookmaker logins, their
+// bot proxies and window proxy assignments, and closes their sockets; their extension codes stop authenticating while
+// disabled. Admins cannot disable themselves.
 func (s *Service) SetDisabled(adminID, userID int64, disabled bool) error {
 	if adminID == userID {
 		return ErrSelf
@@ -140,6 +141,13 @@ func (s *Service) SetDisabled(adminID, userID int64, disabled bool) error {
 			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM bot_logins WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+		// Proxy logins are credentials too: the user's proxies go, their window assignments first (they reference them).
+		if _, err := tx.Exec(`DELETE FROM bot_window_proxies WHERE user_id = ?`, userID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM bot_proxies WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
 	}

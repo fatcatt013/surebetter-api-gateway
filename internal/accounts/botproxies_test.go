@@ -302,3 +302,43 @@ func TestBotProxies_Rekey(t *testing.T) {
 		}
 	}
 }
+
+// Disabling a user deletes their proxies and window assignments (proxy logins are credentials, like bot logins);
+// another user's stay. Enabling again does not bring them back.
+func TestBotProxies_DisableDeletesTheUsersProxies(t *testing.T) {
+	s, _, _ := newTestService(t)
+	p, _ := mustUser(t, s, "u@example.com", RoleUser)
+	o, _ := mustUser(t, s, "o@example.com", RoleUser)
+	admin, _ := mustUser(t, s, "admin@example.com", RoleAdmin)
+	code, _ := s.CreateCode(p.UserID, "A", KindBot)
+	otherCode, _ := s.CreateCode(o.UserID, "O", KindBot)
+	mine, _ := s.CreateBotProxy(proxyRow(p.UserID, "home"), sealAs("k1"))
+	s.CreateBotProxy(proxyRow(p.UserID, "office"), nil)
+	theirs, _ := s.CreateBotProxy(proxyRow(o.UserID, "theirs"), sealAs("k1"))
+	if err := s.SetWindowProxy(p.UserID, code.ID, "tipsport-1", mine.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetWindowProxy(o.UserID, otherCode.ID, "betano-1", theirs.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDisabled(admin.UserID, p.UserID, true); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT (SELECT COUNT(*) FROM bot_proxies WHERE user_id = ?) + (SELECT COUNT(*) FROM bot_window_proxies WHERE user_id = ?)`,
+		p.UserID, p.UserID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("disabled user's rows: %d %v", n, err)
+	}
+	if l, _ := s.ListBotProxies(o.UserID); len(l) != 1 {
+		t.Fatalf("another user's proxies: %+v", l)
+	}
+	if on, _ := s.ProxyAssignedToCode(otherCode.ID, theirs.ID); !on {
+		t.Fatal("another user's assignment deleted")
+	}
+	if err := s.SetDisabled(admin.UserID, p.UserID, false); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := s.ListBotProxies(p.UserID); len(l) != 0 {
+		t.Fatalf("after enable: %+v", l)
+	}
+}
