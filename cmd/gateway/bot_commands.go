@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -36,6 +37,10 @@ type commandResult struct {
 	err      string
 	message  string
 	result   json.RawMessage // try: the agent's answer (a compact JSON object)
+	// proxy and add-with-proxy (applyProxyAnswer): applied is true when the gateway wrote or deleted the window's
+	// assignment row, stored the write's error (nil when applied or nothing was to be written).
+	applied bool
+	stored  error
 }
 
 // pendingCommand is a command sent to an agent whose answer an app request is waiting for.
@@ -45,6 +50,10 @@ type pendingCommand struct {
 	action         string             // the command's action (an ok to remove deletes the window's login)
 	try            bool               // a Try: its ok answer must carry a result
 	done           chan commandResult // buffered (1): the answer never blocks
+	// proxy is set for proxy and add-with-proxy commands: the assignment the answer stores. It lives on the pending
+	// command, so an answer that comes after the app stopped waiting (504, a closed tab) is still stored; a proxy
+	// command holds its window (proxyBusy) until then or until proxyAckWait.
+	proxy *proxyTarget
 }
 
 // maxTryResult is the largest Try result (compact JSON) an agent may answer with.
@@ -61,7 +70,8 @@ var (
 
 // handleAddWindow is POST /api/me/bot/agents/{agentId}/windows {"bookmaker","proxyId"?}. With a proxyId (one of the
 // user's proxies; the proxies' feature switch and HTTPS rule apply, protocol 10 needed) the add command carries it and,
-// after the agent's ok, the new window's assignment is stored and the agent gets {"type":"proxies"}.
+// on the agent's ok (handleCommandAck, also after the app stopped waiting), the new window's assignment is stored and
+// the agent gets {"type":"proxies"}. A failed store still answers 200 with the window id (the window exists).
 func (b *botHub) handleAddWindow(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Bookmaker string `json:"bookmaker"`
@@ -85,32 +95,10 @@ func (b *botHub) handleAddWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cmd.ProxyID = json.RawMessage(strconv.FormatInt(*in.ProxyID, 10))
-	res, answered := b.askAgent(w, r, codeID, cmd, proxyProto)
-	if !answered {
-		return
+	res, answered := b.askAgent(w, r, codeID, cmd, proxyProto, &proxyTarget{proxyID: in.ProxyID})
+	if answered {
+		answerCommand(w, false, res) // a store error was logged by applyProxyAnswer
 	}
-	if !res.ok {
-		answerCommand(w, false, res)
-		return
-	}
-	if !windowIDPattern.MatchString(res.windowID) {
-		log.Error().Int64("user", userID).Int64("code", codeID).Msg("bot add with a proxy: the agent named no window; nothing stored")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
-	}
-	// The new window is held while its row is written. A proxy command already in flight for it (the app saw the
-	// window in a status before this answer) is applied after this add by the agent: its own write decides the row.
-	if !b.holdProxyWindow(codeID, res.windowID) {
-		log.Warn().Int64("user", userID).Int64("code", codeID).Str("window", res.windowID).
-			Msg("bot add with a proxy: a proxy command for the new window is in flight; its answer decides the assignment")
-		answerCommand(w, false, res)
-		return
-	}
-	defer b.releaseProxyWindow(codeID, res.windowID)
-	if !b.storeAssignment(w, userID, codeID, res.windowID, in.ProxyID) {
-		return
-	}
-	answerCommand(w, false, res)
 }
 
 // handleWindowAction is POST /api/me/bot/agents/{agentId}/windows/{windowId}/{action}.
@@ -120,6 +108,15 @@ func (b *botHub) handleWindowAction(w http.ResponseWriter, r *http.Request) {
 	if !ok || !windowActions[cmd.Action] || !windowIDPattern.MatchString(cmd.WindowID) {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_command")
 		return
+	}
+	if cmd.Action == "remove" {
+		// A remove waits for no proxy command of the window (and holds it off): an assignment written after the
+		// window is gone would stay for good and pass to a later window with the same id.
+		if !b.holdProxyWindow(codeID, cmd.WindowID) {
+			accounts.WriteError(w, http.StatusConflict, "window_busy")
+			return
+		}
+		defer b.releaseProxyWindow(codeID, cmd.WindowID)
 	}
 	b.runCommand(w, r, codeID, cmd)
 }
@@ -172,7 +169,7 @@ func validTryLevels(in botOrderIn) bool {
 // runCommand sends cmd to agent codeID and answers the app with the agent's answer (askAgent): a window command's
 // {ok, windowId}, a Try's result, or the agent's refusal.
 func (b *botHub) runCommand(w http.ResponseWriter, r *http.Request, codeID int64, cmd botCommand) {
-	if res, answered := b.askAgent(w, r, codeID, cmd, 0); answered {
+	if res, answered := b.askAgent(w, r, codeID, cmd, 0, nil); answered {
 		answerCommand(w, cmd.Action == "try", res)
 	}
 }
@@ -194,8 +191,11 @@ func answerCommand(w http.ResponseWriter, try bool, res commandResult) {
 // code; 409 agent_offline: no socket, an agent older than protocol 2 (window commands without minProto), or its
 // socket does not take the command; 409 agent_update: a Try to an online agent older than protocol 3, or a command
 // with minProto (protocol 10: proxy, add with a proxy) to an online agent older than that; 409 window_busy: the window
-// is reserved for an order (the agent is not asked); 504 agent_timeout.
-func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, cmd botCommand, minProto int) (commandResult, bool) {
+// is reserved for an order, or (a proxy command) another proxy command or a remove of it is in flight (the agent is
+// not asked); 504 agent_timeout. With target (proxy, add with a proxy) the answer is stored by handleCommandAck
+// whoever waits: the request's cancel does not end the wait, and after a 504 the command stays pending (proxyAckWait).
+func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, cmd botCommand, minProto int,
+	target *proxyTarget) (commandResult, bool) {
 	userID := principalOf(r).UserID
 	if ok, err := b.agentOf(userID, codeID); err != nil {
 		log.Error().Err(err).Msg("bot code lookup failed")
@@ -211,7 +211,8 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 		Command botCommand `json:"command"`
 	}{"command", cmd})
 	pc := &pendingCommand{userID: userID, codeID: codeID, windowID: cmd.WindowID, action: cmd.Action, try: cmd.Action == "try",
-		done: make(chan commandResult, 1)}
+		done: make(chan commandResult, 1), proxy: target}
+	hold := target != nil && cmd.WindowID != "" // a proxy command holds its window
 	b.mu.Lock()
 	p := b.presenceLocked(userID, codeID)
 	switch {
@@ -223,14 +224,21 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "agent_update")
 		return commandResult{}, false
-	case cmd.WindowID != "" && b.reservedLocked(userID)[codeID][cmd.WindowID] != "":
+	case cmd.WindowID != "" && b.reservedLocked(userID)[codeID][cmd.WindowID] != "",
+		hold && b.proxyBusy[codeKey{codeID, cmd.WindowID}]:
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "window_busy")
 		return commandResult{}, false
 	}
 	b.commands[cmd.ID] = pc
+	if hold {
+		b.proxyBusy[codeKey{codeID, cmd.WindowID}] = true
+	}
 	if !p.client.trySend(payload) {
 		delete(b.commands, cmd.ID)
+		if hold {
+			delete(b.proxyBusy, codeKey{codeID, cmd.WindowID})
+		}
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "agent_offline")
 		return commandResult{}, false
@@ -239,15 +247,22 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 	log.Info().Int64("user", userID).Int64("code", codeID).Str("command", cmd.ID).Str("action", cmd.Action).
 		Str("window", cmd.WindowID).Str("bookmaker", cmd.Bookmaker).Msg("bot window command sent")
 
+	ctx := r.Context()
+	if target != nil {
+		ctx = context.WithoutCancel(ctx)
+		time.AfterFunc(proxyAckWait, func() { b.expireProxyCommand(cmd.ID) })
+	}
 	timer := time.NewTimer(commandWait)
 	defer timer.Stop()
 	select {
 	case res := <-pc.done:
 		return res, true
 	case <-timer.C:
-		b.forgetCommand(cmd.ID)
+		if target == nil {
+			b.forgetCommand(cmd.ID)
+		}
 		accounts.WriteError(w, http.StatusGatewayTimeout, "agent_timeout")
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		b.forgetCommand(cmd.ID)
 	}
 	return commandResult{}, false
@@ -315,8 +330,12 @@ func (b *botHub) handleCommandAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(b.commands, in.ID)
-	pc.done <- commandResult{ok: *in.OK, windowID: in.WindowID, err: in.Error, message: in.Message, result: result}
 	b.mu.Unlock()
+	res := commandResult{ok: *in.OK, windowID: in.WindowID, err: in.Error, message: in.Message, result: result}
+	if pc.proxy != nil {
+		res = b.applyProxyAnswer(pc, res) // stored here, so an answer the app no longer waits for counts too
+	}
+	pc.done <- res // buffered (1), and the entry is gone: the only send
 	if pc.action == "remove" && *in.OK && pc.windowID != "" {
 		b.loginRemoved(pc.userID, pc.codeID, pc.windowID) // the window is gone: so is its login
 		b.proxyRemoved(pc.userID, pc.codeID, pc.windowID) // and its proxy assignment

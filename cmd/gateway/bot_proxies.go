@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,28 +27,29 @@ import (
 // proxy and proxy_check commands and proxyId on add.
 const proxyProto = 10
 
-// revealsPerProxyDay caps the reveals of one proxy's login per Prague day.
-const revealsPerProxyDay = 200
-
 // maxProxyBody is the largest body of a proxy POST or PUT.
 const maxProxyBody = 2 << 10
 
-// checkGrantFor is how long a proxy_check command lets its agent reveal and report that proxy.
-const checkGrantFor = 120 * time.Second
+// proxyAckWait is how long a proxy command (proxy, add with a proxy) stays pending after it was sent: its answer is
+// stored until then even when the app stopped waiting (504 after commandWait, a closed tab), and a proxy command holds
+// its window until its answer or this (a var so a test can shorten it).
+var proxyAckWait = 2 * time.Minute
 
 var (
 	proxiesMsg = []byte(`{"type":"proxies"}`)
 	// proxyHostPattern is a host name (the contract's pattern without its length lookahead, checked apart: 1–253).
-	proxyHostPattern  = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
-	proxyPortPattern  = regexp.MustCompile(`^[0-9]{1,5}$`)
-	errBadProxy       = errors.New("bad_proxy")
-	errProxyFailing   = errors.New("proxy_failing")
-	errNoProxyLogin   = errors.New("no_login")
-	errTooManyProxyRv = errors.New("too_many_reveals")
+	proxyHostPattern = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+	proxyPortPattern = regexp.MustCompile(`^[0-9]{1,5}$`)
+	errBadProxy      = errors.New("bad_proxy")
+	errProxyFailing  = errors.New("proxy_failing")
+	errNoNewWindow   = errors.New("the agent named no window")
 )
 
-// proxyGrantKey is a proxy_check command's grant: the agent it went to and the proxy.
-type proxyGrantKey struct{ codeID, proxyID int64 }
+// proxyTarget is what a proxy command (or an add with a proxy) stores after the agent's ok: the window's proxy, or
+// nil = none. The window is the command's (proxy) or the one the agent's answer names (add).
+type proxyTarget struct {
+	proxyID *int64
+}
 
 // proxyUserTag is a proxy user name as the app's list shows it: the first 2 and last 2 runes joined by "…" (4 runes
 // or fewer: the first rune and "…"); "" for no user name.
@@ -375,12 +378,14 @@ func (b *botHub) handlePutProxy(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, err, "bot proxy update failed")
 		return
 	}
+	log.Info().Int64("user", userID).Int64("proxy", id).Msg("bot proxy saved")
+	b.proxyChanged(userID, id)
 	uses, err := b.acc.BotProxyUses(userID)
 	if err != nil {
 		log.Error().Err(err).Msg("bot proxy uses failed")
+		accounts.WriteError(w, http.StatusInternalServerError, "internal") // saved; the app re-reads on {"type":"bot"}
+		return
 	}
-	log.Info().Int64("user", userID).Int64("proxy", id).Msg("bot proxy saved")
-	b.proxyChanged(userID, id)
 	accounts.WriteJSON(w, http.StatusOK, proxyViewOf(stored, uses[id]))
 }
 
@@ -424,6 +429,17 @@ func (b *botHub) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := principalOf(r).UserID
+	// A proxy command naming it that awaits its answer counts as a use: its row may still be written.
+	if pending := b.pendingProxyUses(id); len(pending) > 0 {
+		used, err := b.acc.BotProxyUses(userID)
+		if err != nil {
+			log.Error().Err(err).Msg("bot proxy uses failed")
+			accounts.WriteError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		accounts.WriteJSON(w, http.StatusConflict, map[string]any{"error": "proxy_in_use", "usedBy": append(usesView(used[id]), pending...)})
+		return
+	}
 	uses, err := b.acc.DeleteBotProxy(userID, id)
 	if errors.Is(err, accounts.ErrProxyInUse) {
 		accounts.WriteJSON(w, http.StatusConflict, map[string]any{"error": "proxy_in_use", "usedBy": usesView(uses)})
@@ -453,26 +469,36 @@ func (b *botHub) ownProxy(w http.ResponseWriter, userID, proxyID int64) bool {
 	return true
 }
 
-// storeAssignment writes (proxyID set) or deletes (nil) codeID's window assignment after the agent's ok, then sends
-// {"type":"proxies"} to that agent and {"type":"bot"} to the app. false: answered (404 or 500).
-func (b *botHub) storeAssignment(w http.ResponseWriter, userID, codeID int64, windowID string, proxyID *int64) bool {
+// pendingProxyUses are the windows of proxy commands naming proxyID that await their answer (an add's new window has
+// no id yet: windowId "").
+func (b *botHub) pendingProxyUses(proxyID int64) []proxyUseView {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []proxyUseView
+	for _, pc := range b.commands {
+		if pc.proxy != nil && pc.proxy.proxyID != nil && *pc.proxy.proxyID == proxyID {
+			out = append(out, proxyUseView{AgentID: pc.codeID, WindowID: pc.windowID})
+		}
+	}
+	slices.SortFunc(out, func(x, y proxyUseView) int {
+		return cmp.Or(cmp.Compare(x.AgentID, y.AgentID), strings.Compare(x.WindowID, y.WindowID))
+	})
+	return out
+}
+
+// writeAssignment writes (proxyID set) or deletes (nil) codeID's window assignment after the agent's answer, then sends
+// {"type":"proxies"} to that agent and {"type":"bot"} to the app. accounts.ErrUnknownProxy: the proxy was deleted
+// meanwhile; accounts.ErrNotFound: the code was revoked or deleted meanwhile.
+func (b *botHub) writeAssignment(userID, codeID int64, windowID string, proxyID *int64) error {
 	var err error
 	if proxyID != nil {
 		err = b.acc.SetWindowProxy(userID, codeID, windowID, *proxyID)
 	} else {
 		_, err = b.acc.DeleteWindowProxy(codeID, windowID)
 	}
-	switch {
-	case errors.Is(err, accounts.ErrUnknownProxy): // deleted meanwhile
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return false
-	case errors.Is(err, accounts.ErrNotFound): // revoked or deleted meanwhile
-		accounts.WriteError(w, http.StatusNotFound, "unknown_agent")
-		return false
-	case err != nil:
-		log.Error().Err(err).Int64("code", codeID).Str("window", windowID).Msg("bot window proxy save failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return false
+	if err != nil {
+		log.Error().Err(err).Int64("user", userID).Int64("code", codeID).Str("window", windowID).Msg("bot window proxy save failed")
+		return err
 	}
 	ev := log.Info().Int64("user", userID).Int64("code", codeID).Str("window", windowID)
 	if proxyID != nil {
@@ -483,13 +509,66 @@ func (b *botHub) storeAssignment(w http.ResponseWriter, userID, codeID int64, wi
 	b.sendProxiesLocked(userID, codeID)
 	b.mu.Unlock()
 	b.changed(userID)
-	return true
+	return nil
+}
+
+// applyProxyAnswer stores the agent's answer to a proxy command or an add with a proxy (handleCommandAck, whether or
+// not the app still waits) and releases a proxy command's window. An ok writes (or deletes) the row; a proxy null
+// refused with unknown_window deletes it too (the window is gone on the agent: a row left would stay for good). An
+// add's new window is held while its row is written; when a proxy command for it is already in flight, that one's
+// answer decides the row instead.
+func (b *botHub) applyProxyAnswer(pc *pendingCommand, res commandResult) commandResult {
+	if pc.action == "proxy" {
+		defer b.releaseProxyWindow(pc.codeID, pc.windowID)
+	}
+	t := pc.proxy
+	switch {
+	case pc.action == "add" && res.ok:
+		if !windowIDPattern.MatchString(res.windowID) {
+			log.Error().Int64("user", pc.userID).Int64("code", pc.codeID).Msg("bot add with a proxy: the agent named no window; nothing stored")
+			res.stored = errNoNewWindow
+			return res
+		}
+		if !b.holdProxyWindow(pc.codeID, res.windowID) {
+			log.Warn().Int64("user", pc.userID).Int64("code", pc.codeID).Str("window", res.windowID).
+				Msg("bot add with a proxy: a proxy command for the new window is in flight; its answer decides the assignment")
+			return res
+		}
+		defer b.releaseProxyWindow(pc.codeID, res.windowID)
+		res.stored = b.writeAssignment(pc.userID, pc.codeID, res.windowID, t.proxyID)
+	case pc.action == "proxy" && res.ok:
+		res.stored = b.writeAssignment(pc.userID, pc.codeID, pc.windowID, t.proxyID)
+	case pc.action == "proxy" && t.proxyID == nil && res.err == "unknown_window":
+		res.stored = b.writeAssignment(pc.userID, pc.codeID, pc.windowID, nil)
+	default:
+		return res
+	}
+	res.applied = res.stored == nil
+	return res
+}
+
+// expireProxyCommand drops a proxy command still unanswered proxyAckWait after it was sent and releases its window.
+func (b *botHub) expireProxyCommand(id string) {
+	b.mu.Lock()
+	pc := b.commands[id]
+	if pc == nil {
+		b.mu.Unlock()
+		return
+	}
+	delete(b.commands, id)
+	if pc.action == "proxy" {
+		delete(b.proxyBusy, codeKey{pc.codeID, pc.windowID})
+	}
+	b.mu.Unlock()
+	log.Warn().Int64("user", pc.userID).Int64("code", pc.codeID).Str("command", id).Str("window", pc.windowID).
+		Msg("bot proxy command not answered; nothing stored")
 }
 
 // handlePutWindowProxy is PUT /api/me/bot/agents/{agentId}/windows/{windowId}/proxy {"proxyId": n|null}: a proxy
-// command to the agent (protocol 10); only after its ok the assignment is written or deleted. 200 {"ok":true}; the
-// agent's refusal is 409 agent_refused with its message. One at a time per window (409 window_busy): the window is
-// held from the send until the row is written, so rows are written in the order the agent applied the commands.
+// command to the agent (protocol 10); only after its ok the assignment is written or deleted (applyProxyAnswer, also
+// for an answer after a 504). 200 {"ok":true}; the agent's refusal is 409 agent_refused with its message, except a
+// null refused with unknown_window (the row is deleted: 200). One at a time per window (409 window_busy): askAgent
+// holds the window from the send until the row is written, so rows follow the order the agent applied the commands.
 func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 	codeID, ok := agentParam(r)
 	windowID := r.PathValue("windowId")
@@ -516,24 +595,24 @@ func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 	if proxyID != nil && !b.ownProxy(w, userID, *proxyID) {
 		return
 	}
-	if !b.holdProxyWindow(codeID, windowID) {
-		accounts.WriteError(w, http.StatusConflict, "window_busy")
-		return
-	}
-	defer b.releaseProxyWindow(codeID, windowID)
 	cmd := botCommand{Action: "proxy", WindowID: windowID, ProxyID: json.RawMessage("null")}
 	if proxyID != nil {
 		cmd.ProxyID = json.RawMessage(strconv.FormatInt(*proxyID, 10))
 	}
-	res, answered := b.askAgent(w, r, codeID, cmd, proxyProto)
+	res, answered := b.askAgent(w, r, codeID, cmd, proxyProto, &proxyTarget{proxyID: proxyID})
 	if !answered {
 		return
 	}
-	if !res.ok {
+	switch {
+	case !res.ok && !res.applied:
 		accounts.WriteJSON(w, http.StatusConflict, map[string]string{"error": "agent_refused", "message": res.message})
-		return
-	}
-	if b.storeAssignment(w, userID, codeID, windowID, proxyID) {
+	case errors.Is(res.stored, accounts.ErrUnknownProxy): // deleted meanwhile
+		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
+	case errors.Is(res.stored, accounts.ErrNotFound): // revoked or deleted meanwhile
+		accounts.WriteError(w, http.StatusNotFound, "unknown_agent")
+	case res.stored != nil:
+		accounts.WriteError(w, http.StatusInternalServerError, "internal")
+	default:
 		accounts.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
 }
@@ -616,200 +695,12 @@ func (b *botHub) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// The agent answers at once; nobody waits for it, so the command is forgotten after commandWait.
 	b.commands[cmd.ID] = &pendingCommand{userID: userID, codeID: pick, action: cmd.Action, done: make(chan commandResult, 1)}
-	if b.proxyGrants == nil {
-		b.proxyGrants = map[proxyGrantKey]time.Time{}
-	}
+	b.pruneGrantsLocked()
 	b.proxyGrants[proxyGrantKey{pick, id}] = b.now()
 	b.mu.Unlock()
 	time.AfterFunc(commandWait, func() { b.forgetCommand(cmd.ID) })
 	log.Info().Int64("user", userID).Int64("code", pick).Str("command", cmd.ID).Int64("proxy", id).Msg("bot proxy check sent")
 	accounts.WriteJSON(w, http.StatusAccepted, map[string]int64{"agentId": pick})
-}
-
-// proxyVisible: proxyID is assigned to one of codeID's windows, or a proxy_check command for it went to codeID in the
-// last 120 s.
-func (b *botHub) proxyVisible(codeID, proxyID int64) (bool, error) {
-	b.mu.Lock()
-	now := b.now()
-	for k, at := range b.proxyGrants {
-		if now.Sub(at) > checkGrantFor {
-			delete(b.proxyGrants, k)
-		}
-	}
-	_, granted := b.proxyGrants[proxyGrantKey{codeID, proxyID}]
-	b.mu.Unlock()
-	if granted {
-		return true, nil
-	}
-	return b.acc.ProxyAssignedToCode(codeID, proxyID)
-}
-
-// ownProxyView is one window in GET /api/me/bot/proxies/mine: no user name, no password.
-type ownProxyView struct {
-	WindowID string        `json:"windowId"`
-	Proxy    ownProxyEntry `json:"proxy"`
-}
-
-type ownProxyEntry struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Type      string `json:"type"`
-	Host      string `json:"host"`
-	Port      int    `json:"port"`
-	HasLogin  bool   `json:"hasLogin"`
-	UpdatedAt int64  `json:"updatedAt"`
-}
-
-// handleOwnProxies is GET /api/me/bot/proxies/mine: every assignment of the calling agent's windows.
-func (b *botHub) handleOwnProxies(w http.ResponseWriter, r *http.Request) {
-	rows, err := b.acc.ListProxiesOfCode(principalOf(r).CodeID)
-	if err != nil {
-		log.Error().Err(err).Msg("bot own proxies list failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
-	}
-	out := make([]ownProxyView, 0, len(rows))
-	for _, wp := range rows {
-		p := wp.Proxy
-		out = append(out, ownProxyView{WindowID: wp.WindowID, Proxy: ownProxyEntry{ID: p.ID, Name: p.Name, Type: p.Type, Host: p.Host,
-			Port: p.Port, HasLogin: p.Secret != nil, UpdatedAt: p.UpdatedAt}})
-	}
-	accounts.WriteJSON(w, http.StatusOK, map[string][]ownProxyView{"windows": out})
-}
-
-// handleRevealProxy is POST /api/me/bot/proxies/{id}/reveal: the proxy's login in clear for the calling agent,
-// checked in order: its bot socket attached (409 agent_offline) over TLS (403 https_required), the proxy visible to
-// it (404 unknown_proxy), a login (404 no_login), under the day's cap (429 too_many_reveals), and it decrypts (409
-// proxy_failing). A reveal counts in the same transaction.
-func (b *botHub) handleRevealProxy(w http.ResponseWriter, r *http.Request) {
-	p := principalOf(r)
-	b.mu.Lock()
-	pres := b.presenceLocked(p.UserID, p.CodeID)
-	attached, secure := pres != nil, pres != nil && pres.client.secure
-	b.mu.Unlock()
-	if !attached {
-		accounts.WriteError(w, http.StatusConflict, "agent_offline")
-		return
-	}
-	if !secure {
-		accounts.WriteError(w, http.StatusForbidden, "https_required")
-		return
-	}
-	id, ok := proxyIDParam(w, r)
-	if !ok {
-		return
-	}
-	if visible, err := b.proxyVisible(p.CodeID, id); err != nil {
-		log.Error().Err(err).Int64("proxy", id).Msg("bot proxy visibility lookup failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
-	} else if !visible {
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return
-	}
-	day := b.now().In(prague).Format("2006-01-02")
-	var username, password string
-	var updatedAt int64
-	err := b.acc.RevealBotProxy(id, day, func(row accounts.BotProxyRow, today int) error {
-		if row.UserID != p.UserID {
-			return accounts.ErrUnknownProxy
-		}
-		if row.Secret == nil {
-			return errNoProxyLogin
-		}
-		if today >= revealsPerProxyDay {
-			return errTooManyProxyRv
-		}
-		u, pw, err := b.openStoredProxy(row)
-		if err != nil {
-			return err
-		}
-		username, password, updatedAt = u, pw, row.UpdatedAt
-		return nil
-	})
-	switch {
-	case errors.Is(err, accounts.ErrUnknownProxy):
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-	case errors.Is(err, errNoProxyLogin):
-		accounts.WriteError(w, http.StatusNotFound, "no_login")
-	case errors.Is(err, errTooManyProxyRv):
-		accounts.WriteError(w, http.StatusTooManyRequests, "too_many_reveals")
-	case errors.Is(err, errProxyFailing):
-		accounts.WriteError(w, http.StatusConflict, "proxy_failing")
-	case err != nil:
-		log.Error().Err(err).Int64("code", p.CodeID).Int64("proxy", id).Msg("bot proxy reveal failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-	default:
-		log.Info().Int64("user", p.UserID).Int64("code", p.CodeID).Int64("proxy", id).Msg("bot proxy revealed")
-		accounts.WriteJSON(w, http.StatusOK, revealAnswer{Username: username, Password: password, UpdatedAt: updatedAt})
-	}
-}
-
-// proxyCheckIn is the agent's check result body.
-type proxyCheckIn struct {
-	OK        *bool   `json:"ok"`
-	Ms        *int64  `json:"ms"`
-	IP        *string `json:"ip"`
-	Error     *string `json:"error"`
-	UpdatedAt *int64  `json:"updatedAt"`
-}
-
-// handleProxyCheckResult is the agent's POST /api/me/bot/proxies/{id}/check {"ok","ms"?,"ip"?,"error"?,"updatedAt"?}:
-// 400 bad_check (ok missing, ms negative, an ip that is not an IP, error over 120 characters), 404 unknown_proxy (not
-// visible to the agent); a result for an older edit (updatedAt not the row's) is ignored (204); else stored with
-// check_at = now and the app is told. 204.
-func (b *botHub) handleProxyCheckResult(w http.ResponseWriter, r *http.Request) {
-	var in proxyCheckIn
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<10))
-	if err != nil || json.Unmarshal(body, &in) != nil || in.OK == nil || (in.Ms != nil && *in.Ms < 0) ||
-		(in.IP != nil && *in.IP != "" && net.ParseIP(*in.IP) == nil) || (in.Error != nil && runeLen(*in.Error) > 120) {
-		accounts.WriteError(w, http.StatusBadRequest, "bad_check")
-		return
-	}
-	p := principalOf(r)
-	id, ok := proxyIDParam(w, r)
-	if !ok {
-		return
-	}
-	if visible, err := b.proxyVisible(p.CodeID, id); err != nil {
-		log.Error().Err(err).Int64("proxy", id).Msg("bot proxy visibility lookup failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
-	} else if !visible {
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return
-	}
-	if _, found, err := b.acc.BotProxy(p.UserID, id); err != nil || !found {
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return
-	}
-	c := accounts.ProxyCheck{OK: *in.OK, At: b.now().UnixMilli()}
-	if in.Ms != nil {
-		c.Ms = *in.Ms
-	}
-	if in.IP != nil {
-		c.IP = *in.IP
-	}
-	if in.Error != nil {
-		c.Error = *in.Error
-	}
-	row, err := b.acc.SetBotProxyCheck(id, c, in.UpdatedAt)
-	switch {
-	case errors.Is(err, accounts.ErrStaleProxy):
-		log.Info().Int64("user", p.UserID).Int64("code", p.CodeID).Int64("proxy", id).Int64("updated_at", *in.UpdatedAt).
-			Int64("row_updated_at", row.UpdatedAt).Msg("bot proxy check ignored: the proxy was edited since")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	case errors.Is(err, accounts.ErrUnknownProxy):
-		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return
-	case err != nil:
-		log.Error().Err(err).Int64("proxy", id).Msg("bot proxy check save failed")
-		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
-	}
-	b.changed(p.UserID)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // proxyRemoved deletes codeID's window assignment after the agent removed the window (its ok to a remove command).

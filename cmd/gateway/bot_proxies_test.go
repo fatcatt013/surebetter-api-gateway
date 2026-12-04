@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -474,13 +476,16 @@ func TestBotProxies_AssignmentOnlyAfterTheAgentsOK(t *testing.T) {
 	if a := <-done; a.status != 409 || a.body != `{"error":"agent_refused","message":"no such window"}` || assigned() {
 		t.Fatalf("refused: %+v", a)
 	}
-	// The agent does not answer: 504, nothing stored.
+	// The agent does not answer in time: 504, nothing stored yet; its refusal afterwards stores nothing either.
 	commandWait = 200 * time.Millisecond
 	t.Cleanup(func() { commandWait = 10 * time.Second })
 	done = r.appAsync("PUT", path, body)
-	readCommand(t, agent)
+	cmd = readCommand(t, agent)
 	if a := <-done; a.status != 504 || assigned() {
 		t.Fatalf("timeout: %+v", a)
+	}
+	if s, b := postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":false,"error":"bad_state"}`); s != 204 || assigned() {
+		t.Fatalf("late refusal: %d %s", s, b)
 	}
 	commandWait = 10 * time.Second
 	// ok: stored, then {"type":"proxies"} and {"type":"bot"}.
@@ -642,6 +647,7 @@ func TestBotProxies_CheckResult(t *testing.T) {
 		"bad ip":        `{"ok":true,"ip":"203.0.113"}`,
 		"ip with port":  `{"ok":true,"ip":"203.0.113.7:80"}`,
 		"error 121":     `{"ok":false,"error":"` + strings.Repeat("e", 121) + `"}`,
+		"error control": `{"ok":false,"error":"a\nb"}`,
 		"ms negative":   `{"ok":true,"ms":-1}`,
 		"ms fraction":   `{"ok":true,"ms":1.5}`,
 		"not an object": `[]`,
@@ -854,5 +860,176 @@ func TestWindowProblem_ProxyChecking(t *testing.T) {
 	}
 	if got := windowProblem(botWindow{State: "down", Mode: "bot", Reason: "Proxy home: checking"}, false); got != "down" {
 		t.Errorf("down with the checking reason: %q", got)
+	}
+}
+
+// The app stops waiting (504 or a closed tab): the agent's later ok is still stored, and the window stays held until
+// then; an answer that never comes frees the window after proxyAckWait and stores nothing (contract §10).
+func TestBotProxies_AnswerAfterTheAppStoppedWaitingIsStored(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	path := r.windowProxyPath(r.agent, "tipsport-1")
+	body := `{"proxyId":` + i64s(px.ID) + `}`
+	assigned := func() bool { on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); return on }
+
+	// 504, then a late ok.
+	commandWait = 200 * time.Millisecond
+	t.Cleanup(func() { commandWait = 10 * time.Second })
+	done := r.appAsync("PUT", path, body)
+	cmd := readCommand(t, agent)
+	if a := <-done; a.status != 504 || assigned() {
+		t.Fatalf("timeout: %+v", a)
+	}
+	if s, b := r.appReq("PUT", path, `{"proxyId":null}`); s != 409 || !strings.Contains(b, `"window_busy"`) {
+		t.Fatalf("held after the 504: %d %s", s, b)
+	}
+	if s, b := postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`); s != 204 || !assigned() {
+		t.Fatalf("late ok: %d %s, assigned %v", s, b, assigned())
+	}
+	if got := readType(t, agent); got != "proxies" {
+		t.Fatalf("agent after the late ok: %s", got)
+	}
+	expectBot(t, r.app, "after the late ok")
+	commandWait = 10 * time.Second
+
+	// A closed tab: the request's cancel does not end the wait; the ok is stored and answered.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, "PUT", r.srv.URL+path, strings.NewReader(`{"proxyId":null}`))
+		req.Header.Set("Origin", r.srv.URL)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Cookie", accounts.CookieName+"="+r.token)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		_, err := http.DefaultClient.Do(req)
+		cancelled <- err
+	}()
+	cmd = readCommand(t, agent)
+	cancel()
+	if err := <-cancelled; err == nil {
+		t.Fatal("the request was not cancelled")
+	}
+	time.Sleep(50 * time.Millisecond) // the server sees the closed connection
+	if s, b := postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`); s != 204 || assigned() {
+		t.Fatalf("ok after the cancel: %d %s, assigned %v", s, b, assigned())
+	}
+	readType(t, agent) // proxies
+	expectBot(t, r.app, "after the ok of a cancelled request")
+
+	// No answer at all: after proxyAckWait the window is free and the late answer is unknown.
+	commandWait, proxyAckWait = 100*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { commandWait, proxyAckWait = 10*time.Second, 2*time.Minute })
+	done = r.appAsync("PUT", path, body)
+	cmd = readCommand(t, agent)
+	if a := <-done; a.status != 504 {
+		t.Fatalf("timeout: %+v", a)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if s, b := postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`); s != 404 || assigned() {
+		t.Fatalf("answer after expiry: %d %s", s, b)
+	}
+	commandWait = 10 * time.Second
+	r.assign(agent, r.code, r.agent, "tipsport-1", i64s(px.ID))
+}
+
+// A remove and a proxy command of one window exclude each other (409 window_busy), so no assignment is written after
+// the window is gone; a proxy null the agent refuses with unknown_window deletes a row left behind.
+func TestBotProxies_RemoveRacingProxy(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	removePath := fmt.Sprintf("/api/me/bot/agents/%d/windows/tipsport-1/remove", r.agent)
+	// A proxy command in flight: the remove waits its turn.
+	done := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":`+i64s(px.ID)+`}`)
+	cmd := readCommand(t, agent)
+	if s, b := r.appReq("POST", removePath, ``); s != 409 || !strings.Contains(b, `"window_busy"`) {
+		t.Fatalf("remove while a proxy command waits: %d %s", s, b)
+	}
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`)
+	<-done
+	readType(t, agent)
+	expectBot(t, r.app, "after the proxy")
+	// A remove in flight: the proxy command waits its turn.
+	done = r.appAsync("POST", removePath, ``)
+	cmd = readCommand(t, agent)
+	if s, b := r.appReq("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":null}`); s != 409 || !strings.Contains(b, `"window_busy"`) {
+		t.Fatalf("proxy while a remove waits: %d %s", s, b)
+	}
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`)
+	if a := <-done; a.status != 200 {
+		t.Fatalf("remove: %+v", a)
+	}
+	expectBot(t, r.app, "after the remove")
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); on {
+		t.Fatal("assignment kept after remove")
+	}
+	// A row left behind (an older gateway): proxy null refused with unknown_window deletes it.
+	if err := r.svc.SetWindowProxy(r.uid, r.agent, "tipsport-1", px.ID); err != nil {
+		t.Fatal(err)
+	}
+	done = r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":null}`)
+	cmd = readCommand(t, agent)
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":false,"error":"unknown_window","message":"no window tipsport-1"}`)
+	if a := <-done; a.status != 200 || a.body != `{"ok":true}` {
+		t.Fatalf("unknown window: %+v", a)
+	}
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); on {
+		t.Fatal("ghost row kept")
+	}
+	readType(t, agent) // proxies
+	// Another refusal of a null leaves the row alone.
+	if err := r.svc.SetWindowProxy(r.uid, r.agent, "tipsport-1", px.ID); err != nil {
+		t.Fatal(err)
+	}
+	done = r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":null}`)
+	cmd = readCommand(t, agent)
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":false,"error":"bad_state","message":"busy"}`)
+	if a := <-done; a.status != 409 || !strings.Contains(a.body, "agent_refused") {
+		t.Fatalf("other refusal: %+v", a)
+	}
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); !on {
+		t.Fatal("row deleted on another refusal")
+	}
+}
+
+// A proxy named by a proxy command that awaits its answer cannot be deleted.
+func TestBotProxies_DeleteRefusedWhileACommandNamesIt(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	done := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-2"), `{"proxyId":`+i64s(px.ID)+`}`)
+	cmd := readCommand(t, agent)
+	s, b := r.appReq("DELETE", "/api/me/bot/proxies/"+i64s(px.ID), "")
+	if s != 409 || !strings.Contains(b, `"usedBy":[{"agentId":`+i64s(r.agent)+`,"windowId":"tipsport-2"}]`) {
+		t.Fatalf("delete while named: %d %s", s, b)
+	}
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":false,"error":"bad_state"}`)
+	<-done
+	if s, b := r.appReq("DELETE", "/api/me/bot/proxies/"+i64s(px.ID), ""); s != 204 {
+		t.Fatalf("delete after: %d %s", s, b)
+	}
+}
+
+// An add whose assignment cannot be stored after the agent's ok still answers 200 with the window (it exists).
+func TestBotProxies_AddAnswersTheWindowWhenTheStoreFails(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	done := r.appAsync("POST", "/api/me/bot/agents/"+i64s(r.agent)+"/windows", `{"bookmaker":"betano","proxyId":`+i64s(px.ID)+`}`)
+	cmd := readCommand(t, agent)
+	if _, err := r.svc.DeleteBotProxy(r.uid, px.ID); err != nil { // gone meanwhile (past the handler's check)
+		t.Fatal(err)
+	}
+	postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"betano-2"}`)
+	if a := <-done; a.status != 200 || a.body != `{"ok":true,"windowId":"betano-2"}` {
+		t.Fatalf("add: %+v", a)
+	}
+	if mine, _ := r.svc.ListProxiesOfCode(r.agent); len(mine) != 0 {
+		t.Fatalf("rows: %+v", mine)
 	}
 }
