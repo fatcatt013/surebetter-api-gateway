@@ -4,15 +4,20 @@ import (
 	"cmp"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // windowProblemTitles: the window states that alert, and their titles.
 var windowProblemTitles = map[string]string{"logged_out": "Logged out", "blocked": "Blocked", "down": "Window down"}
 
 // windowProblem is the state a window alert is about, or "": not a problem (idle, busy, off, logging_in), a window the
-// user stopped or put in Login mode, or logged_out while the window has an open login alert (loginAlert).
+// user stopped or put in Login mode, logged_out while the window has an open login alert (loginAlert), or blocked
+// while its proxy's IP check runs (reason "Proxy <name>: checking", bot proxies contract §5.3).
 func windowProblem(w botWindow, loginAlert bool) string {
 	if w.Mode == "stopped" || w.Mode == "login" || (w.State == "logged_out" && loginAlert) {
+		return ""
+	}
+	if w.State == "blocked" && strings.HasPrefix(w.Reason, "Proxy ") && strings.HasSuffix(w.Reason, ": checking") {
 		return ""
 	}
 	if _, ok := windowProblemTitles[w.State]; ok {

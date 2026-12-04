@@ -114,3 +114,41 @@ func TestParseLoginKey_Refuses(t *testing.T) {
 		t.Fatal("surrounding white space refused")
 	}
 }
+
+// A proxy login is sealed for its row (additional data "proxy:<id>"): it opens for that id only, never as a bot login.
+func TestLoginCipher_ProxyRoundTripAndAAD(t *testing.T) {
+	c := mustCipher(t, testLoginKey(0), "")
+	secret, keyID, err := c.sealProxy(3, "jan.novak", "pÁss:wörd")
+	if err != nil || keyID != c.cur.id || len(secret) <= loginNonceLen {
+		t.Fatalf("seal: %v %s", err, keyID)
+	}
+	if bytes.Contains(secret, []byte("jan.novak")) {
+		t.Fatal("plaintext in the secret")
+	}
+	if u, p, err := c.openProxy(secret, keyID, 3); err != nil || u != "jan.novak" || p != "pÁss:wörd" {
+		t.Fatalf("open: %q %q %v", u, p, err)
+	}
+	if _, _, err := c.openProxy(secret, keyID, 4); err == nil {
+		t.Fatal("opened for another proxy id")
+	}
+	if _, _, err := c.open(secret, keyID, 0, 0, "3"); err == nil {
+		t.Fatal("opened as a bot login")
+	}
+	if _, _, err := c.openProxy(secret, "unknown", 3); err == nil {
+		t.Fatal("opened with an unknown key id")
+	}
+	// The previous key still opens it.
+	rot := mustCipher(t, testLoginKey(1), testLoginKey(0))
+	if u, _, err := rot.openProxy(secret, keyID, 3); err != nil || u != "jan.novak" {
+		t.Fatalf("previous key: %q %v", u, err)
+	}
+}
+
+func TestProxyUserTag(t *testing.T) {
+	for in, want := range map[string]string{"jan.novak": "ja…ak", "abcde": "ab…de", "abcd": "a…", "ab": "a…", "a": "a…", "": "",
+		"žluťoučký": "žl…ký"} {
+		if got := proxyUserTag(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}

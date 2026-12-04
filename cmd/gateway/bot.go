@@ -118,6 +118,11 @@ type botHub struct {
 	// loaded per code from the database once (balLoaded) before mu is taken. Guarded by mu.
 	balMarks  map[acctKey]balMark
 	balLoaded map[int64]bool
+	// proxyGrants: when a proxy_check command went to an agent for a proxy (bot_proxies.go: it may reveal and report that
+	// proxy for 120 s). Guarded by mu.
+	proxyGrants map[proxyGrantKey]time.Time
+	// ipChecks are the open one-time IP check tokens (bot_ipcheck.go), memory only, under their own mutex.
+	ipChecks *ipChecks
 }
 
 func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
@@ -125,7 +130,7 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 		settings: map[int64]accounts.BotSettings{}, memPause: map[int64]string{}, commands: map[string]*pendingCommand{},
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
-		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}}
+		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, ipChecks: newIPChecks()}
 }
 
 // view is userID's GET /api/me/bot body.
@@ -339,6 +344,18 @@ func newBotAPI(acc *accounts.Service, b *botHub) http.Handler {
 	login("POST /api/me/bot/logins/{windowId}/code", acc.RequireBotCode(http.HandlerFunc(b.handleFetchCode)))
 	login("GET /api/me/bot/login-codes", acc.RequireSession(http.HandlerFunc(b.handleGetLoginCodes)))
 	login("POST /api/me/bot/agents/{agentId}/windows/{windowId}/login-code", acc.RequireSession(http.HandlerFunc(b.handleSubmitCode)))
+	// Bot proxies (bot_proxies.go): the proxies' switch (the logins key) and the HTTPS rule first, then CSRF and the auth.
+	proxy := func(pattern string, h http.Handler) { outer.Handle(pattern, b.proxyGate(accounts.CSRF(h))) }
+	proxy("GET /api/me/bot/proxies", acc.RequireSession(http.HandlerFunc(b.handleGetProxies)))
+	proxy("POST /api/me/bot/proxies", acc.RequireSession(http.HandlerFunc(b.handlePostProxy)))
+	proxy("PUT /api/me/bot/proxies/{id}", acc.RequireSession(http.HandlerFunc(b.handlePutProxy)))
+	proxy("DELETE /api/me/bot/proxies/{id}", acc.RequireSession(http.HandlerFunc(b.handleDeleteProxy)))
+	proxy("POST /api/me/bot/proxies/{id}/check", b.proxyCheckRoute(acc)) // the app's Check, or an agent's result
+	proxy("PUT /api/me/bot/agents/{agentId}/windows/{windowId}/proxy", acc.RequireSession(http.HandlerFunc(b.handlePutWindowProxy)))
+	proxy("GET /api/me/bot/proxies/mine", acc.RequireBotCode(http.HandlerFunc(b.handleOwnProxies)))
+	proxy("POST /api/me/bot/proxies/{id}/reveal", acc.RequireBotCode(http.HandlerFunc(b.handleRevealProxy)))
+	// The IP check token (bot_ipcheck.go): not behind the proxies' switch; its two public routes are in newMux.
+	mux.Handle("POST /api/me/bot/ipcheck", acc.RequireBotCode(http.HandlerFunc(b.handleNewIPCheck)))
 	outer.Handle("/", accounts.CSRF(mux))
 	return outer
 }

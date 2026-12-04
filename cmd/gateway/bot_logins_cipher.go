@@ -91,17 +91,39 @@ func loginAAD(userID, codeID int64, windowID string) []byte {
 
 // seal encrypts a login for its row with the current key: nonce ‖ AES-256-GCM, the key id and the user name's tag.
 func (c *loginCipher) seal(userID, codeID int64, windowID, username, password string) (secret []byte, keyID, tag string, err error) {
-	plain, err := json.Marshal(loginPlain{U: username, P: password})
+	secret, keyID, err = c.sealAAD(username, password, loginAAD(userID, codeID, windowID))
 	if err != nil {
 		return nil, "", "", err
 	}
+	return secret, keyID, c.tag(username), nil
+}
+
+// sealAAD encrypts {"u","p"} with the current key under the additional data aad: nonce ‖ AES-256-GCM and the key id.
+func (c *loginCipher) sealAAD(username, password string, aad []byte) (secret []byte, keyID string, err error) {
+	plain, err := json.Marshal(loginPlain{U: username, P: password})
+	if err != nil {
+		return nil, "", err
+	}
 	nonce := make([]byte, loginNonceLen)
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
-	secret = c.cur.aead.Seal(nonce, nonce, plain, loginAAD(userID, codeID, windowID))
+	secret = c.cur.aead.Seal(nonce, nonce, plain, aad)
 	clear(plain)
-	return secret, c.cur.id, c.tag(username), nil
+	return secret, c.cur.id, nil
+}
+
+// proxyAAD binds a proxy's login to its row: proxy:<id> (contract 2026-12-04-bot-proxies-contract.md §3).
+func proxyAAD(id int64) []byte { return []byte("proxy:" + strconv.FormatInt(id, 10)) }
+
+// sealProxy encrypts proxy id's login with the current key: nonce ‖ AES-256-GCM and the key id.
+func (c *loginCipher) sealProxy(id int64, username, password string) (secret []byte, keyID string, err error) {
+	return c.sealAAD(username, password, proxyAAD(id))
+}
+
+// openProxy decrypts proxy id's login. Errors never hold the plaintext.
+func (c *loginCipher) openProxy(secret []byte, keyID string, id int64) (username, password string, err error) {
+	return c.openAAD(secret, keyID, proxyAAD(id))
 }
 
 // keyOf is the key with id: the current or the previous one; nil = a lost key.
@@ -120,6 +142,11 @@ func (c *loginCipher) known(keyID string) bool { return c.keyOf(keyID) != nil }
 
 // open decrypts a row's secret. Errors never hold the plaintext.
 func (c *loginCipher) open(secret []byte, keyID string, userID, codeID int64, windowID string) (username, password string, err error) {
+	return c.openAAD(secret, keyID, loginAAD(userID, codeID, windowID))
+}
+
+// openAAD decrypts a secret sealed under aad with the key keyID. Errors never hold the plaintext.
+func (c *loginCipher) openAAD(secret []byte, keyID string, aad []byte) (username, password string, err error) {
 	k := c.keyOf(keyID)
 	if k == nil {
 		return "", "", errUnknownLoginKey
@@ -127,7 +154,7 @@ func (c *loginCipher) open(secret []byte, keyID string, userID, codeID int64, wi
 	if len(secret) < loginNonceLen+k.aead.Overhead() {
 		return "", "", errLoginOpen
 	}
-	plain, err := k.aead.Open(nil, secret[:loginNonceLen], secret[loginNonceLen:], loginAAD(userID, codeID, windowID))
+	plain, err := k.aead.Open(nil, secret[:loginNonceLen], secret[loginNonceLen:], aad)
 	if err != nil {
 		return "", "", errLoginOpen
 	}
@@ -236,11 +263,33 @@ func setupBotLogins(cfg Config, acc *accounts.Service) *loginCipher {
 	})
 	if err != nil {
 		log.Error().Err(err).Msg("bot logins re-encryption failed; the previous key's rows stay as they are")
+		c.rekeyProxies(acc)
 		return c
 	}
 	log.Info().Int("count", done).Msg("bot logins re-encrypted")
 	if skipped > 0 {
 		log.Warn().Int("count", skipped).Msg("bot logins not re-encrypted: they do not decrypt with BOT_LOGINS_KEY_PREVIOUS")
 	}
+	c.rekeyProxies(acc)
 	return c
+}
+
+// rekeyProxies seals every proxy login of the previous key again with the current one (one transaction; the count is
+// logged, never a login).
+func (c *loginCipher) rekeyProxies(acc *accounts.Service) {
+	done, skipped, err := acc.RekeyBotProxies(c.prev.id, func(r accounts.BotProxyRow) ([]byte, string, error) {
+		u, p, err := c.openProxy(r.Secret, r.KeyID, r.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		return c.sealProxy(r.ID, u, p)
+	})
+	if err != nil {
+		log.Error().Err(err).Msg("bot proxies re-encryption failed; the previous key's rows stay as they are")
+		return
+	}
+	log.Info().Int("count", done).Msg("bot proxies re-encrypted")
+	if skipped > 0 {
+		log.Warn().Int("count", skipped).Msg("bot proxies not re-encrypted: they do not decrypt with BOT_LOGINS_KEY_PREVIOUS")
+	}
 }

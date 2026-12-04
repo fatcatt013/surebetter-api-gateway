@@ -538,6 +538,7 @@ type Client struct {
 	notify    bool               // receives {"type":"state"} messages (the /ws feed only)
 	bot       bool               // the user's bot socket (/ws?bot=1): gets orders, never bot/botEvent messages
 	secure    bool               // the upgrade request was secure (secureRequest): a bot socket that is not gets no login
+	ip        string             // the upgrade request's client IP (nginx's X-Real-IP): one of an agent's IPs for the IP check
 }
 
 func (c *Client) writePump(ctx context.Context) {
@@ -719,7 +720,7 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 
 		client := &Client{conn: conn, send: make(chan []byte, 64), principal: principal, notify: notify,
 			cid: accounts.ValidClientID(q.Get("cid")), bot: botSocket,
-			secure: secureRequest(r, gate != nil && gate.bots != nil && gate.bots.loginsAllowHTTP)}
+			secure: secureRequest(r, gate != nil && gate.bots != nil && gate.bots.loginsAllowHTTP), ip: accounts.ClientIP(r)}
 		if !feedOff {
 			hub.Register(client)
 			defer hub.Unregister(client)
@@ -800,6 +801,8 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		botAPI := newBotAPI(gate.acc, gate.bots)
 		mux.Handle("/api/me/bot", botAPI)
 		mux.Handle("/api/me/bot/", botAPI)
+		// The IP check page and its result (bot_ipcheck.go): public, no session, no CSRF.
+		mux.Handle("/api/ipcheck/", newIPCheckAPI(gate.bots))
 		tgMe := newTelegramMeAPI(gate.acc, gate.bots.tg)
 		mux.Handle("/api/me/telegram", tgMe)
 		mux.Handle("/api/me/telegram/", tgMe)
@@ -919,6 +922,7 @@ func main() {
 
 	// Bot log lines and screenshots: 7 days, pruned at start and hourly
 	go bots.runPrune(ctx)
+	go bots.ipChecks.run(ctx, bots.now)
 
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)

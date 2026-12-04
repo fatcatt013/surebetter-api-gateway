@@ -167,6 +167,9 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// ClientIP is clientIP for routes outside this package: nginx's X-Real-IP, else the TCP peer.
+func ClientIP(r *http.Request) string { return clientIP(r) }
+
 // decodeJSON reads a JSON body of at most max bytes; an empty body leaves v unchanged.
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any, max int64) bool {
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, max)).Decode(v)

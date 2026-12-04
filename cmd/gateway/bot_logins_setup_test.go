@@ -210,3 +210,43 @@ func TestBotLogins_NeverLogged(t *testing.T) {
 		}
 	}
 }
+
+// The key rotation at start also re-seals the proxies' logins (contract §3).
+func TestSetupBotLogins_RotationCoversProxies(t *testing.T) {
+	_, svc, _, _ := newBotServerDB(t)
+	inv, _ := svc.CreateInvite(0, accounts.RoleUser)
+	p, _, err := svc.Register("10.0.0.1", inv.Code, "u@example.com", "correct horse battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := mustCipher(t, testLoginKey(1), "")
+	lost := mustCipher(t, testLoginKey(2), "")
+	create := func(c *loginCipher, name, u, pw string) int64 {
+		row, err := svc.CreateBotProxy(accounts.BotProxyRow{UserID: p.UserID, Name: name, Type: "http", Host: "h", Port: 1, UpdatedAt: 1},
+			func(id int64) ([]byte, string, error) { return c.sealProxy(id, u, pw) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.ID
+	}
+	a := create(old, "a", "jan", "p1")
+	b := create(lost, "b", "eva", "p2")
+	buf := captureLogs(t)
+	setupBotLogins(Config{BotLoginsKey: testLoginKey(0), BotLoginsKeyPrevious: testLoginKey(1)}, svc)
+	if !strings.Contains(buf.String(), `"count":1,"message":"bot proxies re-encrypted"`) {
+		t.Fatalf("log:\n%s", buf)
+	}
+	cur := mustCipher(t, testLoginKey(0), "")
+	ra, _, _ := svc.BotProxy(p.UserID, a)
+	if u, pw, err := cur.openProxy(ra.Secret, ra.KeyID, a); err != nil || u != "jan" || pw != "p1" || ra.KeyID != cur.cur.id {
+		t.Fatalf("a: %q %q %v %s", u, pw, err, ra.KeyID)
+	}
+	if rb, _, _ := svc.BotProxy(p.UserID, b); rb.KeyID != lost.cur.id {
+		t.Fatal("the unknown key's proxy was touched")
+	}
+	for _, s := range []string{"jan", "p1", "eva", "p2"} {
+		if strings.Contains(buf.String(), `"`+s+`"`) {
+			t.Fatalf("%q in the log:\n%s", s, buf)
+		}
+	}
+}

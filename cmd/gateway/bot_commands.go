@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -24,6 +25,8 @@ type botCommand struct {
 	WindowID  string       `json:"windowId"`            // "" for add and try
 	Bookmaker string       `json:"bookmaker,omitempty"` // add only
 	Order     *botOrderMsg `json:"order,omitempty"`     // try only
+	// ProxyID: proxy (a proxy id or null), proxy_check (a proxy id) and add with a proxy (absent = none); protocol 10.
+	ProxyID json.RawMessage `json:"proxyId,omitempty"`
 }
 
 // commandResult is the agent's answer to a command.
@@ -56,17 +59,49 @@ var (
 	errorCodePattern = regexp.MustCompile(`^[a-z_]{1,40}$`)
 )
 
-// handleAddWindow is POST /api/me/bot/agents/{agentId}/windows {"bookmaker"}.
+// handleAddWindow is POST /api/me/bot/agents/{agentId}/windows {"bookmaker","proxyId"?}. With a proxyId (one of the
+// user's proxies; the proxies' feature switch and HTTPS rule apply, protocol 10 needed) the add command carries it and,
+// after the agent's ok, the new window's assignment is stored and the agent gets {"type":"proxies"}.
 func (b *botHub) handleAddWindow(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Bookmaker string `json:"bookmaker"`
+		ProxyID   *int64 `json:"proxyId"`
 	}
 	codeID, ok := agentParam(r)
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&in); err != nil || !ok || !bookmakerPattern.MatchString(in.Bookmaker) {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_command")
 		return
 	}
-	b.runCommand(w, r, codeID, botCommand{Action: "add", Bookmaker: in.Bookmaker})
+	cmd := botCommand{Action: "add", Bookmaker: in.Bookmaker}
+	if in.ProxyID == nil {
+		b.runCommand(w, r, codeID, cmd)
+		return
+	}
+	if !b.proxiesOpen(w, r) {
+		return
+	}
+	userID := principalOf(r).UserID
+	if !b.ownProxy(w, userID, *in.ProxyID) {
+		return
+	}
+	cmd.ProxyID = json.RawMessage(strconv.FormatInt(*in.ProxyID, 10))
+	res, answered := b.askAgent(w, r, codeID, cmd, proxyProto)
+	if !answered {
+		return
+	}
+	if !res.ok {
+		answerCommand(w, false, res)
+		return
+	}
+	if !windowIDPattern.MatchString(res.windowID) {
+		log.Error().Int64("user", userID).Int64("code", codeID).Msg("bot add with a proxy: the agent named no window; nothing stored")
+		accounts.WriteError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	if !b.storeAssignment(w, userID, codeID, res.windowID, in.ProxyID) {
+		return
+	}
+	answerCommand(w, false, res)
 }
 
 // handleWindowAction is POST /api/me/bot/agents/{agentId}/windows/{windowId}/{action}.
@@ -125,21 +160,41 @@ func validTryLevels(in botOrderIn) bool {
 	return true
 }
 
-// runCommand sends cmd to agent codeID and answers the app with the agent's answer, waiting at most
-// commandWait (never holding b.mu while it waits): a window command's {ok, windowId}, a Try's
-// result. 404 unknown_agent: not the user's (non-revoked) bot code; 409 agent_offline: no socket, an
-// agent older than protocol 2 (window commands), or its socket does not take the command; 409
-// agent_update: a Try to an online agent older than protocol 3; 409 window_busy: the window is
-// reserved for an order (the agent is not asked).
+// runCommand sends cmd to agent codeID and answers the app with the agent's answer (askAgent): a window command's
+// {ok, windowId}, a Try's result, or the agent's refusal.
 func (b *botHub) runCommand(w http.ResponseWriter, r *http.Request, codeID int64, cmd botCommand) {
+	if res, answered := b.askAgent(w, r, codeID, cmd, 0); answered {
+		answerCommand(w, cmd.Action == "try", res)
+	}
+}
+
+// answerCommand answers the app with an agent's answer: 200 a Try's result or {ok, windowId}; 409 {error, message}.
+func answerCommand(w http.ResponseWriter, try bool, res commandResult) {
+	switch {
+	case res.ok && try:
+		accounts.WriteJSON(w, http.StatusOK, res.result)
+	case res.ok:
+		accounts.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "windowId": res.windowID})
+	default:
+		accounts.WriteJSON(w, http.StatusConflict, map[string]string{"error": res.err, "message": res.message})
+	}
+}
+
+// askAgent sends cmd to agent codeID and returns its answer, waiting at most commandWait (never holding b.mu while it
+// waits); answered false: the app has been answered already. 404 unknown_agent: not the user's (non-revoked) bot
+// code; 409 agent_offline: no socket, an agent older than protocol 2 (window commands without minProto), or its
+// socket does not take the command; 409 agent_update: a Try to an online agent older than protocol 3, or a command
+// with minProto (protocol 10: proxy, add with a proxy) to an online agent older than that; 409 window_busy: the window
+// is reserved for an order (the agent is not asked); 504 agent_timeout.
+func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, cmd botCommand, minProto int) (commandResult, bool) {
 	userID := principalOf(r).UserID
 	if ok, err := b.agentOf(userID, codeID); err != nil {
 		log.Error().Err(err).Msg("bot code lookup failed")
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return
+		return commandResult{}, false
 	} else if !ok {
 		accounts.WriteError(w, http.StatusNotFound, "unknown_agent")
-		return
+		return commandResult{}, false
 	}
 	cmd.ID = newOrderID()
 	payload, _ := json.Marshal(struct {
@@ -151,25 +206,25 @@ func (b *botHub) runCommand(w http.ResponseWriter, r *http.Request, codeID int64
 	b.mu.Lock()
 	p := b.presenceLocked(userID, codeID)
 	switch {
-	case p == nil || (!pc.try && p.proto < botProto):
+	case p == nil || (!pc.try && minProto == 0 && p.proto < botProto):
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "agent_offline")
-		return
-	case pc.try && p.proto < tryProto:
+		return commandResult{}, false
+	case pc.try && p.proto < tryProto, p.proto < minProto:
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "agent_update")
-		return
+		return commandResult{}, false
 	case cmd.WindowID != "" && b.reservedLocked(userID)[codeID][cmd.WindowID] != "":
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "window_busy")
-		return
+		return commandResult{}, false
 	}
 	b.commands[cmd.ID] = pc
 	if !p.client.trySend(payload) {
 		delete(b.commands, cmd.ID)
 		b.mu.Unlock()
 		accounts.WriteError(w, http.StatusConflict, "agent_offline")
-		return
+		return commandResult{}, false
 	}
 	b.mu.Unlock()
 	log.Info().Int64("user", userID).Int64("code", codeID).Str("command", cmd.ID).Str("action", cmd.Action).
@@ -179,19 +234,14 @@ func (b *botHub) runCommand(w http.ResponseWriter, r *http.Request, codeID int64
 	defer timer.Stop()
 	select {
 	case res := <-pc.done:
-		if res.ok && pc.try {
-			accounts.WriteJSON(w, http.StatusOK, res.result)
-		} else if res.ok {
-			accounts.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "windowId": res.windowID})
-		} else {
-			accounts.WriteJSON(w, http.StatusConflict, map[string]string{"error": res.err, "message": res.message})
-		}
+		return res, true
 	case <-timer.C:
 		b.forgetCommand(cmd.ID)
 		accounts.WriteError(w, http.StatusGatewayTimeout, "agent_timeout")
 	case <-r.Context().Done():
 		b.forgetCommand(cmd.ID)
 	}
+	return commandResult{}, false
 }
 
 func (b *botHub) forgetCommand(id string) {
@@ -260,6 +310,7 @@ func (b *botHub) handleCommandAck(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 	if pc.action == "remove" && *in.OK && pc.windowID != "" {
 		b.loginRemoved(pc.userID, pc.codeID, pc.windowID) // the window is gone: so is its login
+		b.proxyRemoved(pc.userID, pc.codeID, pc.windowID) // and its proxy assignment
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
