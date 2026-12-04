@@ -26,6 +26,23 @@ func windowProblem(w botWindow, loginAlert bool) string {
 	return ""
 }
 
+// errorPageReason: a down window's reason whose first part is "<Book> error page" (the agent, bot 0.15.x+: the
+// window's tab shows the bookmaker's own error page, e.g. "Tipsport error page · ID C1-… · since 14:05"). Its alert is
+// titled "<Book> <n>: error page" instead of "Window down".
+func errorPageReason(reason string) bool {
+	first, _, _ := strings.Cut(reason, " · ")
+	return strings.HasSuffix(first, " error page") && len(first) > len(" error page")
+}
+
+// windowAlertTitle is a window alert's title: "Tipsport 1: error page" for a window down on its bookmaker's error page,
+// else its state's (windowProblemTitles).
+func windowAlertTitle(state, label, reason string) string {
+	if state == "down" && errorPageReason(reason) {
+		return label + ": error page"
+	}
+	return windowProblemTitles[state]
+}
+
 // windowText is a window as alerts name it: "Tipsport 1".
 func windowText(w botWindow) string {
 	return bookLabel(w.Bookmaker) + " " + strconv.Itoa(w.Number)
@@ -126,7 +143,7 @@ func (b *botHub) fireAlertsLocked(fx *effects) {
 				continue // the window's login alert covers it
 			}
 			b.raiseLocked(sc.userID, botAlert{Kind: alertWindow, Severity: severityProblem, AgentID: sc.codeID, WindowID: sc.windowID,
-				Title: windowProblemTitles[pa.state], Detail: joinDetail(pa.label+" ("+b.agentNameLocked(sc.codeID)+")", pa.reason)}, &sc, fx)
+				Title: windowAlertTitle(pa.state, pa.label, pa.reason), Detail: joinDetail(pa.label+" ("+b.agentNameLocked(sc.codeID)+")", pa.reason)}, &sc, fx)
 		}
 	}
 }

@@ -114,6 +114,55 @@ func TestBotAlerts_WindowResolvesThenPauses10Min(t *testing.T) {
 	}
 }
 
+// A window down on its bookmaker's error page (the agent's reason "<Book> error page · …"): its alert is titled
+// "<Book> <n>: error page", carries the reason (the error id, since when), and resolves when the page is back (idle).
+func TestBotAlerts_WindowErrorPage(t *testing.T) {
+	const reason = "Tipsport error page · ID C1-a64c736738c9b391 · since 14:05"
+	r := newAlertRig(t)
+	r.link()
+	r.attach()
+	r.status(alertWin("tipsport", 1, "down", "bot", reason))
+	r.clk.advance(windowAlertGrace)
+	r.b.tick()
+	raised := r.alerts()
+	if len(raised) != 1 || raised[0].Kind != alertWindow || raised[0].Severity != severityProblem || raised[0].Title != "Tipsport 1: error page" ||
+		raised[0].Detail != "Tipsport 1 (Home PC) · "+reason || raised[0].WindowID != "tipsport-1" {
+		t.Fatalf("alert: %+v", raised)
+	}
+	if jobs := r.out.take(); len(jobs) != 1 {
+		t.Fatalf("telegram: %+v", jobs)
+	}
+	// Still on it (another id after a try of the home page): the one alert stays, nothing new.
+	r.status(alertWin("tipsport", 1, "down", "bot", "Tipsport error page · ID C1-0002 · since 14:05"))
+	r.clk.advance(2 * windowAlertGrace)
+	r.b.tick()
+	if got := r.alerts(); len(got) != 0 {
+		t.Fatalf("a second alert: %+v", got)
+	}
+	r.status(alertWin("tipsport", 1, "idle", "bot", ""))
+	if got := r.alerts(); len(got) != 1 || got[0].ID != raised[0].ID || got[0].ResolvedAt != r.clk.now().UnixMilli() {
+		t.Fatalf("resolution: %+v", got)
+	}
+}
+
+func TestBotAlerts_ErrorPageReason(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"Tipsport error page · ID C1-x · since 14:05": true,
+		"Fortuna error page":                          true,
+		"error page":                                  false,
+		"Extension not found":                         false,
+		"Chrome not running · Tipsport error page":    false,
+		"Proxy p1: error page down":                   false,
+	} {
+		if got := errorPageReason(reason); got != want {
+			t.Errorf("%q: %v", reason, got)
+		}
+	}
+	if got := windowAlertTitle("logged_out", "Tipsport 1", "Tipsport error page"); got != "Logged out" {
+		t.Errorf("logged_out: %q", got)
+	}
+}
+
 func TestBotAlerts_WindowGoneFromTheStatusCancels(t *testing.T) {
 	r := newAlertRig(t)
 	r.attach()
