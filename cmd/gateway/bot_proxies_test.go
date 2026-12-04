@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1104,4 +1105,49 @@ func TestBotProxies_AgentRestartDropsPendingCommands(t *testing.T) {
 	}
 	commandWait = 10 * time.Second
 	r.assign(agent, r.code, r.agent, "tipsport-1", i64s(px.ID)) // released
+}
+
+// A proxy_check command carries the proxy as a mine entry has it (so an agent can check a proxy none of its windows
+// uses), never its login.
+func TestBotProxies_CheckCarriesTheProxy(t *testing.T) {
+	r := newProxyRig(t)
+	withLogin := r.create("home", "jan.novak", "s3cret-pw")
+	expectBot(t, r.app, "POST")
+	bare := r.create("bare", "", "")
+	expectBot(t, r.app, "POST")
+	agent := r.dialAgent(true, proxyProto)
+	for _, c := range []struct {
+		px       proxyView
+		hasLogin bool
+	}{{withLogin, true}, {bare, false}} {
+		if s, b := r.appReq("POST", "/api/me/bot/proxies/"+i64s(c.px.ID)+"/check", ``); s != 202 {
+			t.Fatalf("check %s: %d %s", c.px.Name, s, b)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, raw, err := agent.Read(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"jan", "s3cret", "username", "password", "secret"} {
+			if strings.Contains(strings.ToLower(string(raw)), secret) {
+				t.Fatalf("command leaks %q: %s", secret, raw)
+			}
+		}
+		var m struct {
+			Command struct {
+				Action  string          `json:"action"`
+				ProxyID json.RawMessage `json:"proxyId"`
+				Proxy   json.RawMessage `json:"proxy"`
+			} `json:"command"`
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"id":` + i64s(c.px.ID) + `,"name":` + js(c.px.Name) + `,"type":"http","host":"10.8.0.2","port":3128,"hasLogin":` +
+			strconv.FormatBool(c.hasLogin) + `,"updatedAt":` + i64s(c.px.UpdatedAt) + `}`
+		if m.Command.Action != "proxy_check" || string(m.Command.ProxyID) != i64s(c.px.ID) || string(m.Command.Proxy) != want {
+			t.Fatalf("command %s:\n got %s\nwant proxy %s", c.px.Name, raw, want)
+		}
+	}
 }

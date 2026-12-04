@@ -28,6 +28,9 @@ type botCommand struct {
 	Order     *botOrderMsg `json:"order,omitempty"`     // try only
 	// ProxyID: proxy (a proxy id or null), proxy_check (a proxy id) and add with a proxy (absent = none); protocol 10.
 	ProxyID json.RawMessage `json:"proxyId,omitempty"`
+	// Proxy: proxy_check only, the proxy as a mine entry has it (no login), so the agent can check a proxy none of its
+	// windows uses; protocol 10.
+	Proxy *ownProxyEntry `json:"proxy,omitempty"`
 }
 
 // commandResult is the agent's answer to a command.
@@ -96,7 +99,7 @@ func (b *botHub) handleAddWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := principalOf(r).UserID
-	if !b.ownProxy(w, userID, *in.ProxyID) {
+	if _, ok := b.ownProxy(w, userID, *in.ProxyID); !ok {
 		return
 	}
 	cmd.ProxyID = json.RawMessage(strconv.FormatInt(*in.ProxyID, 10))

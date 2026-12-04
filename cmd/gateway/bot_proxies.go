@@ -455,18 +455,18 @@ func (b *botHub) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 // ownProxy: proxyID is one of userID's proxies; false: answered (404 unknown_proxy or 500).
-func (b *botHub) ownProxy(w http.ResponseWriter, userID, proxyID int64) bool {
-	_, found, err := b.acc.BotProxy(userID, proxyID)
+func (b *botHub) ownProxy(w http.ResponseWriter, userID, proxyID int64) (accounts.BotProxyRow, bool) {
+	p, found, err := b.acc.BotProxy(userID, proxyID)
 	if err != nil {
 		log.Error().Err(err).Msg("bot proxy lookup failed")
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
-		return false
+		return p, false
 	}
 	if !found {
 		accounts.WriteError(w, http.StatusNotFound, "unknown_proxy")
-		return false
+		return p, false
 	}
-	return true
+	return p, true
 }
 
 // pendingProxyUses are the windows of proxy commands naming proxyID that await their answer (an add's new window has
@@ -575,8 +575,10 @@ func (b *botHub) handlePutWindowProxy(w http.ResponseWriter, r *http.Request) {
 		proxyID = &id
 	}
 	userID := principalOf(r).UserID
-	if proxyID != nil && !b.ownProxy(w, userID, *proxyID) {
-		return
+	if proxyID != nil {
+		if _, ok := b.ownProxy(w, userID, *proxyID); !ok {
+			return
+		}
 	}
 	cmd := botCommand{Action: "proxy", WindowID: windowID, ProxyID: json.RawMessage("null")}
 	if proxyID != nil {
@@ -642,7 +644,8 @@ func (b *botHub) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := principalOf(r).UserID
-	if !b.ownProxy(w, userID, id) {
+	px, ok := b.ownProxy(w, userID, id)
+	if !ok {
 		return
 	}
 	using, err := b.acc.ProxyCodes(id)
@@ -651,7 +654,8 @@ func (b *botHub) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	cmd := botCommand{ID: newOrderID(), Action: "proxy_check", ProxyID: json.RawMessage(strconv.FormatInt(id, 10))}
+	entry := ownProxyEntryOf(px)
+	cmd := botCommand{ID: newOrderID(), Action: "proxy_check", ProxyID: json.RawMessage(strconv.FormatInt(id, 10)), Proxy: &entry}
 	payload, _ := json.Marshal(struct {
 		Type    string     `json:"type"`
 		Command botCommand `json:"command"`

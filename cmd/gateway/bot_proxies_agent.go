@@ -69,6 +69,11 @@ type ownProxyEntry struct {
 	UpdatedAt int64  `json:"updatedAt"`
 }
 
+// ownProxyEntryOf is p without its login: a mine entry's proxy, and a proxy_check command's.
+func ownProxyEntryOf(p accounts.BotProxyRow) ownProxyEntry {
+	return ownProxyEntry{ID: p.ID, Name: p.Name, Type: p.Type, Host: p.Host, Port: p.Port, HasLogin: p.Secret != nil, UpdatedAt: p.UpdatedAt}
+}
+
 // handleOwnProxies is GET /api/me/bot/proxies/mine: every assignment of the calling agent's windows.
 func (b *botHub) handleOwnProxies(w http.ResponseWriter, r *http.Request) {
 	rows, err := b.acc.ListProxiesOfCode(principalOf(r).CodeID)
@@ -79,9 +84,7 @@ func (b *botHub) handleOwnProxies(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]ownProxyView, 0, len(rows))
 	for _, wp := range rows {
-		p := wp.Proxy
-		out = append(out, ownProxyView{WindowID: wp.WindowID, Proxy: ownProxyEntry{ID: p.ID, Name: p.Name, Type: p.Type, Host: p.Host,
-			Port: p.Port, HasLogin: p.Secret != nil, UpdatedAt: p.UpdatedAt}})
+		out = append(out, ownProxyView{WindowID: wp.WindowID, Proxy: ownProxyEntryOf(wp.Proxy)})
 	}
 	accounts.WriteJSON(w, http.StatusOK, map[string][]ownProxyView{"windows": out})
 }
