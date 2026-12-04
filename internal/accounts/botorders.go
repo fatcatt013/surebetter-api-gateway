@@ -167,6 +167,96 @@ func (s *Service) EndedBotOrders(userID, from, to int64, limit int) ([]BotOrderR
 	return out, rows.Err()
 }
 
+// The history's result classes (GET /api/me/bot/orders ?result=), over an ended order's state, reason-free:
+//   - placed: state placed (also an order confirmed late: it is turned placed).
+//   - problem: state outcome_unknown (every reason: the agent's, "No result from the agent", "agent restarted",
+//     "Gateway restarted" for a running one); state stopped once sent (sent_at > 0: only the agent stops a sent
+//     order: its error, an odds drop, a leg placed and the other not, a pause it obeyed); state cashed_out, except
+//     rule 5 (giant error: its last flow's rule "giant-error" or playbook "singleLeg"), whose cash-out is its way out.
+//   - neither: stopped never sent (the gateway's Expired, Cancelled, Paused, Over the leg / order / day limit, and
+//     waiting orders closed as "Gateway restarted") and rule 5 cashed out.
+//
+// The app's orderResult tones agree: problem = its danger (stopped) and warn (outcome unknown, cashed out) results,
+// apart from a placed order with a loss (warn, but placed) and rule 5 (ok when cashed out).
+const (
+	botOrderEndedSQL   = `o.state IN ('placed', 'stopped', 'outcome_unknown', 'cashed_out')`
+	botOrderPlacedSQL  = `o.state = 'placed'`
+	botOrderProblemSQL = `(o.state = 'outcome_unknown' OR (o.state = 'stopped' AND o.sent_at > 0) OR (o.state = 'cashed_out' AND NOT
+		CASE WHEN json_valid(o.flow_json) THEN COALESCE(json_extract(o.flow_json, '$.rule') = 'giant-error'
+			OR json_extract(o.flow_json, '$.playbook') = 'singleLeg', 0) ELSE 0 END))`
+)
+
+// BotOrderQuery selects ended orders for the history: ended in [From, To) (Unix ms; math.MinInt64 / math.MaxInt64 for
+// no bound), Mode "live" (not a dry run), "dry" or "" (both), Result "placed", "problem" or "" (all; see the classes
+// above), and, for a next page, ended before the cursor (BeforeEnded, BeforeID) in (ended_at, id) order (BeforeID ""
+// = the first page).
+type BotOrderQuery struct {
+	From, To    int64
+	Mode        string
+	Result      string
+	BeforeEnded int64
+	BeforeID    string
+}
+
+// BotOrderRangeStats counts the ended orders of a range (mode applied, result not): all, placed, problems.
+type BotOrderRangeStats struct {
+	Orders  int
+	Placed  int
+	Problem int
+}
+
+// where is q's condition on the user's ended orders, without the result and the cursor, and its arguments.
+func (q BotOrderQuery) where(userID int64) (string, []any) {
+	w := `o.user_id = ? AND ` + botOrderEndedSQL + ` AND o.ended_at >= ? AND o.ended_at < ?`
+	args := []any{userID, q.From, q.To}
+	switch q.Mode {
+	case "live":
+		w += ` AND o.dry_run = 0`
+	case "dry":
+		w += ` AND o.dry_run = 1`
+	}
+	return w, args
+}
+
+// BotOrderHistory returns userID's ended orders that q selects, newest end first (then the larger id), at most limit.
+func (s *Service) BotOrderHistory(userID int64, q BotOrderQuery, limit int) ([]BotOrderRow, error) {
+	w, args := q.where(userID)
+	switch q.Result {
+	case "placed":
+		w += ` AND ` + botOrderPlacedSQL
+	case "problem":
+		w += ` AND ` + botOrderProblemSQL
+	}
+	if q.BeforeID != "" {
+		w += ` AND (o.ended_at < ? OR (o.ended_at = ? AND o.id < ?))`
+		args = append(args, q.BeforeEnded, q.BeforeEnded, q.BeforeID)
+	}
+	rows, err := s.db.Query(`SELECT `+botOrderColumns+` FROM bot_orders o LEFT JOIN extension_codes c ON c.id = o.code_id
+		WHERE `+w+` ORDER BY o.ended_at DESC, o.id DESC LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BotOrderRow{}
+	for rows.Next() {
+		r, err := scanBotOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// BotOrderRange counts userID's ended orders in q's range and mode (q's result and cursor are ignored).
+func (s *Service) BotOrderRange(userID int64, q BotOrderQuery) (BotOrderRangeStats, error) {
+	w, args := q.where(userID)
+	var st BotOrderRangeStats
+	err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(`+botOrderPlacedSQL+`), 0), COALESCE(SUM(`+botOrderProblemSQL+`), 0)
+		FROM bot_orders o WHERE `+w, args...).Scan(&st.Orders, &st.Placed, &st.Problem)
+	return st, err
+}
+
 // BotOrdersOfDay returns every order of userID created in [from, to) (any state), oldest first (auto mode rebuilds
 // its day from them).
 func (s *Service) BotOrdersOfDay(userID, from, to int64) ([]BotOrderRow, error) {

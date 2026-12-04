@@ -23,7 +23,8 @@ var orderSweepEvery = time.Second
 const shotTmpMaxAge = 10 * time.Minute
 
 // prune deletes log lines (by their ts), alerts (by created_at) and screenshot files (by modification time) older than
-// botRetention, and forgets ended rate windows.
+// botRetention, and forgets ended rate windows. Orders (bot_orders) are never pruned: the owner keeps every placed and
+// failed order for good (the Orders page's history, GET /api/me/bot/orders); do not add a DELETE FROM bot_orders here.
 func (b *botHub) prune() {
 	now := b.now()
 	cutoff := now.Add(-botRetention)

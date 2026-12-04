@@ -434,6 +434,9 @@ var migrations = []string{
 		PRIMARY KEY (code_id, window_id)
 	);
 	CREATE INDEX bot_window_proxies_proxy ON bot_window_proxies (proxy_id);`,
+	// 19: the Orders page's history is ranged and paged by end time (GET /api/me/bot/orders, BotOrderHistory: keyset on
+	// (ended_at, id)). Orders are kept for good: nothing deletes bot_orders rows.
+	`CREATE INDEX bot_orders_user_ended ON bot_orders (user_id, ended_at, id);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

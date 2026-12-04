@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +13,12 @@ import (
 )
 
 type ordersAnswer struct {
-	Running []orderView `json:"running"`
-	Waiting []orderView `json:"waiting"`
-	History []orderView `json:"history"`
-	Today   botToday    `json:"today"`
+	Running    []orderView `json:"running"`
+	Waiting    []orderView `json:"waiting"`
+	History    []orderView `json:"history"`
+	NextBefore *string     `json:"nextBefore"`
+	Range      botRange    `json:"range"`
+	Today      botToday    `json:"today"`
 }
 
 func getOrders(t *testing.T, srv *httptest.Server, token, query string) ordersAnswer {
@@ -43,7 +47,7 @@ func TestBotOrders_RunningWaitingAndHistory(t *testing.T) {
 		CreatedAt: time.Date(2026, 11, 12, 22, 59, 0, 0, time.UTC).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.EndBotOrder("00000000000000aa", "placed", "", "[]", 10, 1); err != nil {
+	if err := svc.EndBotOrder("00000000000000aa", "placed", "", "[]", 10, time.Date(2026, 11, 12, 22, 59, 30, 0, time.UTC).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	ended := placeOrder(t, srv, token, "arb-1", bot, app)
@@ -171,7 +175,7 @@ func TestBotOrders_FlowRuleAndPlacedInTheViews(t *testing.T) {
 		CreatedAt: time.Now().UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.EndBotOrder("00000000000000aa", "placed", "", `[{"bookmaker":"tipsport","windowId":"tipsport-1"}]`, 10, 1); err != nil {
+	if err := svc.EndBotOrder("00000000000000aa", "placed", "", `[{"bookmaker":"tipsport","windowId":"tipsport-1"}]`, 10, time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -227,5 +231,146 @@ func TestBotOrders_OddsDropAndMinimum(t *testing.T) {
 	}
 	if h := getOrders(t, srv, token, "").History; len(h) != 1 || h[0].OddsDrop != "rearb" || h[0].MinProfitPct != 4.5 {
 		t.Fatalf("history: %+v", h)
+	}
+}
+
+// histIDs is the ids of a history page, in order.
+func histIDs(h []orderView) string {
+	ids := make([]string, 0, len(h))
+	for _, o := range h {
+		ids = append(ids, o.ID)
+	}
+	return strings.Join(ids, ",")
+}
+
+func TestBotOrders_HistoryRangeFiltersAndCounts(t *testing.T) {
+	srv, svc, bots := newBotServer(t)
+	clk := &botClock{t: time.Date(2026, 10, 25, 11, 0, 0, 0, time.UTC)} // 12:00 in Prague, the day summer time ends (25 h)
+	bots.now = clk.now
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, token)
+	other := userIDOf(t, svc, newUser(t, svc, "o@example.com", accounts.RoleUser))
+	const giant = `{"rule":"giant-error","playbook":"singleLeg","phase":"done","stuck":null}`
+	add := func(id string, user int64, state string, dry bool, sent bool, flow string, ended time.Time) {
+		t.Helper()
+		var sentAt int64
+		if sent {
+			sentAt = ended.Add(-10 * time.Second).UnixMilli()
+		}
+		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: id, UserID: user, ArbKey: "arb-" + id, State: state, DryRun: dry,
+			InfoJSON: `{"match":"M","market":"","live":false,"profitPct":1}`, LegsJSON: "[]", FlowJSON: flow,
+			CreatedAt: ended.Add(-time.Minute).UnixMilli(), SentAt: sentAt, EndedAt: ended.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	utc := func(mo time.Month, d, h, mi, s, ms int) time.Time {
+		return time.Date(2026, mo, d, h, mi, s, ms*1e6, time.UTC)
+	}
+	// Prague 2026-10-25 = [10-24 22:00 UTC, 10-25 23:00 UTC).
+	add("a01", uid, "placed", false, true, "", utc(10, 24, 21, 59, 59, 999))                                    // 10-24 23:59:59.999 Prague
+	add("a02", uid, "placed", false, true, "", utc(10, 24, 22, 0, 0, 0))                                        // 10-25 00:00 Prague
+	add("a03", uid, "outcome_unknown", false, true, "", utc(10, 25, 1, 0, 0, 0))                                // problem
+	add("a04", uid, "stopped", false, false, "", utc(10, 25, 2, 0, 0, 0))                                       // never sent (expired, cancelled …): no problem
+	add("a05", uid, "stopped", true, true, "", utc(10, 25, 3, 0, 0, 0))                                         // sent, the agent stopped it: problem
+	add("a06", uid, "cashed_out", false, true, giant, utc(10, 25, 4, 0, 0, 0))                                  // rule 5's way out: no problem
+	add("a07", uid, "cashed_out", true, true, `{"rule":"outlier-first","stuck":null}`, utc(10, 25, 5, 0, 0, 0)) // problem
+	add("a08", uid, "outcome_unknown", true, true, giant, utc(10, 25, 6, 0, 0, 0))                              // problem (rule 5 too)
+	add("a09", uid, "placed", true, true, giant, utc(10, 25, 7, 0, 0, 0))
+	add("a10", uid, "placed", false, true, "", utc(10, 25, 22, 59, 59, 999)) // 10-25 23:59:59.999 Prague (CET)
+	add("a11", uid, "stopped", false, true, "", utc(10, 25, 23, 0, 0, 0))    // 10-26 00:00 Prague
+	add("a12", uid, "running", false, true, "", time.Time{})                 // not ended: never in the history
+	add("b01", other, "placed", false, true, "", utc(10, 25, 5, 0, 0, 0))    // another user's
+	// The spring change: Prague 2027-03-28 = [03-27 23:00 UTC, 03-28 22:00 UTC) (23 h).
+	add("c01", uid, "placed", false, true, "", time.Date(2027, 3, 27, 22, 59, 59, 999e6, time.UTC))
+	add("c02", uid, "placed", false, true, "", time.Date(2027, 3, 27, 23, 0, 0, 0, time.UTC))
+	add("c03", uid, "placed", false, true, "", time.Date(2027, 3, 28, 21, 59, 59, 999e6, time.UTC))
+	add("c04", uid, "placed", false, true, "", time.Date(2027, 3, 28, 22, 0, 0, 0, time.UTC))
+
+	day := "a10,a09,a08,a07,a06,a05,a04,a03,a02"
+	for _, c := range []struct {
+		query, ids string
+		rng        botRange
+	}{
+		{"", day, botRange{9, 3, 4}}, // today (Prague), as before
+		{"?day=2026-10-25", day, botRange{9, 3, 4}},
+		{"?from=2026-10-25&to=2026-10-25", day, botRange{9, 3, 4}},
+		{"?from=2026-10-24&to=2026-10-25", day + ",a01", botRange{10, 4, 4}},
+		{"?from=2026-10-25&to=2026-10-26", "a11," + day, botRange{10, 3, 5}},
+		{"?day=2026-10-25&mode=live", "a10,a06,a04,a03,a02", botRange{5, 2, 1}},
+		{"?day=2026-10-25&mode=dry", "a09,a08,a07,a05", botRange{4, 1, 3}},
+		{"?day=2026-10-25&mode=all&result=all", day, botRange{9, 3, 4}},
+		{"?day=2026-10-25&result=placed", "a10,a09,a02", botRange{9, 3, 4}}, // a09: rule 5 placed
+		{"?day=2026-10-25&result=problem", "a08,a07,a05,a03", botRange{9, 3, 4}},
+		{"?day=2026-10-25&mode=live&result=problem", "a03", botRange{5, 2, 1}},
+		{"?from=2026-10-26", "c04,c03,c02,c01,a11", botRange{5, 4, 1}},
+		{"?to=2026-10-24", "a01", botRange{1, 1, 0}},
+		{"?range=all&result=placed", "c04,c03,c02,c01,a10,a09,a02,a01", botRange{15, 8, 5}},
+		{"?day=2027-03-28", "c03,c02", botRange{2, 2, 0}},
+		{"?from=2027-03-27&to=2027-03-27", "c01", botRange{1, 1, 0}},
+		{"?day=2026-10-01", "", botRange{}},
+	} {
+		got := getOrders(t, srv, token, c.query)
+		if ids := histIDs(got.History); ids != c.ids || got.Range != c.rng || got.NextBefore != nil {
+			t.Errorf("%s: history %s range %+v next %v; want %s %+v", c.query, ids, got.Range, got.NextBefore, c.ids, c.rng)
+		}
+		if got.Today != (botToday{Orders: 9, Placed: 2}) { // created today (a03–a11), any state, as before
+			t.Errorf("%s: today %+v", c.query, got.Today)
+		}
+	}
+	for _, q := range []string{"?from=2026-10-26&to=2026-10-25", "?from=2026-02-30", "?to=26-10-2026", "?mode=real", "?result=lost",
+		"?range=week", "?range=all&to=2026-10-25", "?day=2026-10-25&from=2026-10-25", "?before=abc", "?before=1.", "?before=-1.a02",
+		"?before=x.a02"} {
+		if s, b := request(t, srv, "GET", "/api/me/bot/orders"+q, token, "", nil); s != 400 || !strings.Contains(b, `"bad_query"`) {
+			t.Errorf("%s: %d %s", q, s, b)
+		}
+	}
+}
+
+func TestBotOrders_HistoryPages(t *testing.T) {
+	srv, svc, _ := newBotServer(t)
+	defer func(n int) { historyPage = n }(historyPage)
+	historyPage = 3
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, token)
+	end := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+	// Five orders ending in the same millisecond, two later, one earlier, one not matching the filter.
+	for _, r := range []struct {
+		id    string
+		at    int64
+		state string
+	}{{"a1", end, "placed"}, {"a2", end, "placed"}, {"a3", end, "placed"}, {"a4", end, "placed"}, {"a5", end, "placed"},
+		{"b1", end + 1, "placed"}, {"b2", end + 2, "placed"}, {"c1", end - 1, "placed"}, {"a6", end, "outcome_unknown"}} {
+		if err := svc.InsertBotOrder(accounts.BotOrderRow{ID: r.id, UserID: uid, ArbKey: r.id, State: r.state, InfoJSON: "{}", LegsJSON: "[]",
+			CreatedAt: r.at - 1000, SentAt: r.at - 500, EndedAt: r.at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pages []string
+	q := "?range=all&result=placed"
+	for before := ""; ; {
+		got := getOrders(t, srv, token, q+before)
+		pages = append(pages, histIDs(got.History))
+		if got.Range != (botRange{Orders: 9, Placed: 8, Problem: 1}) {
+			t.Fatalf("range on every page: %+v", got.Range)
+		}
+		if got.NextBefore == nil {
+			break
+		}
+		if len(pages) > 5 {
+			t.Fatalf("no end: %v", pages)
+		}
+		before = "&before=" + url.QueryEscape(*got.NextBefore)
+	}
+	if p := strings.Join(pages, " | "); p != "b2,b1,a5 | a4,a3,a2 | a1,c1" {
+		t.Fatalf("pages: %s", p)
+	}
+	// Exactly a page: no next one.
+	if got := getOrders(t, srv, token, "?range=all&result=placed&before="+url.QueryEscape(strconv.FormatInt(end, 10)+".a4")); histIDs(got.History) != "a3,a2,a1" ||
+		got.NextBefore == nil {
+		t.Fatalf("a full page before a4: %s %v", histIDs(got.History), got.NextBefore)
+	}
+	if got := getOrders(t, srv, token, "?range=all&result=placed&before="+url.QueryEscape(strconv.FormatInt(end, 10)+".a2")); histIDs(got.History) != "a1,c1" ||
+		got.NextBefore != nil {
+		t.Fatalf("the last page: %s %v", histIDs(got.History), got.NextBefore)
 	}
 }

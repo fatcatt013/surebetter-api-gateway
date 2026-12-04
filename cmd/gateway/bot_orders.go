@@ -2,7 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -154,25 +159,115 @@ type ordersView struct {
 	Running []orderView `json:"running"`
 	Waiting []orderView `json:"waiting"`
 	History []orderView `json:"history"`
-	Today   botToday    `json:"today"`
+	// NextBefore is the cursor of the history's next page (?before=); null: this page is the last.
+	NextBefore *string  `json:"nextBefore"`
+	Range      botRange `json:"range"`
+	Today      botToday `json:"today"`
 }
 
-// maxHistory is the most ended orders GET /api/me/bot/orders lists for a day.
-const maxHistory = 500
+// botRange counts the ended orders of the history's range and mode (whatever the result filter and the page).
+type botRange struct {
+	Orders  int `json:"orders"`
+	Placed  int `json:"placed"`
+	Problem int `json:"problem"`
+}
 
-// handleGetOrders lists the running and waiting orders (now, oldest first), the orders of ?day=
-// (Prague, default today) that ended (newest first, at most 500) and today's counts.
+// historyPage is the most ended orders GET /api/me/bot/orders lists at once (a var so a test can shorten it).
+var historyPage = 200
+
+// historyQuery reads GET /api/me/bot/orders' history parameters (see handleGetOrders); false: a bad query.
+func historyQuery(v url.Values, now time.Time) (accounts.BotOrderQuery, bool) {
+	q := accounts.BotOrderQuery{From: math.MinInt64, To: math.MaxInt64}
+	day, from, to, rng := v.Get("day"), v.Get("from"), v.Get("to"), v.Get("range")
+	switch {
+	case rng != "":
+		if rng != "all" || day != "" || from != "" || to != "" {
+			return q, false
+		}
+	case day != "":
+		if from != "" || to != "" {
+			return q, false
+		}
+		f, t, ok := parsePragueDay(day)
+		if !ok {
+			return q, false
+		}
+		q.From, q.To = f.UnixMilli(), t.UnixMilli()
+	case from == "" && to == "":
+		f, t := pragueDayOf(now)
+		q.From, q.To = f.UnixMilli(), t.UnixMilli()
+	default:
+		if from != "" {
+			f, _, ok := parsePragueDay(from)
+			if !ok {
+				return q, false
+			}
+			q.From = f.UnixMilli()
+		}
+		if to != "" {
+			_, t, ok := parsePragueDay(to)
+			if !ok {
+				return q, false
+			}
+			q.To = t.UnixMilli()
+		}
+		if q.From >= q.To {
+			return q, false
+		}
+	}
+	switch q.Mode = v.Get("mode"); q.Mode {
+	case "", "all":
+		q.Mode = ""
+	case "live", "dry":
+	default:
+		return q, false
+	}
+	switch q.Result = v.Get("result"); q.Result {
+	case "", "all":
+		q.Result = ""
+	case "placed", "problem":
+	default:
+		return q, false
+	}
+	if b := v.Get("before"); b != "" {
+		var ok bool
+		if q.BeforeEnded, q.BeforeID, ok = parseCursor(b); !ok {
+			return q, false
+		}
+	}
+	return q, true
+}
+
+// cursorOf is the history cursor after row: "<ended_at>.<id>" (opaque to the app).
+func cursorOf(r accounts.BotOrderRow) string {
+	return strconv.FormatInt(r.EndedAt, 10) + "." + r.ID
+}
+
+// parseCursor reads cursorOf's form: a whole ended_at ≥ 0 and an id of 1–64 characters.
+func parseCursor(s string) (int64, string, bool) {
+	at, id, ok := strings.Cut(s, ".")
+	n, err := strconv.ParseInt(at, 10, 64)
+	if !ok || err != nil || n < 0 || id == "" || len(id) > 64 {
+		return 0, "", false
+	}
+	return n, id, true
+}
+
+// handleGetOrders lists the running and waiting orders (now, oldest first, never filtered), a page of the history (the
+// ended orders the query selects, newest end first: historyPage at most, nextBefore the next page's cursor), the
+// history's range counts and today's counts. The history's range is by end time, Prague calendar days, inclusive:
+// ?from=&to= (YYYY-MM-DD; one left out = no bound on that side), ?day= (from = to = day), ?range=all (no bound), none
+// of these = today. ?mode=live|dry|all, ?result=placed|problem|all (accounts.BotOrderHistory's classes), ?before= a
+// nextBefore. 400 bad_query: a date that is not one, from after to, day or range=all with from/to, another mode,
+// result or range, a malformed cursor. Orders are never deleted (see prune), so the history goes back to the first.
 func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 	userID := principalOf(r).UserID
 	now := b.now()
-	from, to := pragueDayOf(now)
-	todayFrom, todayTo := from, to
-	if day := r.URL.Query().Get("day"); day != "" {
-		var ok bool
-		if from, to, ok = parsePragueDay(day); !ok {
-			accounts.WriteError(w, http.StatusBadRequest, "bad_query")
-			return
-		}
+	todayFrom, todayTo := pragueDayOf(now)
+	hq, ok := historyQuery(r.URL.Query(), now)
+	if !ok {
+		accounts.WriteError(w, http.StatusBadRequest, "bad_query")
+		return
 	}
 	codes, err := b.acc.ListExtensionCodes(userID)
 	if err != nil {
@@ -196,7 +291,13 @@ func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 		out.Waiting = append(out.Waiting, o.viewOf(names))
 	}
 	b.release(fx)
-	rows, err := b.acc.EndedBotOrders(userID, from.UnixMilli(), to.UnixMilli(), maxHistory)
+	rows, err := b.acc.BotOrderHistory(userID, hq, historyPage+1)
+	if err == nil {
+		var rg accounts.BotOrderRangeStats
+		if rg, err = b.acc.BotOrderRange(userID, hq); err == nil {
+			out.Range = botRange{Orders: rg.Orders, Placed: rg.Placed, Problem: rg.Problem}
+		}
+	}
 	if err == nil {
 		var day accounts.BotOrderDayStats
 		if day, err = b.acc.BotOrderDay(userID, todayFrom.UnixMilli(), todayTo.UnixMilli()); err == nil {
@@ -207,6 +308,11 @@ func (b *botHub) handleGetOrders(w http.ResponseWriter, r *http.Request) {
 		log.Error().Err(err).Msg("bot orders read failed")
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
 		return
+	}
+	if len(rows) > historyPage {
+		rows = rows[:historyPage]
+		next := cursorOf(rows[historyPage-1])
+		out.NextBefore = &next
 	}
 	for _, row := range rows {
 		out.History = append(out.History, rowView(row))
