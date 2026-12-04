@@ -12,6 +12,24 @@ import (
 // orderResultTitles: the final states of a real order that make an info alert.
 var orderResultTitles = map[string]string{"placed": "Placed", "cashed_out": "Cashed out", "stopped": "Stopped"}
 
+// botStakeMismatchText is the text of the agent's stake-mismatch reason (bot 25ee011, STAKE_MISMATCH_TEXT in
+// surebettor-bot src/worker/legRunner.ts; change both together): a confirmed leg whose confirmation shows another stake
+// than the one typed adds "<Book> stake on the ticket 250 Kč, typed 25 Kč" to the final event's reason, joined with
+// " · ", placed included.
+const botStakeMismatchText = " stake on the ticket "
+
+// stakeMismatchBooks returns the bookmakers named by the stake-mismatch parts of a final reason ("Fortuna"), in
+// order; none when the reason carries no such part ("Confirmed late · …", "Other leg restaked …").
+func stakeMismatchBooks(reason string) []string {
+	var books []string
+	for _, part := range strings.Split(reason, " · ") {
+		if i := strings.Index(part, botStakeMismatchText); i > 0 {
+			books = append(books, part[:i])
+		}
+	}
+	return books
+}
+
 // flowIsStuck: the flow object (compactFlow's) has a non-null stuck.
 func flowIsStuck(flow string) bool {
 	var f struct {
@@ -52,8 +70,10 @@ func (b *botHub) orderWhereLocked(o *botOrder) string {
 }
 
 // alertOrderEndLocked raises the alert of a real order that ends in state: outcome_unknown (attention; "· Bots
-// paused" when this end pauses the user), placed, cashed_out, or stopped after the agent accepted it (info). Dry runs
-// never alert. b.mu must be held.
+// paused" when this end pauses the user), placed, cashed_out, or stopped after the agent accepted it (info). A placed
+// order whose reason carries the agent's stake mismatch (botStakeMismatchText) is an order alert of severity attention
+// instead, "Stake differs on <Book>" with the reason in its detail; any other placed reason stays out. Dry runs never
+// alert. b.mu must be held.
 func (b *botHub) alertOrderEndLocked(o *botOrder, state, reason string, pausing bool, fx *effects) {
 	if b.alerts == nil || o.dryRun {
 		return
@@ -67,6 +87,10 @@ func (b *botHub) alertOrderEndLocked(o *botOrder, state, reason string, pausing 
 		}
 		b.raiseLocked(o.userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: o.codeID, OrderID: o.id,
 			Title: titleOutcomeUnknown, Detail: d}, nil, fx)
+	case state == "placed" && len(stakeMismatchBooks(reason)) > 0:
+		b.raiseLocked(o.userID, botAlert{Kind: alertOrder, Severity: severityAttention, AgentID: o.codeID, OrderID: o.id,
+			Title:  "Stake differs on " + strings.Join(stakeMismatchBooks(reason), " and "),
+			Detail: joinDetail("Order "+shortID(o.id), o.info.Match, where, reason)}, nil, fx)
 	case state == "placed" || state == "cashed_out" || (state == "stopped" && o.accepted):
 		d := joinDetail("Order "+shortID(o.id), o.info.Match, where)
 		if state != "placed" {

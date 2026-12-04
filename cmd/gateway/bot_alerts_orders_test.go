@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -178,5 +179,52 @@ func TestBotAlerts_GatewayRestartedRealOrders(t *testing.T) {
 	if len(got) != 1 || got[0].OrderID != "aaaaaaaa00000001" || got[0].Title != titleOutcomeUnknown ||
 		got[0].Detail != "Order aaaaaaaa · Home PC · Gateway restarted · Bots paused" {
 		t.Fatalf("restart: %+v", got)
+	}
+}
+
+func TestBotAlerts_PlacedWithAStakeMismatch(t *testing.T) {
+	r := newAlertRig(t)
+	r.live()
+	r.agentWithWindows()
+	// the agent's text (bot 25ee011, STAKE_MISMATCH_TEXT): "<Book> stake on the ticket <shown> Kč, typed <typed> Kč"
+	const fortuna = "Fortuna stake on the ticket 250 Kč, typed 25 Kč"
+	const tipsport = "Tipsport stake on the ticket 1 000 Kč, typed 100 Kč"
+	reasons := []string{
+		fortuna,
+		"Other leg restaked to 480 Kč · " + fortuna + " · " + tipsport,
+		"Confirmed late · Fortuna placeBet: no confirmation seen within 30 s", // silent: only the Placed info alert
+		"Other leg restaked to 480 Kč",
+		"",
+	}
+	ids := make([]string, len(reasons))
+	for i, reason := range reasons {
+		ids[i] = r.order(fmt.Sprintf("arb-%d", i))
+		r.event(ids[i], "accepted", "", "")
+		r.event(ids[i], "placed", reason, "")
+	}
+	byOrder := map[string]botAlert{}
+	for _, a := range r.alerts() {
+		if a.Kind == alertOrder {
+			if _, dup := byOrder[a.OrderID]; dup {
+				t.Fatalf("two alerts for %s", a.OrderID)
+			}
+			byOrder[a.OrderID] = a
+		}
+	}
+	if a := byOrder[ids[0]]; a.Severity != severityAttention || a.Title != "Stake differs on Fortuna" ||
+		a.Detail != "Order "+ids[0][:8]+" · Slavia – Sparta · "+where+" · "+fortuna {
+		t.Fatalf("one mismatch: %+v", a)
+	}
+	if a := byOrder[ids[1]]; a.Severity != severityAttention || a.Title != "Stake differs on Fortuna and Tipsport" ||
+		!strings.HasSuffix(a.Detail, " · "+reasons[1]) {
+		t.Fatalf("two mismatches: %+v", a)
+	}
+	for _, id := range ids[2:] {
+		if a := byOrder[id]; a.Severity != severityInfo || a.Title != "Placed" || strings.Contains(a.Detail, "restaked") || strings.Contains(a.Detail, "Confirmed") {
+			t.Fatalf("a placed order without a mismatch: %+v", a)
+		}
+	}
+	if got := stakeMismatchBooks("Fortuna stake on the ticket"); len(got) != 0 { // the text needs its trailing space
+		t.Fatalf("partial text matched: %v", got)
 	}
 }
