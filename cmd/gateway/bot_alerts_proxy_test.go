@@ -79,8 +79,8 @@ func TestProxySafety_AlertsAtOnceOncePerWindow(t *testing.T) {
 	r.safetyClose("betano-2", "Chrome ran without proxy home", id)
 	events, alerts = r.appMessages()
 	want := "Chrome ran without proxy home · order " + shortID(id)
-	if len(alerts) != 1 || alerts[0].ID != a.ID || alerts[0].Detail != want || alerts[0].CreatedAt != r.clk.now().UnixMilli() ||
-		alerts[0].ResolvedAt != 0 {
+	if len(alerts) != 1 || alerts[0].ID != a.ID || alerts[0].Detail != want || alerts[0].OrderID != id ||
+		alerts[0].CreatedAt != r.clk.now().UnixMilli() || alerts[0].ResolvedAt != 0 {
 		t.Fatalf("repeat: %+v, want detail %q", alerts, want)
 	}
 	if len(events) != 1 || events[0]["order_id"] != id || events[0]["arb_key"] != "arb-1" || events[0]["reason"] != "Chrome ran without proxy home" {
@@ -90,7 +90,7 @@ func TestProxySafety_AlertsAtOnceOncePerWindow(t *testing.T) {
 		t.Fatalf("repeat to telegram: %+v", jobs)
 	}
 	rows := r.rows()
-	if len(rows) != 1 || rows[0].ID != a.ID || rows[0].Detail != want || rows[0].CreatedAt != r.clk.now().UnixMilli() {
+	if len(rows) != 1 || rows[0].ID != a.ID || rows[0].Detail != want || rows[0].OrderID != id || rows[0].CreatedAt != r.clk.now().UnixMilli() {
 		t.Fatalf("rows: %+v", rows)
 	}
 
@@ -148,22 +148,79 @@ func TestProxySafety_FollowsTheAttentionSwitches(t *testing.T) {
 	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Proxy safety: Betano 2 closed · ") {
 		t.Fatalf("telegram: %+v", jobs)
 	}
-	r.safetyClose("betano-2", "Proxy home shows the real IP", "")
-	if _, alerts := r.appMessages(); len(alerts) != 0 {
+	// Not in the app, so nobody can dismiss it: every close goes to Telegram.
+	r.safetyClose("betano-2", "Chrome ran without proxy home", "")
+	if _, alerts := r.appMessages(); len(alerts) != 0 || len(r.rows()) != 0 {
 		t.Fatalf("repeat with app off: %+v", alerts)
 	}
-	if jobs := r.out.take(); len(jobs) != 0 {
+	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Proxy safety: Betano 2 closed · Chrome ran without proxy home · ") {
 		t.Fatalf("repeat telegram: %+v", jobs)
 	}
 
+	// "In the app" back on: the window's next close is stored and shown, and its repeats update it.
 	st.Attention = alertChannels{App: true, Telegram: false}
 	r.b.alertSettingsSaved(r.uid, st)
-	r.safetyClose("betano-3", "Proxy home shows the real IP", "")
-	if _, alerts := r.appMessages(); len(alerts) != 1 {
-		t.Fatalf("app on: %+v", alerts)
+	r.safetyClose("betano-2", "Proxy home shows the real IP", "")
+	_, alerts = r.appMessages()
+	if len(alerts) != 1 || alerts[0].Title != "Proxy safety: Betano 2 closed" || len(r.rows()) != 1 {
+		t.Fatalf("app back on: %+v %+v", alerts, r.rows())
 	}
 	if jobs := r.out.take(); len(jobs) != 0 {
 		t.Fatalf("telegram off: %+v", jobs)
+	}
+	r.safetyClose("betano-2", "Chrome ran without proxy home", "")
+	if _, again := r.appMessages(); len(again) != 1 || again[0].ID != alerts[0].ID || again[0].Detail != "Chrome ran without proxy home" || len(r.rows()) != 1 {
+		t.Fatalf("repeat with app on: %+v", again)
+	}
+}
+
+// An open alert whose row the 7-day prune deletes is gone: the next close raises a new one.
+func TestProxySafety_PrunedAlertIsRaisedAnew(t *testing.T) {
+	r := newAlertRig(t)
+	r.attach()
+	r.safetyClose("betano-2", "Proxy home shows the real IP", "")
+	r.safetyClose("tipsport-1", "Proxy home shows the real IP", "")
+	_, first := r.appMessages()
+	r.clk.advance(botRetention - time.Hour)
+	r.safetyClose("tipsport-1", "Chrome ran without proxy home", "") // a repeat keeps it fresh
+	r.clk.advance(2 * time.Hour)
+	r.appMessages()
+	r.b.prune()
+	if rows := r.rows(); len(rows) != 1 || rows[0].WindowID != "tipsport-1" {
+		t.Fatalf("after the prune: %+v", rows)
+	}
+	r.safetyClose("betano-2", "Chrome ran without proxy home", "")
+	r.safetyClose("tipsport-1", "Proxy home shows the real IP", "")
+	_, alerts := r.appMessages()
+	if len(alerts) != 2 || alerts[0].ID == first[0].ID || alerts[0].WindowID != "betano-2" || alerts[1].ID != first[1].ID {
+		t.Fatalf("after the prune: %+v (first %+v)", alerts, first)
+	}
+	if rows := r.rows(); len(rows) != 2 {
+		t.Fatalf("rows: %+v", rows)
+	}
+}
+
+// No other alert title starts with the proxy safety prefix (the login read-back and an order's Checked resolution
+// tell them apart by it), in any case.
+func TestProxySafety_NoOtherTitleHasThePrefix(t *testing.T) {
+	titles := []string{titleOutcomeUnknown, titleStuck, titleAgentOffline, titleAgentBack, titleCodeNeeded, titleAutoPaused,
+		"Not enough money at Betano (13 207 Kč)"}
+	for _, m := range []map[string]string{windowProblemTitles, orderResultTitles} {
+		for _, title := range m {
+			titles = append(titles, title)
+		}
+	}
+	for _, t2 := range loginAlertTexts {
+		titles = append(titles, t2.title)
+	}
+	p := strings.ToLower(accounts.ProxySafetyTitlePrefix)
+	for _, title := range titles {
+		if strings.HasPrefix(strings.ToLower(title), p) {
+			t.Fatalf("%q starts with the proxy safety prefix", title)
+		}
+	}
+	if !accounts.IsProxySafetyTitle("Proxy safety: Betano 2 closed") || accounts.IsProxySafetyTitle("proxy safety: Betano 2 closed") {
+		t.Fatal("IsProxySafetyTitle")
 	}
 }
 
@@ -213,6 +270,8 @@ func TestProxySafety_EventValidation(t *testing.T) {
 		"no window":         `{"event":"proxy_safety_close","reason":"Proxy home shows the real IP"}`,
 		"long window":       `{"event":"proxy_safety_close","window_id":"` + strings.Repeat("b", 41) + `","reason":"x"}`,
 		"control in window": `{"event":"proxy_safety_close","window_id":"betano-2\n","reason":"x"}`,
+		"upper case window": `{"event":"proxy_safety_close","window_id":"Betano-2","reason":"x"}`,
+		"space in window":   `{"event":"proxy_safety_close","window_id":"betano 2","reason":"x"}`,
 		"no reason":         `{"event":"proxy_safety_close","window_id":"betano-2"}`,
 		"long reason":       `{"event":"proxy_safety_close","window_id":"betano-2","reason":"` + long + `"}`,
 		"control in reason": `{"event":"proxy_safety_close","window_id":"betano-2","reason":"Proxy home\u0007"}`,

@@ -216,12 +216,15 @@ func TestBotAlerts_ProxySafety(t *testing.T) {
 	}
 	login := BotAlertRow{ID: "l1", UserID: user.UserID, Kind: "attention", Severity: "attention", AgentCodeID: 7, WindowID: "tipsport-1",
 		Title: "Log in needed", Detail: "Tipsport 1 (Home PC) · captcha", CreatedAt: 50}
-	insertAlerts(t, s, login, ps("p1", "betano-2", "", 100), ps("p2", "betano-3", "ord-1", 200), ps("p3", "betano-4", "", 300))
+	// Another case is not the prefix (SQLite's LIKE would have taken it): a login alert, not a proxy safety one.
+	lower := login
+	lower.ID, lower.WindowID, lower.Title, lower.CreatedAt = "l2", "tipsport-2", "proxy safety: tipsport 2 closed", 60
+	insertAlerts(t, s, login, lower, ps("p1", "betano-2", "", 100), ps("p2", "betano-3", "ord-1", 200), ps("p3", "betano-4", "", 300))
 	if _, _, err := s.DismissBotAlert(user.UserID, "p3", 310); err != nil {
 		t.Fatal(err)
 	}
 	logins, err := s.OpenBotLoginAlerts()
-	if err != nil || len(logins) != 1 || logins[0].ID != "l1" {
+	if err != nil || len(logins) != 2 || logins[0].ID != "l1" || logins[1].ID != "l2" {
 		t.Fatalf("login read back: %v %v", alertIDs(logins), err)
 	}
 	open, err := s.OpenBotProxySafetyAlerts()
@@ -232,17 +235,18 @@ func TestBotAlerts_ProxySafety(t *testing.T) {
 	if rows, err := s.ResolveBotOrderAlerts(user.UserID, "ord-1", 400); err != nil || len(rows) != 0 {
 		t.Fatalf("order resolve: %v %v", alertIDs(rows), err)
 	}
-	if err := s.UpdateBotAlertDetail("p1", "Chrome ran without proxy home", 500); err != nil {
+	if err := s.UpdateBotAlertDetail("p1", "ord-2", "Chrome ran without proxy home · order ord-2", 500); err != nil {
 		t.Fatal(err)
 	}
-	if open, _ = s.OpenBotProxySafetyAlerts(); open[1].ID != "p1" || open[1].Detail != "Chrome ran without proxy home" || open[1].CreatedAt != 500 {
+	if open, _ = s.OpenBotProxySafetyAlerts(); open[1].ID != "p1" || open[1].Detail != "Chrome ran without proxy home · order ord-2" ||
+		open[1].OrderID != "ord-2" || open[1].CreatedAt != 500 {
 		t.Fatalf("updated: %+v", open)
 	}
 	// A resolved alert is not updated.
 	if err := s.ResolveBotAlert("p2", 600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateBotAlertDetail("p2", "changed", 700); err != nil {
+	if err := s.UpdateBotAlertDetail("p2", "", "changed", 700); err != nil {
 		t.Fatal(err)
 	}
 	var detail string

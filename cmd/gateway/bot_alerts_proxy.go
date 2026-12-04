@@ -30,12 +30,12 @@ func proxySafetyScope(userID, codeID int64, windowID string) alertScope {
 }
 
 // handleProxySafetyClose is POST /api/me/bot/events with event proxy_safety_close: 204; 400 bad_event without a
-// window_id (≤ 40 characters, no control character) or a reason (1–200 characters, no control character), 400
+// window_id (windowIDPattern, like the other window routes) or a reason (1–200 characters, no control character), 400
 // unknown_order for an order_id that is not one of this user's orders; 500 when the order lookup failed (the agent
 // posts it again).
 func (b *botHub) handleProxySafetyClose(w http.ResponseWriter, r *http.Request, in botEventIn) {
-	if in.WindowID == "" || runeLen(in.WindowID) > 40 || !noControl(in.WindowID) || !utf8.ValidString(in.WindowID) ||
-		strings.TrimSpace(in.Reason) == "" || runeLen(in.Reason) > maxSafetyReason || !noControl(in.Reason) || !utf8.ValidString(in.Reason) ||
+	// Only protocol-10 agents send it (an older agent has no proxies); the gateway does not check the protocol.
+	if !windowIDPattern.MatchString(in.WindowID) || strings.TrimSpace(in.Reason) == "" || runeLen(in.Reason) > maxSafetyReason || !noControl(in.Reason) || !utf8.ValidString(in.Reason) ||
 		runeLen(in.OrderID) > 64 {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_event")
 		return
@@ -102,8 +102,14 @@ func (b *botHub) safetyWindowLabelLocked(userID, codeID int64, windowID string) 
 	return loginWindowLabel(windowID)
 }
 
-// alertProxySafetyLocked raises the window's proxy safety alert (kind attention, no grace), or, while one is open,
-// sets its detail and time (the row and the app; no second Telegram message). b.mu must be held.
+// alertProxySafetyLocked raises the window's proxy safety alert (kind attention, no grace), or, while one is open in
+// the app, sets its detail, order and time (the row and the app; no second Telegram message). An open one that never
+// reached the app ("In the app" off for attention) is dropped and raised anew, so every close reaches Telegram and a
+// close after the switch is back on is stored. b.mu must be held.
+//
+// Known race, left as is (review of cd253ba): a close between the app's dismiss (its row written) and alertsDismissed
+// updates the dismissed row and sends it with dismissedAt 0; the dismiss handler's own message follows, so the app
+// ends dismissed, but that close raised no new alert.
 func (b *botHub) alertProxySafetyLocked(userID, codeID int64, windowID, reason, orderID string, fx *effects) {
 	if b.alerts == nil || b.alerts.revoked[codeID] {
 		return
@@ -113,14 +119,13 @@ func (b *botHub) alertProxySafetyLocked(userID, codeID int64, windowID, reason, 
 		detail = joinDetail(reason, "order "+shortID(orderID))
 	}
 	sc := proxySafetyScope(userID, codeID, windowID)
-	if oa := b.alerts.open[sc]; oa != nil {
-		oa.alert.Detail, oa.alert.CreatedAt = detail, b.now().UnixMilli()
-		if !oa.stored {
-			return
-		}
+	if oa := b.alerts.open[sc]; oa != nil && !oa.stored {
+		delete(b.alerts.open, sc)
+	} else if oa != nil {
+		oa.alert.Detail, oa.alert.OrderID, oa.alert.CreatedAt = detail, orderID, b.now().UnixMilli()
 		if b.acc != nil {
 			id, at := oa.alert.ID, oa.alert.CreatedAt
-			fx.write(func() error { return b.acc.UpdateBotAlertDetail(id, detail, at) })
+			fx.write(func() error { return b.acc.UpdateBotAlertDetail(id, orderID, detail, at) })
 		}
 		if oa.alert.DismissedAt == 0 {
 			fx.events = append(fx.events, userMsg{userID: userID, payload: alertMessage(oa.alert)})
@@ -129,6 +134,21 @@ func (b *botHub) alertProxySafetyLocked(userID, codeID int64, windowID, reason, 
 	}
 	b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: codeID, WindowID: windowID, OrderID: orderID,
 		Title: accounts.ProxySafetyTitlePrefix + b.safetyWindowLabelLocked(userID, codeID, windowID) + " closed", Detail: detail}, &sc, fx)
+}
+
+// forgetPrunedSafetyLocked drops the open proxy safety alerts created before cutoffMs, whose rows the prune is about
+// to delete (a close updates createdAt, so these saw none for the retention): the next close raises a new one instead of
+// updating a deleted row. Every earlier row write is done while b.mu is held (release), so a kept entry's row has the
+// same createdAt and survives the prune. b.mu must be held.
+func (b *botHub) forgetPrunedSafetyLocked(cutoffMs int64) {
+	if b.alerts == nil {
+		return
+	}
+	for sc, oa := range b.alerts.open {
+		if sc.kind == alertProxySafety && oa.alert.CreatedAt < cutoffMs {
+			delete(b.alerts.open, sc)
+		}
+	}
 }
 
 // loadProxySafetyAlerts reads back the open proxy safety alerts the previous process left, so a repeat updates them.

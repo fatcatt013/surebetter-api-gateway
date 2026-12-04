@@ -35,6 +35,9 @@ func (b *botHub) prune() {
 		} else if n > 0 {
 			log.Info().Int64("deleted", n).Msg("old bot log lines pruned")
 		}
+		b.mu.Lock()
+		b.forgetPrunedSafetyLocked(cutoff.UnixMilli()) // before the delete: see there
+		b.mu.Unlock()
 		if n, err := b.acc.PruneBotAlerts(cutoff.UnixMilli()); err != nil {
 			log.Error().Err(err).Msg("bot alerts prune failed")
 		} else if n > 0 {

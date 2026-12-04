@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -38,7 +37,7 @@ func alertPath(a botAlert) string {
 	if a.OrderID != "" {
 		return "/app/bots/orders?order=" + url.QueryEscape(a.OrderID)
 	}
-	if (a.Title == titleCodeNeeded || a.Kind == alertBalance || strings.HasPrefix(a.Title, accounts.ProxySafetyTitlePrefix)) && a.AgentID != 0 && a.WindowID != "" { // the window's row
+	if (a.Title == titleCodeNeeded || a.Kind == alertBalance || accounts.IsProxySafetyTitle(a.Title)) && a.AgentID != 0 && a.WindowID != "" { // the window's row
 		return "/app/bots/fleet?agent=" + strconv.FormatInt(a.AgentID, 10) + "&window=" + url.QueryEscape(a.WindowID)
 	}
 	return "/app/bots/fleet"
