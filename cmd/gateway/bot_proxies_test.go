@@ -1033,3 +1033,75 @@ func TestBotProxies_AddAnswersTheWindowWhenTheStoreFails(t *testing.T) {
 		t.Fatalf("rows: %+v", mine)
 	}
 }
+
+// A remove whose request ends (504) still counts: its late ok deletes the window's assignment (and login).
+func TestBotProxies_RemoveIsDurable(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	r.assign(agent, r.code, r.agent, "tipsport-1", i64s(px.ID))
+	commandWait = 200 * time.Millisecond
+	t.Cleanup(func() { commandWait = 10 * time.Second })
+	done := r.appAsync("POST", fmt.Sprintf("/api/me/bot/agents/%d/windows/tipsport-1/remove", r.agent), ``)
+	cmd := readCommand(t, agent)
+	if a := <-done; a.status != 504 {
+		t.Fatalf("remove: %+v", a)
+	}
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); !on {
+		t.Fatal("deleted before the answer")
+	}
+	if s, b := postAck(t, r.srv, r.code, `{"id":"`+cmd.ID+`","ok":true,"windowId":"tipsport-1"}`); s != 204 {
+		t.Fatalf("late ok: %d %s", s, b)
+	}
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); on {
+		t.Fatal("assignment kept after the late ok of a remove")
+	}
+}
+
+// statusWithBoot is a protocol-10 status of tipsport-1 and tipsport-2 idle with boot id boot.
+func statusWithBoot(boot string) string {
+	return strings.Replace(p2Status(boot, win("tipsport", 1, "idle"), win("tipsport", 2, "idle")), `"proto":2`, `"proto":10`, 1)
+}
+
+// An agent that restarted (another boot id) never answers the commands sent to its old process: its pending proxy and
+// remove commands are dropped at once (windows released, a late answer is 404); the same boot id keeps them.
+func TestBotProxies_AgentRestartDropsPendingCommands(t *testing.T) {
+	r := newProxyRig(t)
+	agent := r.dialAgent(true, proxyProto)
+	px := r.create("home", "", "")
+	expectBot(t, r.app, "POST")
+	bootA, bootB := strings.Repeat("a", 16), strings.Repeat("b", 16)
+	if s, b := postStatus(t, r.srv, r.code, statusWithBoot(bootA)); s != 204 {
+		t.Fatalf("status: %d %s", s, b)
+	}
+	commandWait = 200 * time.Millisecond
+	t.Cleanup(func() { commandWait = 10 * time.Second })
+	proxyDone := r.appAsync("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":`+i64s(px.ID)+`}`)
+	proxyCmd := readCommand(t, agent)
+	removeDone := r.appAsync("POST", fmt.Sprintf("/api/me/bot/agents/%d/windows/tipsport-2/remove", r.agent), ``)
+	removeCmd := readCommand(t, agent)
+	if a := <-proxyDone; a.status != 504 {
+		t.Fatalf("proxy: %+v", a)
+	}
+	if a := <-removeDone; a.status != 504 {
+		t.Fatalf("remove: %+v", a)
+	}
+	// The same boot id: still pending, the window still held.
+	postStatus(t, r.srv, r.code, statusWithBoot(bootA))
+	if s, b := r.appReq("PUT", r.windowProxyPath(r.agent, "tipsport-1"), `{"proxyId":null}`); s != 409 || !strings.Contains(b, `"window_busy"`) {
+		t.Fatalf("same boot: %d %s", s, b)
+	}
+	// Another boot id: both dropped.
+	postStatus(t, r.srv, r.code, statusWithBoot(bootB))
+	for _, id := range []string{proxyCmd.ID, removeCmd.ID} {
+		if s, b := postAck(t, r.srv, r.code, `{"id":"`+id+`","ok":true}`); s != 404 || !strings.Contains(b, `"unknown_command"`) {
+			t.Fatalf("late answer after the restart: %d %s", s, b)
+		}
+	}
+	if on, _ := r.svc.ProxyAssignedToCode(r.agent, px.ID); on {
+		t.Fatal("stored after the restart")
+	}
+	commandWait = 10 * time.Second
+	r.assign(agent, r.code, r.agent, "tipsport-1", i64s(px.ID)) // released
+}

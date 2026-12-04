@@ -183,7 +183,8 @@ func statusOf(in botStatusIn) botStatus {
 // counting their human), humanActivities or the protocol changed, not for cpu/mem or human alone. A status with a boot id other than the one the agent
 // had when it was sent a still running order (or with one when that was empty) means the agent
 // process restarted and can never report that order: every such order ends outcome_unknown ("agent
-// restarted"), relayed like a posted final event. A status without a boot id ends nothing. Then the
+// restarted"), relayed like a posted final event, and its durable window commands are dropped (expireRestartedLocked).
+// A status without a boot id ends nothing. Then the
 // waiting orders are retried. false: codeID has no open bot socket.
 func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	b.loadSettings(userID)
@@ -212,6 +213,7 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	b.alertBalancesLocked(userID, codeID, p, fx)
 	b.recordBalancesLocked(userID, codeID, st.proto, st.windows, fx)
 	if st.boot != "" {
+		b.expireRestartedLocked(codeID, st.boot) // its pending proxy, add-with-proxy and remove commands
 		for _, o := range b.ordersLocked(userID, orderRunning) {
 			if o.codeID == codeID && o.boot != st.boot {
 				log.Warn().Int64("user", userID).Int64("code", codeID).Str("order_id", o.id).Msg("bot order ended: agent restarted")

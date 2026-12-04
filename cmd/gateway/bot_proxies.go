@@ -547,23 +547,6 @@ func (b *botHub) applyProxyAnswer(pc *pendingCommand, res commandResult) command
 	return res
 }
 
-// expireProxyCommand drops a proxy command still unanswered proxyAckWait after it was sent and releases its window.
-func (b *botHub) expireProxyCommand(id string) {
-	b.mu.Lock()
-	pc := b.commands[id]
-	if pc == nil {
-		b.mu.Unlock()
-		return
-	}
-	delete(b.commands, id)
-	if pc.action == "proxy" {
-		delete(b.proxyBusy, codeKey{pc.codeID, pc.windowID})
-	}
-	b.mu.Unlock()
-	log.Warn().Int64("user", pc.userID).Int64("code", pc.codeID).Str("command", id).Str("window", pc.windowID).
-		Msg("bot proxy command not answered; nothing stored")
-}
-
 // handlePutWindowProxy is PUT /api/me/bot/agents/{agentId}/windows/{windowId}/proxy {"proxyId": n|null}: a proxy
 // command to the agent (protocol 10); only after its ok the assignment is written or deleted (applyProxyAnswer, also
 // for an answer after a 504). 200 {"ok":true}; the agent's refusal is 409 agent_refused with its message, except a

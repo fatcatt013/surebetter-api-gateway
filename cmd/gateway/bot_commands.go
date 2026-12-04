@@ -54,6 +54,11 @@ type pendingCommand struct {
 	// command, so an answer that comes after the app stopped waiting (504, a closed tab) is still stored; a proxy
 	// command holds its window (proxyBusy) until then or until proxyAckWait.
 	proxy *proxyTarget
+	// durable: a proxy command, an add with a proxy or a remove. Its answer still counts after the app stopped waiting
+	// (a 504, a closed tab) until proxyAckWait, or until the agent reports another boot id than boot (the one it had
+	// when the command was sent): a restarted agent never answers it.
+	durable bool
+	boot    string
 }
 
 // maxTryResult is the largest Try result (compact JSON) an agent may answer with.
@@ -230,6 +235,7 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 		accounts.WriteError(w, http.StatusConflict, "window_busy")
 		return commandResult{}, false
 	}
+	pc.durable, pc.boot = target != nil || cmd.Action == "remove", p.boot
 	b.commands[cmd.ID] = pc
 	if hold {
 		b.proxyBusy[codeKey{codeID, cmd.WindowID}] = true
@@ -248,9 +254,9 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 		Str("window", cmd.WindowID).Str("bookmaker", cmd.Bookmaker).Msg("bot window command sent")
 
 	ctx := r.Context()
-	if target != nil {
+	if pc.durable {
 		ctx = context.WithoutCancel(ctx)
-		time.AfterFunc(proxyAckWait, func() { b.expireProxyCommand(cmd.ID) })
+		time.AfterFunc(proxyAckWait, func() { b.expireCommand(cmd.ID) })
 	}
 	timer := time.NewTimer(commandWait)
 	defer timer.Stop()
@@ -258,7 +264,7 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 	case res := <-pc.done:
 		return res, true
 	case <-timer.C:
-		if target == nil {
+		if !pc.durable {
 			b.forgetCommand(cmd.ID)
 		}
 		accounts.WriteError(w, http.StatusGatewayTimeout, "agent_timeout")
@@ -266,6 +272,38 @@ func (b *botHub) askAgent(w http.ResponseWriter, r *http.Request, codeID int64, 
 		b.forgetCommand(cmd.ID)
 	}
 	return commandResult{}, false
+}
+
+// expireCommand drops a durable command still unanswered proxyAckWait after it was sent (expireCommandLocked).
+func (b *botHub) expireCommand(id string) {
+	b.mu.Lock()
+	b.expireCommandLocked(id, "not answered")
+	b.mu.Unlock()
+}
+
+// expireCommandLocked drops pending command id: its answer then gets 404 unknown_command and stores nothing. A proxy
+// command's window is released (a remove's hold is its handler's). b.mu must be held.
+func (b *botHub) expireCommandLocked(id, why string) {
+	pc := b.commands[id]
+	if pc == nil {
+		return
+	}
+	delete(b.commands, id)
+	if pc.action == "proxy" {
+		delete(b.proxyBusy, codeKey{pc.codeID, pc.windowID})
+	}
+	log.Warn().Int64("user", pc.userID).Int64("code", pc.codeID).Str("command", id).Str("action", pc.action).Str("window", pc.windowID).
+		Msg("bot window command dropped: " + why)
+}
+
+// expireRestartedLocked drops codeID's durable commands sent before the agent's process restarted (boot: the boot id
+// its status now reports; commands sent under another one are never answered). b.mu must be held.
+func (b *botHub) expireRestartedLocked(codeID int64, boot string) {
+	for id, pc := range b.commands {
+		if pc.codeID == codeID && pc.durable && pc.boot != boot {
+			b.expireCommandLocked(id, "agent restarted")
+		}
+	}
 }
 
 func (b *botHub) forgetCommand(id string) {
