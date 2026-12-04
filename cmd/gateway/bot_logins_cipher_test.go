@@ -152,3 +152,21 @@ func TestProxyUserTag(t *testing.T) {
 		}
 	}
 }
+
+// A bot login sealed by the algorithm before the AAD refactor (Seal(nonce, nonce, plain, loginAAD) under
+// testLoginKey(0), nonce 00..0b) still opens: a fixed vector, so stored rows keep working.
+func TestLoginCipher_OpensTheOldFormat(t *testing.T) {
+	const vector = "000102030405060708090a0b0a1274b5f2ff0b6a61099e6314bacdaf41f2cef911bd07092d83e5d95d9b2ede50594dbe20c06f"
+	secret, err := hex.DecodeString(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := mustCipher(t, testLoginKey(0), "")
+	u, p, err := c.open(secret, c.cur.id, 7, 12, "tipsport-1")
+	if err != nil || u != "jan" || p != "heslo" {
+		t.Fatalf("open: %q %q %v", u, p, err)
+	}
+	if _, _, err := c.open(secret, c.cur.id, 7, 12, "tipsport-2"); err == nil {
+		t.Fatal("opened for another window")
+	}
+}
