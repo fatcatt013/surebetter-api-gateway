@@ -83,6 +83,17 @@ func (s *Service) EndTelegramSent(messageID, endedAt int64, reason string) error
 	return err
 }
 
+// ResumeTelegramSent reopens the row of messageID (its latest): the arb came back within the Telegram
+// bot's resume grace, so the row continues — its end is cleared and its message_id becomes
+// newMessageID (the message that now shows it; the same id when the old message was edited back).
+// No row is not an error.
+func (s *Service) ResumeTelegramSent(messageID, newMessageID int64) error {
+	_, err := s.db.Exec(`UPDATE telegram_sent_arbs SET ended_at = NULL, end_reason = NULL, message_id = ?
+		WHERE id = (SELECT MAX(id) FROM telegram_sent_arbs WHERE message_id = ?)`,
+		newMessageID, messageID)
+	return err
+}
+
 // SweepTelegramSent closes every open row whose message is not in keep (the messages the bot still
 // tracks) as an unknown end, and returns how many it closed. The bot calls it once at start: what
 // it no longer tracks will never get an end.

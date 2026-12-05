@@ -17,16 +17,27 @@ const (
 
 // Tracked is a posted message's persisted state, enough to keep editing it after a restart.
 type Tracked struct {
-	MessageID       int64    `json:"message_id"`
-	SentAt          int64    `json:"sent_at"`
-	FirstDetectedAt int64    `json:"first_detected_at"`
-	PeakProfit      float64  `json:"peak_profit"`
-	LastTextSHA     string   `json:"last_text_sha"`
-	LastEditAt      int64    `json:"last_edit_at"`
-	Arb             Arb      `json:"arb"`
-	Bankroll        Bankroll `json:"bankroll"`          // as at send time; edits keep it
-	PresetName      string   `json:"preset_name"`       // as at send time
-	GoneAt          int64    `json:"gone_at,omitempty"` // set on "gone:<message_id>" fields: GONE shown, delete pending
+	MessageID       int64 `json:"message_id"`
+	SentAt          int64 `json:"sent_at"`
+	FirstDetectedAt int64 `json:"first_detected_at"` // the engine's, of the arb the message follows now
+	// RunStart: when the message's run started, when it is earlier than FirstDetectedAt: the arb ended
+	// and came back within ResumeGrace, and the message continued. 0 = FirstDetectedAt.
+	RunStart    int64    `json:"run_start,omitempty"`
+	PeakProfit  float64  `json:"peak_profit"`
+	LastTextSHA string   `json:"last_text_sha"`
+	LastEditAt  int64    `json:"last_edit_at"`
+	Arb         Arb      `json:"arb"`
+	Bankroll    Bankroll `json:"bankroll"`          // as at send time; edits keep it
+	PresetName  string   `json:"preset_name"`       // as at send time
+	GoneAt      int64    `json:"gone_at,omitempty"` // set on "gone:<message_id>" fields: GONE shown, delete pending
+}
+
+// runStart is when the message's run started: RunStart, else FirstDetectedAt.
+func (t Tracked) runStart() int64 {
+	if t.RunStart != 0 {
+		return t.RunStart
+	}
+	return t.FirstDetectedAt
 }
 
 // Store persists config and tracked messages.

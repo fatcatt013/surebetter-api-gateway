@@ -208,3 +208,31 @@ func TestTelegramSent_ScanStatsStopsOnCallbackError(t *testing.T) {
 		t.Fatalf("n %d err %v", n, err)
 	}
 }
+
+func TestTelegramSent_ResumeReopensTheRowUnderItsNewMessage(t *testing.T) {
+	s, _, _ := newTestService(t)
+	if _, err := s.InsertTelegramSent(sentRow(42, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndTelegramSent(42, 5000, "evicted"); err != nil {
+		t.Fatal(err)
+	}
+	// Back within the grace, the old message deleted: a new message (43) continues the row.
+	if err := s.ResumeTelegramSent(42, 43); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := s.TelegramSentBetween(0, 10_000)
+	if len(rows) != 1 || rows[0].MessageID != 43 || rows[0].EndedAt != 0 || rows[0].EndReason != "" || rows[0].SentAt != 1000 {
+		t.Fatalf("reopened row: %+v", rows)
+	}
+	if err := s.EndTelegramSent(43, 9000, "removed"); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = s.TelegramSentBetween(0, 10_000)
+	if rows[0].EndedAt != 9000 || rows[0].EndReason != "removed" || len(rows[0].Legs) != 2 {
+		t.Fatalf("closed again: %+v", rows[0])
+	}
+	if err := s.ResumeTelegramSent(99, 100); err != nil {
+		t.Fatalf("no row to resume is not an error: %v", err)
+	}
+}

@@ -50,11 +50,19 @@ type SentEnd struct {
 	Reason    string
 }
 
+// SentResume reopens the row of a message whose arb ended and came back within ResumeGrace with
+// the same legs: its end is cleared and its message_id becomes NewMessageID (the same id when the
+// old message was edited back to live, a new one when it had been deleted and a new message sent).
+type SentResume struct {
+	MessageID    int64
+	NewMessageID int64
+}
+
 // End reasons.
 const (
 	EndRemoved    = "removed"    // the engine removed the arb
 	EndEvicted    = "evicted"    // the hub evicted it (no update for the eviction TTL); the end is late by up to the TTL
-	EndRedetected = "redetected" // the engine re-detected it (new first_detected_at): the old one ended
+	EndRedetected = "redetected" // the engine re-detected it (new first_detected_at) with other legs: the old one ended
 	EndAbsent     = "absent"     // the 30 s reconcile found it gone from the hub (a dropped removal); late by up to 30 s
 	EndUnknown    = "unknown"    // the bot lost track of it (restart, message deleted by hand): no end time
 )
@@ -63,6 +71,7 @@ const (
 type Recorder interface {
 	RecordSent(SentArb)
 	RecordEnd(SentEnd)
+	RecordResume(SentResume)
 	// RecordSweep runs once at start: every open row whose message is not in keep (the messages
 	// the bot still tracks) gets an unknown end.
 	RecordSweep(keep []int64)
@@ -72,13 +81,15 @@ type Recorder interface {
 type StatsSink interface {
 	InsertSent(SentArb) error
 	EndSent(SentEnd) error
+	ResumeSent(SentResume) error
 	SweepSent(keep []int64) error
 }
 
 type statsOp struct {
-	sent  *SentArb
-	end   *SentEnd
-	sweep []int64
+	sent   *SentArb
+	end    *SentEnd
+	resume *SentResume
+	sweep  []int64
 }
 
 // StatsWriter is the Recorder the gateway uses: a buffered queue drained by its own goroutine, so
@@ -102,9 +113,10 @@ func (w *StatsWriter) push(op statsOp) {
 	}
 }
 
-func (w *StatsWriter) RecordSent(s SentArb)     { w.push(statsOp{sent: &s}) }
-func (w *StatsWriter) RecordEnd(e SentEnd)      { w.push(statsOp{end: &e}) }
-func (w *StatsWriter) RecordSweep(keep []int64) { w.push(statsOp{sweep: append([]int64{}, keep...)}) }
+func (w *StatsWriter) RecordSent(s SentArb)      { w.push(statsOp{sent: &s}) }
+func (w *StatsWriter) RecordEnd(e SentEnd)       { w.push(statsOp{end: &e}) }
+func (w *StatsWriter) RecordResume(r SentResume) { w.push(statsOp{resume: &r}) }
+func (w *StatsWriter) RecordSweep(keep []int64)  { w.push(statsOp{sweep: append([]int64{}, keep...)}) }
 
 // Run writes the queued records in order until ctx ends.
 func (w *StatsWriter) Run(ctx context.Context) {
@@ -117,6 +129,8 @@ func (w *StatsWriter) Run(ctx context.Context) {
 				err = w.sink.InsertSent(*op.sent)
 			case op.end != nil:
 				err = w.sink.EndSent(*op.end)
+			case op.resume != nil:
+				err = w.sink.ResumeSent(*op.resume)
 			default:
 				err = w.sink.SweepSent(op.sweep)
 			}

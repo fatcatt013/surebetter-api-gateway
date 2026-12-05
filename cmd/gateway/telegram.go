@@ -97,6 +97,10 @@ func (s telegramStatsSink) EndSent(e telegram.SentEnd) error {
 	return s.acc.EndTelegramSent(e.MessageID, e.EndedAt, e.Reason)
 }
 
+func (s telegramStatsSink) ResumeSent(r telegram.SentResume) error {
+	return s.acc.ResumeTelegramSent(r.MessageID, r.NewMessageID)
+}
+
 func (s telegramStatsSink) SweepSent(keep []int64) error {
 	_, err := s.acc.SweepTelegramSent(keep)
 	return err

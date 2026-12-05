@@ -12,10 +12,11 @@ import (
 
 // fakeRecorder keeps every stats call in order.
 type fakeRecorder struct {
-	sent   []SentArb
-	ends   []SentEnd
-	sweeps [][]int64
-	calls  []string
+	sent    []SentArb
+	ends    []SentEnd
+	resumes []SentResume
+	sweeps  [][]int64
+	calls   []string
 }
 
 func (f *fakeRecorder) RecordSent(s SentArb) {
@@ -25,6 +26,10 @@ func (f *fakeRecorder) RecordSent(s SentArb) {
 func (f *fakeRecorder) RecordEnd(e SentEnd) {
 	f.ends = append(f.ends, e)
 	f.calls = append(f.calls, "end")
+}
+func (f *fakeRecorder) RecordResume(r SentResume) {
+	f.resumes = append(f.resumes, r)
+	f.calls = append(f.calls, "resume")
 }
 func (f *fakeRecorder) RecordSweep(keep []int64) {
 	f.sweeps = append(f.sweeps, keep)
@@ -134,7 +139,7 @@ func TestStats_EndReasons(t *testing.T) {
 		{"evicted", func(n *Notifier, _ Arb) { n.handle(bg, Event{Key: "k", Removed: true, Evicted: true}, at) },
 			SentEnd{MessageID: 1, EndedAt: at.UnixMilli(), Reason: EndEvicted}},
 		{"redetected", func(n *Notifier, a Arb) {
-			b := a
+			b := otherLegs(a)
 			b.FirstDetectedAt += 90_000
 			n.handle(bg, upsert("k", b), at)
 		}, SentEnd{MessageID: 1, EndedAt: at.UnixMilli(), Reason: EndRedetected}},
@@ -277,8 +282,9 @@ func (s *fakeSink) note(c string) error {
 	}
 	return nil
 }
-func (s *fakeSink) InsertSent(a SentArb) error { return s.note("insert") }
-func (s *fakeSink) EndSent(e SentEnd) error    { return s.note("end:" + e.Reason) }
+func (s *fakeSink) InsertSent(a SentArb) error  { return s.note("insert") }
+func (s *fakeSink) EndSent(e SentEnd) error     { return s.note("end:" + e.Reason) }
+func (s *fakeSink) ResumeSent(SentResume) error { return s.note("resume") }
 func (s *fakeSink) SweepSent(keep []int64) error {
 	return s.note("sweep")
 }

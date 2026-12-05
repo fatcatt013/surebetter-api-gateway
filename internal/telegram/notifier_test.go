@@ -244,7 +244,7 @@ func TestNotifier_RedetectionClosesOldMessage(t *testing.T) {
 	now := t0()
 	a := SampleArb(now)
 	sendLive(t, n, out, "k", a, now, 1)
-	b := a
+	b := otherLegs(a)
 	b.FirstDetectedAt = a.FirstDetectedAt + 90_000
 	n.handle(bg, upsert("k", b), now.Add(2*time.Minute))
 	g := onlyJob(t, out, JobGone)

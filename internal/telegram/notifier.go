@@ -75,6 +75,43 @@ type entry struct {
 	endAt     int64  // with removed: when the arb ended, for its stats row
 	endReason string // with removed: why
 	restored  bool   // loaded at start and not seen since: an absence says nothing about when it ended
+
+	resume *endedRun // the in-flight send continues this ended run (its stats row is reopened, not a new one)
+}
+
+// ResumeGrace: an arb that ended and comes back under the same key with the same legs (the set of
+// bookmaker:outcome_id of the arb as the preset's books play it) within this time of its end is the
+// same opportunity. Its message continues — the GONE message is edited back to live, or, when it was
+// already deleted, a new message is sent — and its stats row is reopened instead of a new row. A live arb
+// whose legs went quiet for the hub's eviction TTL (8 s) or whose engine run was cut by a removal comes
+// back within seconds; 5 minutes covers that with room and is still far shorter than any real
+// re-detection of a new price. See surebetter-common/docs/telegram-stats.md.
+const ResumeGrace = 5 * time.Minute
+
+// endedRun is the last ended message of a key, kept ResumeGrace for a comeback of the same arb.
+type endedRun struct {
+	Tracked           // the message as it ended (id, send time, run start, peak, bankroll, preset)
+	at      time.Time // when the arb ended
+	legs    string    // legSet of the arb it ended with
+}
+
+// legSet is an arb's identity for ResumeGrace: its legs' bookmaker:outcome_id, sorted.
+func legSet(a Arb) string {
+	legs := make([]string, len(a.Stakes))
+	for i, s := range a.Stakes {
+		legs[i] = s.Bookmaker + ":" + s.OutcomeID
+	}
+	slices.Sort(legs)
+	return strings.Join(legs, ",")
+}
+
+// continued is a as the message shows it: a message that continued an earlier run shows (and ages) the
+// run from its start.
+func (e *entry) continued(a Arb) Arb {
+	if e.RunStart != 0 && (a.FirstSeen() == 0 || a.FirstSeen() > e.RunStart) {
+		a.FirstDetectedAt = e.RunStart
+	}
+	return a
 }
 
 // fade is a message already edited to GONE; it is deleted GoneDeleteAfter later, or, with keep_messages on,
@@ -111,7 +148,8 @@ type Notifier struct {
 
 	seen       map[string]Arb // last-seen arb per key still in the hub (min-age / enable candidates)
 	tracked    map[string]*entry
-	fading     map[string]*fade // "gone:<message_id>" → a GONE message waiting for its delete
+	fading     map[string]*fade    // "gone:<message_id>" → a GONE message waiting for its delete
+	ended      map[string]endedRun // key → its last ended message, for ResumeGrace
 	startedAt  time.Time
 	pauseUntil time.Time
 
@@ -152,7 +190,7 @@ func NewNotifier(store Store, out enqueuer, render *Renderer, opts Options) *Not
 	return &Notifier{
 		store: store, out: out, render: render, opts: opts,
 		events: make(chan Event, 1024), results: make(chan Result, 256),
-		seen: map[string]Arb{}, tracked: map[string]*entry{}, fading: map[string]*fade{}, startedAt: opts.Now(),
+		seen: map[string]Arb{}, tracked: map[string]*entry{}, fading: map[string]*fade{}, ended: map[string]endedRun{}, startedAt: opts.Now(),
 	}
 }
 
@@ -256,20 +294,28 @@ func (n *Notifier) handle(_ context.Context, ev Event, now time.Time) {
 	if e.state == stateGone {
 		return
 	}
-	if e.FirstDetectedAt != 0 && ev.Arb.FirstSeen() != 0 && ev.Arb.FirstSeen() != e.FirstDetectedAt {
-		// The engine re-detected it: the old opportunity ended without a removal reaching us.
-		n.goGone(ev.Key, e, now, EndRedetected)
-		return
-	}
 	// A posted arb shows the prices the preset's bookmakers can play. When they no longer make
 	// it an arb (an outcome lost its last price at those books, or the re-picked profit is ≤ 0),
 	// it ended for this preset, like an engine removal.
 	a, ok := ForBooks(ev.Arb, n.Config().Filter)
+	if fs := ev.Arb.FirstSeen(); e.FirstDetectedAt != 0 && fs != 0 && fs != e.FirstDetectedAt {
+		// The engine re-detected it: the old opportunity ended without a removal reaching us. With
+		// the same legs it is the same arb back within the hub's eviction TTL (else the hub would have
+		// dropped it), well inside ResumeGrace: the message continues. Not for a message restored at
+		// start: the gap may be the whole downtime.
+		if !ok || e.restored || legSet(a) != legSet(e.Arb) {
+			n.goGone(ev.Key, e, now, EndRedetected)
+			return
+		}
+		e.RunStart = e.runStart()
+		e.FirstDetectedAt = fs
+	}
 	if !ok {
 		n.goGone(ev.Key, e, now, EndRemoved)
 		return
 	}
 	e.restored = false
+	a = e.continued(a)
 	e.Arb = a
 	if a.ProfitPct > e.PeakProfit {
 		e.PeakProfit = a.ProfitPct
@@ -291,20 +337,71 @@ func (n *Notifier) maybeSend(key string, a Arb, now time.Time) {
 	if !cfg.Enabled || cfg.Preset == nil {
 		return
 	}
+	engineFirst := a.FirstSeen()
+	prev := n.resumable(key, a, cfg.Filter, now)
+	if prev != nil && prev.runStart() != 0 {
+		a.FirstDetectedAt = prev.runStart() // the run continues: the min age and "found" count from its start
+	}
 	a, ok := Select(a, cfg.Filter, cfg.Bankroll, now.UnixMilli())
 	if !ok {
 		return
 	}
+	delete(n.ended, key)
+	if prev != nil && n.reclaim(key, prev, a, engineFirst, now) {
+		return
+	}
 	e := &entry{
-		Tracked: Tracked{FirstDetectedAt: a.FirstSeen(), PeakProfit: a.ProfitPct, Arb: a, Bankroll: cfg.Bankroll, PresetName: cfg.Preset.Name},
+		Tracked: Tracked{FirstDetectedAt: engineFirst, PeakProfit: a.ProfitPct, Arb: a, Bankroll: cfg.Bankroll, PresetName: cfg.Preset.Name},
 		state:   stateSending,
 		sent:    a,
 		userID:  cfg.UpdatedBy,
+	}
+	if prev != nil {
+		// Its GONE message is no longer in the chat (deleted at once, or its delete is under way):
+		// a new message, but the run's stats row continues.
+		e.RunStart, e.PeakProfit, e.resume = prev.runStart(), max(a.ProfitPct, prev.PeakProfit), prev
 	}
 	e.text = n.render.Render(n.view(e, now, false))
 	n.tracked[key] = e
 	n.trackedN.Add(1)
 	n.out.Enqueue(Job{Kind: JobSend, Key: key, Text: e.text})
+}
+
+// resumable is key's last ended message when a (as the preset's books play it) is the same arb back
+// within ResumeGrace, else nil.
+func (n *Notifier) resumable(key string, a Arb, f Filter, now time.Time) *endedRun {
+	prev, ok := n.ended[key]
+	if !ok || now.Sub(prev.at) > ResumeGrace {
+		return nil
+	}
+	if b, ok := ForBooks(a, f); !ok || legSet(b) != prev.legs {
+		return nil
+	}
+	return &prev
+}
+
+// reclaim continues prev's message when it is still in the chat (GONE, kept or waiting for its delete):
+// it is edited back to live with a, tracked under key again and its stats row reopened. false when the
+// message is gone or its delete is already queued.
+func (n *Notifier) reclaim(key string, prev *endedRun, a Arb, engineFirst int64, now time.Time) bool {
+	fk := fadePrefix + strconv.FormatInt(prev.MessageID, 10)
+	if f := n.fading[fk]; f == nil || f.queued {
+		return false
+	}
+	n.forgetFade(context.Background(), fk)
+	t := prev.Tracked
+	t.Arb, t.FirstDetectedAt, t.RunStart = a, engineFirst, prev.runStart()
+	t.PeakProfit = max(t.PeakProfit, a.ProfitPct)
+	t.LastTextSHA, t.LastEditAt, t.GoneAt = "", 0, 0
+	e := &entry{Tracked: t, state: stateLive}
+	n.tracked[key] = e
+	n.trackedN.Add(1)
+	n.persist(context.Background(), key, e)
+	if n.opts.Stats != nil {
+		n.opts.Stats.RecordResume(SentResume{MessageID: t.MessageID, NewMessageID: t.MessageID})
+	}
+	n.maybeEdit(key, e, now)
+	return true
 }
 
 func (n *Notifier) maybeEdit(key string, e *entry, now time.Time) {
@@ -338,6 +435,9 @@ func (n *Notifier) goGone(key string, e *entry, now time.Time, reason string) {
 			at, reason = e.endAt, e.endReason
 		}
 		n.recordEnd(e, at, reason)
+		if _, r := effectiveEnd(e, at, reason); r != EndUnknown {
+			n.ended[key] = endedRun{Tracked: e.Tracked, at: time.UnixMilli(at), legs: legSet(e.Arb)}
+		}
 		e.state = stateGone
 		if n.opts.GoneDeleteAfter <= 0 && !n.Config().KeepMessages {
 			n.out.Enqueue(Job{Kind: JobDelete, Key: key, MessageID: e.MessageID})
@@ -382,6 +482,9 @@ func (n *Notifier) onResult(ctx context.Context, r Result, now time.Time) {
 			}
 			n.pauseUntil = now.Add(n.opts.SendPause)
 			n.untrack(ctx, key, false)
+			if e.resume != nil {
+				n.ended[key] = *e.resume // the next send can still continue the run
+			}
 			return
 		}
 		n.probeOrphans(r.MessageID, now)
@@ -395,9 +498,13 @@ func (n *Notifier) onResult(ctx context.Context, r Result, now time.Time) {
 		n.stMu.Unlock()
 		n.persist(ctx, key, e)
 		if n.opts.Stats != nil {
-			n.opts.Stats.RecordSent(sentArb(key, e.sent, e.Bankroll, e.userID, e.MessageID, e.SentAt))
+			if e.resume != nil {
+				n.opts.Stats.RecordResume(SentResume{MessageID: e.resume.MessageID, NewMessageID: e.MessageID})
+			} else {
+				n.opts.Stats.RecordSent(sentArb(key, e.sent, e.Bankroll, e.userID, e.MessageID, e.SentAt))
+			}
 		}
-		e.sent = Arb{}
+		e.sent, e.resume = Arb{}, nil
 		if e.removed {
 			n.goGone(key, e, now, "")
 		}
@@ -519,6 +626,11 @@ func (n *Notifier) tick(now time.Time) {
 			n.maybeSend(key, a, now)
 		}
 	}
+	for key, r := range n.ended {
+		if now.Sub(r.at) > ResumeGrace {
+			delete(n.ended, key)
+		}
+	}
 	n.deleteFades(now)
 }
 
@@ -581,10 +693,16 @@ func (n *Notifier) recordEnd(e *entry, at int64, reason string) {
 	if n.opts.Stats == nil {
 		return
 	}
-	if e.restored && (reason == EndAbsent || reason == EndRedetected) {
-		at, reason = 0, EndUnknown
-	}
+	at, reason = effectiveEnd(e, at, reason)
 	n.opts.Stats.RecordEnd(SentEnd{MessageID: e.MessageID, EndedAt: at, Reason: reason})
+}
+
+// effectiveEnd is the end recordEnd stores: a restored message's absent or redetected end is unknown.
+func effectiveEnd(e *entry, at int64, reason string) (int64, string) {
+	if e.restored && (reason == EndAbsent || reason == EndRedetected) {
+		return 0, EndUnknown
+	}
+	return at, reason
 }
 
 func (n *Notifier) untrack(ctx context.Context, key string, stored bool) {
