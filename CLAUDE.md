@@ -95,6 +95,7 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
 | `BOT_LOGINS_KEY` | `""` | 32 random bytes, standard base64 (`openssl rand -base64 32`): the key of the bot logins (AES-256-GCM). Missing or not 32 bytes → the logins are off (one error line, every login route 503). Never logged; keep `.env` backed up apart from the DB |
 | `BOT_LOGINS_KEY_PREVIOUS` | `""` | The key before a rotation: at start every row of that key is sealed again with `BOT_LOGINS_KEY` (one transaction, the count logged). Malformed → ignored (a warn line) |
 | `BOT_AUTO_PHASE` | `A` | The automatic mode's phase: `A` Off and Log only, `B` + Dry run, `C` + Live (`409 mode_unavailable` for another mode; a stored mode the phase lacks runs as Off). Anything else is `A` (a warn line) |
+| `PPROF_ADDR` | `127.0.0.1:6060` | Go runtime profiles (`/debug/pprof/*`) on the container's own loopback, never on the public mux (`cmd/gateway/pprof.go`); `off` disables. Read with `docker exec surebetter-gateway go tool pprof -top http://127.0.0.1:6060/debug/pprof/heap` (dev image; the scratch image has no shell) |
 | `BOT_LOGINS_ALLOW_HTTP` | `""` | `1`: every request and bot socket counts as secure for the logins (development only; set by `docker-compose.override.yml`, never by `docker-compose.yml`). Logged as a warning |
 
 ## Concurrency

@@ -940,6 +940,8 @@ func main() {
 	go runValueBridge(ctx, nc, valueHub)
 	go runValueEvictionSweep(ctx, valueHub)
 
+	startPprof()
+
 	srv := &http.Server{
 		Addr:         fmt.Sprintf(":%s", cfg.Port),
 		Handler:      newMux(hub, valueHub, tg, gate),
