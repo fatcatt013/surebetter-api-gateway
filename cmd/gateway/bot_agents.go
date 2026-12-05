@@ -190,6 +190,7 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	b.loadSettings(userID)
 	b.loadLimitIndex(userID, codeID) // before the agent can be picked for an order
 	b.loadBalanceMarks(userID, codeID)
+	b.loadVerbose()
 	b.mu.Lock()
 	p := b.presenceLocked(userID, codeID)
 	if p == nil {
@@ -204,6 +205,12 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	// have been disconnected when the pause was sent, with pairs still before their barrier.
 	if p.proto < botProto && st.proto >= botProto && b.settingsLocked(userID).Paused {
 		sendPauseLocked(userID, codeID, p)
+	}
+	// A socket's first protocol-11 status gets its verbose switch ({"type":"verbose","until"}, 0 when off).
+	if p.proto < verboseProto && st.proto >= verboseProto {
+		if !p.client.trySend(verboseMsg(b.verbose.activeUntil(userID, codeID, b.now().UnixMilli()))) {
+			log.Warn().Int64("user", userID).Int64("code", codeID).Msg("bot verbose not sent: socket does not take it")
+		}
 	}
 	p.books, p.dryRun, p.version, p.hostName, p.windowsJSON = st.books, st.dryRun, st.version, st.hostName, st.windowsJSON
 	p.windows, p.proto, p.cpu, p.mem, p.boot = st.windows, st.proto, st.cpu, st.mem, st.boot
@@ -268,6 +275,8 @@ type agentView struct {
 	HumanMode       bool                `json:"humanMode"`
 	HumanActivities map[string][]string `json:"humanActivities"`
 	Windows         []botWindow         `json:"windows"`
+	// VerboseUntil is when its verbose log ends (Unix ms); 0 when off or past.
+	VerboseUntil int64 `json:"verboseUntil"`
 }
 
 // windowsOf decodes a stored windows array; anything unreadable is no windows.
@@ -300,6 +309,9 @@ func (b *botHub) fleet(userID int64) ([]agentView, error) {
 	for _, row := range rows {
 		v := agentView{ID: row.CodeID, Name: row.Name, LastSeen: row.LastSeenAt, FlowsAt: row.FlowsAt, HumanMode: row.HumanMode,
 			HumanActivities: map[string][]string{}}
+		if row.VerboseUntil > b.now().UnixMilli() {
+			v.VerboseUntil = row.VerboseUntil
+		}
 		if p := b.presenceLocked(userID, row.CodeID); p != nil {
 			v.Online, v.DryRun, v.Busy, v.Version, v.Update = true, p.dryRun, len(reserved[row.CodeID]) > 0, p.version, p.proto < botProto
 			v.Host, v.Proto = botHost{Name: p.hostName, CPU: p.cpu, Mem: p.mem}, p.proto

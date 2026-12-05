@@ -23,18 +23,26 @@ var orderSweepEvery = time.Second
 const shotTmpMaxAge = 10 * time.Minute
 
 // prune deletes log lines (by their ts), alerts (by created_at) and screenshot files (by modification time) older than
-// botRetention, and forgets ended rate windows. Orders (bot_orders) are never pruned: the owner keeps every placed and
+// botRetention, verbose log lines and verbose screenshots (<id>.v.jpg) older than verboseRetention, and forgets ended
+// rate windows, verbose caps and switches. Orders (bot_orders) are never pruned: the owner keeps every placed and
 // failed order for good (the Orders page's history, GET /api/me/bot/orders); do not add a DELETE FROM bot_orders here.
 func (b *botHub) prune() {
 	now := b.now()
 	cutoff := now.Add(-botRetention)
 	b.logs.prune(now)
 	b.shots.prune(now)
+	b.verbose.forget(now)
+	verboseCutoff := now.Add(-verboseRetention)
 	if b.acc != nil {
 		if n, err := b.acc.PruneBotLogs(cutoff.UnixMilli()); err != nil {
 			log.Error().Err(err).Msg("bot logs prune failed")
 		} else if n > 0 {
 			log.Info().Int64("deleted", n).Msg("old bot log lines pruned")
+		}
+		if n, err := b.acc.PruneVerboseBotLogs(verboseCutoff.UnixMilli()); err != nil {
+			log.Error().Err(err).Msg("bot verbose logs prune failed")
+		} else if n > 0 {
+			log.Info().Int64("deleted", n).Msg("old bot verbose log lines pruned")
 		}
 		b.mu.Lock()
 		b.forgetPrunedSafetyLocked(cutoff.UnixMilli()) // before the delete: see there
@@ -46,7 +54,7 @@ func (b *botHub) prune() {
 		}
 	}
 	if b.shotsDir != "" {
-		if n, err := pruneFiles(b.shotsDir, cutoff, now.Add(-shotTmpMaxAge)); err != nil {
+		if n, err := pruneFiles(b.shotsDir, cutoff, verboseCutoff, now.Add(-shotTmpMaxAge)); err != nil {
 			log.Error().Err(err).Msg("bot screenshots prune failed")
 		} else if n > 0 {
 			log.Info().Int("deleted", n).Msg("old bot screenshots pruned")
@@ -54,9 +62,10 @@ func (b *botHub) prune() {
 	}
 }
 
-// pruneFiles removes the regular files under dir modified before cutoff, and the .tmp files (left
-// by a write that failed or was interrupted) modified before tmpCutoff. A missing dir is nothing to do.
-func pruneFiles(dir string, cutoff, tmpCutoff time.Time) (int, error) {
+// pruneFiles removes the regular files under dir modified before cutoff, the verbose screenshots (*.v.jpg) modified
+// before verboseCutoff, and the .tmp files (left by a write that failed or was interrupted) modified before tmpCutoff.
+// A missing dir is nothing to do.
+func pruneFiles(dir string, cutoff, verboseCutoff, tmpCutoff time.Time) (int, error) {
 	n := 0
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -73,8 +82,11 @@ func pruneFiles(dir string, cutoff, tmpCutoff time.Time) (int, error) {
 			return nil // removed meanwhile
 		}
 		limit := cutoff
-		if strings.HasSuffix(path, ".tmp") {
+		switch {
+		case strings.HasSuffix(path, ".tmp"):
 			limit = tmpCutoff
+		case strings.HasSuffix(path, verboseShotSuffix):
+			limit = verboseCutoff
 		}
 		if info.ModTime().Before(limit) && os.Remove(path) == nil {
 			n++

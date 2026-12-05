@@ -1053,6 +1053,7 @@ func (b *botHub) expireLocked(fx *effects) {
 // tick expires orders and retries every user's waiting orders (the scheduler's 1 s beat).
 func (b *botHub) tick() {
 	b.checkAgentsAfterStart()
+	b.verboseTick()    // the verbose auto summaries due (bot_verbose.go)
 	defer b.autoKick() // the picker's pass over every arb (min age, limits that only need time)
 	b.mu.Lock()
 	fx := &effects{}

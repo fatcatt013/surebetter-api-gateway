@@ -58,12 +58,15 @@ type autoPicker struct {
 
 	logMu sync.Mutex
 	logs  map[int64]*autoUserLog
+	// totals are each user's evaluation totals for the verbose summary (bot_verbose.go), under logMu.
+	totals map[int64]*autoTotals
 }
 
 func newAutoPicker() *autoPicker {
 	return &autoPicker{queue: make(chan string, autoQueueSize), kick: make(chan struct{}, 1), users: map[int64]bool{},
 		cfgs: map[int64]autoCfgCache{}, days: map[int64]*autoDay{}, streak: map[int64]int{}, dayErr: map[int64]time.Time{},
-		hidden: map[int64]*hiddenSet{}, hiddenGen: map[int64]int{}, hiddenErr: map[int64]time.Time{}, logs: map[int64]*autoUserLog{}}
+		hidden: map[int64]*hiddenSet{}, hiddenGen: map[int64]int{}, hiddenErr: map[int64]time.Time{}, logs: map[int64]*autoUserLog{},
+		totals: map[int64]*autoTotals{}}
 }
 
 // observe is the arb hub's listener: an applied arb's key is queued without blocking (removals need nothing: a
@@ -334,13 +337,18 @@ func (b *botHub) autoEvalOne(userID int64, opp ArbOpportunity, hidden *hiddenSet
 		return
 	}
 	r, code := autoStage1(toFilterArb(opp), cfg, b.botBooksLocked(userID), now.UnixMilli())
+	if b.verbose.summing.Load() > 0 { // a verbose summary is kept for some user: the distinct arbs it counts
+		b.verbose.noteArb(userID, oppStateKey(opp), code == "")
+	}
 	if code != "" {
 		b.auto.count(userID, b.autoDayFrom(), code)
 		return
 	}
 	line := b.autoStage2Locked(userID, opp, r, cfg, mode, day, hidden, now, fx)
 	line.life = oppStateKey(opp) + "@" + strconv.FormatInt(r.FirstSeen(), 10)
-	b.auto.record(userID, b.autoDayFrom(), line, now.UnixMilli())
+	if b.auto.record(userID, b.autoDayFrom(), line, now.UnixMilli()) {
+		b.verboseAutoLineLocked(userID, line, now, fx) // a new line (arb life, kind and reason): once, like the skip log
+	}
 }
 
 // fmtKc writes whole crowns with a space every three digits ("2 000").

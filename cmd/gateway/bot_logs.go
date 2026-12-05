@@ -18,13 +18,16 @@ import (
 
 // logLineIn is one line of a POST /api/me/bot/logs body.
 type logLineIn struct {
-	TS       int64      `json:"ts"`
-	Level    string     `json:"level"`
-	WindowID string     `json:"windowId"`
-	OrderID  string     `json:"orderId"`
-	Step     string     `json:"step"`
-	Msg      string     `json:"msg"`
-	Detail   *logDetail `json:"detail"`
+	TS       int64           `json:"ts"`
+	Level    string          `json:"level"`
+	WindowID string          `json:"windowId"`
+	OrderID  string          `json:"orderId"`
+	Step     string          `json:"step"`
+	Msg      string          `json:"msg"`
+	Detail   json.RawMessage `json:"detail"`
+	// Verbose marks a verbose-mode line (bot_verbose.go): stored only while the agent's verbose is on, its detail any
+	// JSON object.
+	Verbose bool `json:"verbose"`
 }
 
 // logDetail is what a line may carry for the Logs side panel. Other keys are dropped. Cashout …
@@ -59,7 +62,8 @@ const logFuture = time.Hour
 
 // logLinesOf validates a posted batch (1–200 lines; ts within [now − 7 days, now + 1 h]; level
 // info|warn|error; msg 1–500 chars; step ≤ 40, windowId ≤ 40, orderId ≤ 32 chars; detail JSON
-// ≤ 2000 bytes) and converts it for storage. An empty detail is stored as none. false: bad_logs.
+// ≤ 2000 bytes, only logDetail's keys kept; a verbose line's detail any JSON object ≤ 4000 bytes, kept as sent) and
+// converts it for storage. An empty detail is stored as none. false: bad_logs.
 func logLinesOf(in []logLineIn, now time.Time) ([]accounts.BotLogLine, bool) {
 	if len(in) < 1 || len(in) > maxLogBatch {
 		return nil, false
@@ -71,18 +75,39 @@ func logLinesOf(in []logLineIn, now time.Time) ([]accounts.BotLogLine, bool) {
 			runeLen(l.WindowID) > 40 || runeLen(l.OrderID) > 32 {
 			return nil, false
 		}
-		detail := ""
-		if l.Detail != nil && *l.Detail != (logDetail{}) {
-			js, _ := json.Marshal(l.Detail) // plain struct: cannot fail
-			if len(js) > maxDetailBytes {
-				return nil, false
-			}
-			detail = string(js)
+		detail, ok := "", true
+		if l.Verbose {
+			detail, ok = verboseDetailOf(l.Detail)
+		} else {
+			detail, ok = logDetailOf(l.Detail)
+		}
+		if !ok {
+			return nil, false
 		}
 		out = append(out, accounts.BotLogLine{TS: l.TS, Level: l.Level, WindowID: l.WindowID, OrderID: l.OrderID,
-			Step: l.Step, Msg: l.Msg, Detail: detail})
+			Step: l.Step, Msg: l.Msg, Detail: detail, Verbose: l.Verbose})
 	}
 	return out, true
+}
+
+// logDetailOf is an ordinary line's detail: logDetail's keys only, other keys dropped ("" for none or empty). false:
+// a known key of the wrong type, not an object, or over maxDetailBytes.
+func logDetailOf(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	var d *logDetail
+	if json.Unmarshal(raw, &d) != nil {
+		return "", false
+	}
+	if d == nil || *d == (logDetail{}) {
+		return "", true
+	}
+	js, _ := json.Marshal(d) // plain struct: cannot fail
+	if len(js) > maxDetailBytes {
+		return "", false
+	}
+	return string(js), true
 }
 
 // minuteLimiter allows each key (a user id) limit units per fixed one-minute window.
@@ -154,13 +179,21 @@ func (b *botHub) handlePostLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := principalOf(r)
+	b.loadVerbose()
+	lines, kept := b.verboseFilter(p.UserID, p.CodeID, lines, b.now()) // verbose lines: only while on, up to the cap
+	if len(lines) == 0 {
+		w.WriteHeader(http.StatusNoContent) // only verbose lines, all dropped: silently
+		return
+	}
 	window, ok := b.logs.allow(p.UserID, len(lines), b.now())
 	if !ok {
+		b.verbose.refund(p.CodeID, kept)
 		accounts.WriteError(w, http.StatusTooManyRequests, "too_many_logs")
 		return
 	}
 	if err := b.acc.AddBotLogs(p.UserID, p.CodeID, lines); err != nil {
 		b.logs.refund(p.UserID, len(lines), window) // not stored: not counted
+		b.verbose.refund(p.CodeID, kept)
 		log.Error().Err(err).Msg("bot logs insert failed")
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
 		return
@@ -178,11 +211,12 @@ func positiveInt(v string) (int64, bool) {
 }
 
 // logFilterOf reads the GET /api/me/bot/logs query: agent (code id), window (≤ 40 chars), order
-// (≤ 32), step (exact, ≤ 40; step=human is the Human logs), problems=1, q (≤ 100 chars), after or before (log ids, not both), limit (1–500, default
+// (≤ 32), step (exact, ≤ 40; step=human is the Human logs), problems=1, verbose=1 (verbose lines too; left out
+// otherwise), q (≤ 100 chars), after or before (log ids, not both), limit (1–500, default
 // 200). With after the lines come oldest first, else newest first. false: bad_query.
 func logFilterOf(q url.Values) (accounts.BotLogFilter, bool) {
 	f := accounts.BotLogFilter{WindowID: q.Get("window"), OrderID: q.Get("order"), Step: q.Get("step"), Problems: q.Get("problems") == "1",
-		Query: q.Get("q"), Limit: 200}
+		Query: q.Get("q"), Limit: 200, Verbose: q.Get("verbose") == "1"}
 	if runeLen(f.WindowID) > 40 || runeLen(f.OrderID) > 32 || runeLen(f.Step) > 40 || runeLen(f.Query) > 100 {
 		return f, false
 	}

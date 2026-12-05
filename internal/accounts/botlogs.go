@@ -14,6 +14,7 @@ type BotLogLine struct {
 	Step     string
 	Msg      string
 	Detail   string // a JSON object, or "" for none
+	Verbose  bool   // a verbose-mode line (kept 48 h, left out of queries unless asked for)
 }
 
 // BotLog is one stored log line as GET /api/me/bot/logs returns it.
@@ -28,6 +29,7 @@ type BotLog struct {
 	Step     string          `json:"step"`
 	Msg      string          `json:"msg"`
 	Detail   json.RawMessage `json:"detail,omitempty"`
+	Verbose  bool            `json:"verbose"`
 }
 
 // BotLogFilter selects a user's log lines. Zero fields do not filter.
@@ -43,6 +45,7 @@ type BotLogFilter struct {
 	Before    int64  // ids below
 	Ascending bool   // oldest first; default newest first
 	Limit     int    // 0 = no limit
+	Verbose   bool   // include verbose lines; default they are left out
 }
 
 // AddBotLogs stores lines posted by codeID's agent, in one transaction.
@@ -52,14 +55,14 @@ func (s *Service) AddBotLogs(userID, codeID int64, lines []BotLogLine) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.Prepare(`INSERT INTO bot_logs (user_id, code_id, ts, level, window_id, order_id, step, msg, detail)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO bot_logs (user_id, code_id, ts, level, window_id, order_id, step, msg, detail, verbose)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, l := range lines {
-		if _, err := stmt.Exec(userID, codeID, l.TS, l.Level, l.WindowID, l.OrderID, l.Step, l.Msg, l.Detail); err != nil {
+		if _, err := stmt.Exec(userID, codeID, l.TS, l.Level, l.WindowID, l.OrderID, l.Step, l.Msg, l.Detail, l.Verbose); err != nil {
 			return err
 		}
 	}
@@ -68,9 +71,12 @@ func (s *Service) AddBotLogs(userID, codeID int64, lines []BotLogLine) error {
 
 // botLogsQuery builds the QueryBotLogs SQL and its arguments.
 func botLogsQuery(userID int64, f BotLogFilter) (string, []any) {
-	q := `SELECT l.id, l.ts, l.code_id, COALESCE(c.name, ''), l.level, l.window_id, l.order_id, l.step, l.msg, l.detail
+	q := `SELECT l.id, l.ts, l.code_id, COALESCE(c.name, ''), l.level, l.window_id, l.order_id, l.step, l.msg, l.detail, l.verbose
 		FROM bot_logs l LEFT JOIN extension_codes c ON c.id = l.code_id WHERE l.user_id = ?`
 	args := []any{userID}
+	if !f.Verbose {
+		q += ` AND l.verbose = 0`
+	}
 	if f.AgentID != 0 {
 		q += ` AND l.code_id = ?`
 		args = append(args, f.AgentID)
@@ -131,7 +137,7 @@ func (s *Service) QueryBotLogs(userID int64, f BotLogFilter) ([]BotLog, error) {
 	for rows.Next() {
 		var l BotLog
 		var detail string
-		if err := rows.Scan(&l.ID, &l.TS, &l.AgentID, &l.Agent, &l.Level, &l.WindowID, &l.OrderID, &l.Step, &l.Msg, &detail); err != nil {
+		if err := rows.Scan(&l.ID, &l.TS, &l.AgentID, &l.Agent, &l.Level, &l.WindowID, &l.OrderID, &l.Step, &l.Msg, &detail, &l.Verbose); err != nil {
 			return nil, err
 		}
 		if detail != "" {
@@ -148,9 +154,20 @@ var pruneBatch = 5000
 // PruneBotLogs deletes every user's log lines with ts before beforeMs and returns how many. It
 // deletes pruneBatch lines per statement, so other queries get the single connection in between.
 func (s *Service) PruneBotLogs(beforeMs int64) (int64, error) {
+	return s.pruneLogs(`DELETE FROM bot_logs WHERE id IN (SELECT id FROM bot_logs WHERE ts < ? LIMIT ?)`, beforeMs)
+}
+
+// PruneVerboseBotLogs deletes every user's verbose log lines with ts before beforeMs (through the partial index
+// bot_logs_verbose_ts) and returns how many, pruneBatch per statement like PruneBotLogs.
+func (s *Service) PruneVerboseBotLogs(beforeMs int64) (int64, error) {
+	return s.pruneLogs(`DELETE FROM bot_logs WHERE id IN (SELECT id FROM bot_logs WHERE verbose = 1 AND ts < ? LIMIT ?)`, beforeMs)
+}
+
+// pruneLogs runs del (arguments: the cutoff, the batch size) until a batch deletes fewer than pruneBatch lines.
+func (s *Service) pruneLogs(del string, beforeMs int64) (int64, error) {
 	var total int64
 	for {
-		res, err := s.db.Exec(`DELETE FROM bot_logs WHERE id IN (SELECT id FROM bot_logs WHERE ts < ? LIMIT ?)`, beforeMs, pruneBatch)
+		res, err := s.db.Exec(del, beforeMs, pruneBatch)
 		if err != nil {
 			return total, err
 		}

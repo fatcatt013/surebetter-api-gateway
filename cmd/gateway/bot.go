@@ -126,6 +126,8 @@ type botHub struct {
 	proxyBusy map[codeKey]bool
 	// ipChecks are the open one-time IP check tokens (bot_ipcheck.go), memory only, under their own mutex.
 	ipChecks *ipChecks
+	// verbose is the agents' verbose switches, caps and auto summaries (bot_verbose.go), under its own (leaf) mutex.
+	verbose *verboseState
 }
 
 func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
@@ -134,7 +136,7 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
 		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},
-		ipChecks: newIPChecks()}
+		ipChecks: newIPChecks(), verbose: newVerboseState()}
 }
 
 // view is userID's GET /api/me/bot body.
@@ -310,6 +312,7 @@ func newBotAPI(acc *accounts.Service, b *botHub) http.Handler {
 	mux.Handle("PUT /api/me/bot/agents/{agentId}/limit-index", acc.RequireSession(http.HandlerFunc(b.handlePutLimitIndex)))
 	mux.Handle("GET /api/me/bot/agents/{agentId}/routine", acc.RequireSession(http.HandlerFunc(b.handleGetRoutine)))
 	mux.Handle("PUT /api/me/bot/agents/{agentId}/routine", acc.RequireSession(http.HandlerFunc(b.handlePutRoutine)))
+	mux.Handle("PUT /api/me/bot/agents/{agentId}/verbose", acc.RequireSession(http.HandlerFunc(b.handlePutVerbose)))
 	mux.Handle("GET /api/me/bot/routine", acc.RequireBotCode(http.HandlerFunc(b.handleOwnRoutine)))
 	mux.Handle("POST /api/me/bot/commands", acc.RequireBotCode(http.HandlerFunc(b.handleCommandAck)))
 	mux.Handle("PUT /api/me/bot/flows", acc.RequireBotCode(http.HandlerFunc(b.handlePutFlows)))

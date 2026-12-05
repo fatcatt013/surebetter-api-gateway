@@ -22,6 +22,8 @@ type BotAgentRow struct {
 	HasFlows    bool  // the agent has uploaded its Flows
 	FlowsAt     int64 // when its Flows last changed; 0 = never
 	HumanMode   bool  // the agent's human-mode switch
+	// VerboseUntil is when its verbose log ends (Unix ms); 0 or past = off.
+	VerboseUntil int64
 }
 
 // codeExists (one argument: the code id) keeps the agent inserts from re-creating the row of a code deleted for good
@@ -55,7 +57,7 @@ func (s *Service) SaveBotAgentStatus(userID, codeID int64, st BotAgentStatus) er
 // ListBotAgents returns userID's agents: its non-revoked bot codes that have an agent row, by name.
 func (s *Service) ListBotAgents(userID int64) ([]BotAgentRow, error) {
 	rows, err := s.db.Query(`SELECT a.code_id, c.name, a.version, a.host_name, a.windows_json, a.first_seen_at, a.last_seen_at,
-			a.flows_json <> '', a.flows_at, a.human_mode
+			a.flows_json <> '', a.flows_at, a.human_mode, a.verbose_until
 		FROM bot_agents a JOIN extension_codes c ON c.id = a.code_id
 		WHERE a.user_id = ? AND c.user_id = a.user_id AND c.kind = 'bot' AND c.revoked_at IS NULL
 		ORDER BY c.name COLLATE NOCASE, a.code_id`, userID)
@@ -66,7 +68,7 @@ func (s *Service) ListBotAgents(userID int64) ([]BotAgentRow, error) {
 	out := []BotAgentRow{}
 	for rows.Next() {
 		var a BotAgentRow
-		if err := rows.Scan(&a.CodeID, &a.Name, &a.Version, &a.HostName, &a.WindowsJSON, &a.FirstSeenAt, &a.LastSeenAt, &a.HasFlows, &a.FlowsAt, &a.HumanMode); err != nil {
+		if err := rows.Scan(&a.CodeID, &a.Name, &a.Version, &a.HostName, &a.WindowsJSON, &a.FirstSeenAt, &a.LastSeenAt, &a.HasFlows, &a.FlowsAt, &a.HumanMode, &a.VerboseUntil); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -167,6 +169,40 @@ func (s *Service) RecentBotAgents(sinceMs int64) ([]RecentBotAgent, error) {
 	for rows.Next() {
 		var a RecentBotAgent
 		if err := rows.Scan(&a.UserID, &a.CodeID, &a.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// SetBotAgentVerbose stores codeID's verbose_until (Unix ms; 0 or past = off); found false when codeID has no agent row
+// of userID (nothing is written).
+func (s *Service) SetBotAgentVerbose(userID, codeID, untilMs int64) (found bool, err error) {
+	res, err := s.db.Exec(`UPDATE bot_agents SET verbose_until = ? WHERE code_id = ? AND user_id = ?`, untilMs, codeID, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// VerboseAgent is an agent whose verbose log ends after a given time.
+type VerboseAgent struct {
+	UserID, CodeID, Until int64
+}
+
+// VerboseBotAgents lists every agent whose verbose_until is after afterMs (the gateway's cache at start).
+func (s *Service) VerboseBotAgents(afterMs int64) ([]VerboseAgent, error) {
+	rows, err := s.db.Query(`SELECT user_id, code_id, verbose_until FROM bot_agents WHERE verbose_until > ? ORDER BY code_id`, afterMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []VerboseAgent{}
+	for rows.Next() {
+		var a VerboseAgent
+		if err := rows.Scan(&a.UserID, &a.CodeID, &a.Until); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

@@ -32,9 +32,14 @@ var errShotsFull = errors.New("shots_full")
 
 var shotIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
-// shotPath is where userID's screenshot id is stored: <shotsDir>/<user id>/<id>.jpg.
-func (b *botHub) shotPath(userID int64, id string) string {
-	return filepath.Join(b.shotsDir, strconv.FormatInt(userID, 10), id+".jpg")
+// shotPath is where userID's screenshot id is stored: <shotsDir>/<user id>/<id>.jpg, or <id>.v.jpg for a verbose one
+// (uploaded with ?verbose=1: referenced only by verbose lines, pruned after verboseRetention).
+func (b *botHub) shotPath(userID int64, id string, verbose bool) string {
+	name := id + ".jpg"
+	if verbose {
+		name = id + verboseShotSuffix
+	}
+	return filepath.Join(b.shotsDir, strconv.FormatInt(userID, 10), name)
 }
 
 // writeShot writes data to path through a temporary file, so a reader never sees half a JPEG. On
@@ -79,8 +84,8 @@ func dirUsage(dir string) (files int, bytes int64, err error) {
 
 // storeShot writes userID's screenshot id unless that would put the user's directory over
 // maxShotFiles files or maxShotDirBytes bytes (errShotsFull). At most 500 files: a scan is cheap.
-func (b *botHub) storeShot(userID int64, id string, data []byte) error {
-	path := b.shotPath(userID, id)
+func (b *botHub) storeShot(userID int64, id string, verbose bool, data []byte) error {
+	path := b.shotPath(userID, id, verbose)
 	b.shotsMu.Lock()
 	defer b.shotsMu.Unlock()
 	files, bytes, err := dirUsage(filepath.Dir(path))
@@ -95,7 +100,9 @@ func (b *botHub) storeShot(userID int64, id string, data []byte) error {
 
 // handlePostShot stores a JPEG (raw body, ≤ maxShotBytes, starting FF D8 FF) for the agent's user
 // and answers its id: at most shotsPerMinute per user (a failed write is not counted; a full
-// directory is), within the directory caps. ?window= and ?order= are only logged.
+// directory is), within the directory caps. ?verbose=1 stores it as a verbose screenshot (<id>.v.jpg, the same caps,
+// pruned after 48 h): the agent sets it for a screenshot only verbose lines reference. ?window= and ?order= are only
+// logged.
 func (b *botHub) handlePostShot(w http.ResponseWriter, r *http.Request) {
 	if b.shotsDir == "" {
 		log.Error().Msg("bot screenshot upload without a screenshots directory")
@@ -119,7 +126,8 @@ func (b *botHub) handlePostShot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newOrderID() // 16 random hex characters
-	switch err := b.storeShot(p.UserID, id, data); {
+	verbose := r.URL.Query().Get("verbose") == "1"
+	switch err := b.storeShot(p.UserID, id, verbose, data); {
 	case errors.Is(err, errShotsFull):
 		accounts.WriteError(w, http.StatusTooManyRequests, "shots_full")
 		return
@@ -130,18 +138,22 @@ func (b *botHub) handlePostShot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Debug().Int64("user", p.UserID).Str("shot", id).Str("window", r.URL.Query().Get("window")).
-		Str("order", r.URL.Query().Get("order")).Int("bytes", len(data)).Msg("bot screenshot stored")
+		Str("order", r.URL.Query().Get("order")).Bool("verbose", verbose).Int("bytes", len(data)).Msg("bot screenshot stored")
 	accounts.WriteJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
-// handleGetShot serves one of the session user's screenshots; anything else is 404.
+// handleGetShot serves one of the session user's screenshots (ordinary or verbose: the id is the same kind); anything
+// else is 404.
 func (b *botHub) handleGetShot(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if b.shotsDir == "" || !shotIDPattern.MatchString(id) {
 		accounts.WriteError(w, http.StatusNotFound, "not_found")
 		return
 	}
-	f, err := os.Open(b.shotPath(principalOf(r).UserID, id))
+	f, err := os.Open(b.shotPath(principalOf(r).UserID, id, false))
+	if errors.Is(err, fs.ErrNotExist) {
+		f, err = os.Open(b.shotPath(principalOf(r).UserID, id, true))
+	}
 	if err != nil {
 		accounts.WriteError(w, http.StatusNotFound, "not_found")
 		return

@@ -83,24 +83,53 @@ func (l *autoUserLog) countLocked(day int64, code string) {
 func (p *autoPicker) count(userID, day int64, code string) {
 	p.logMu.Lock()
 	p.userLogLocked(userID).countLocked(day, code)
+	t := p.totalsLocked(userID)
+	t.checks++
+	t.skips[code]++
 	p.logMu.Unlock()
+}
+
+// totalsLocked is userID's evaluation totals (created at the first use). logMu held.
+func (p *autoPicker) totalsLocked(userID int64) *autoTotals {
+	t := p.totals[userID]
+	if t == nil {
+		t = &autoTotals{skips: map[string]int64{}}
+		p.totals[userID] = t
+	}
+	return t
+}
+
+// totalsOf is a copy of userID's evaluation totals (zero when none).
+func (p *autoPicker) totalsOf(userID int64) autoTotals {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	return p.totalsLocked(userID).clone()
 }
 
 // record adds line (At and LastAt set to now) to userID's log on day: a skip line is counted under its reason; a
 // line already there for the same arb life, kind and reason counts up and takes line's text, profit, legs and time.
-// Beyond maxAutoLog lines the one recorded longest ago goes.
-func (p *autoPicker) record(userID, day int64, line autoLogLine, now int64) {
+// Beyond maxAutoLog lines the one recorded longest ago goes. true: a new line (not a repeat).
+func (p *autoPicker) record(userID, day int64, line autoLogLine, now int64) bool {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
 	l := p.userLogLocked(userID)
-	if line.Kind == "skip" {
+	t := p.totalsLocked(userID)
+	t.checks++
+	t.passed++
+	switch line.Kind {
+	case "skip":
 		l.countLocked(day, line.Reason)
+		t.skips[line.Reason]++
+	case "would_send":
+		t.wouldSend++
+	case "sent":
+		t.sent++
 	}
 	l.seq++
 	if old := l.byKey[line.key()]; old != nil {
 		old.Count++
 		old.LastAt, old.Text, old.ProfitPct, old.Legs, old.seq = now, line.Text, line.ProfitPct, line.Legs, l.seq
-		return
+		return false
 	}
 	line.At, line.LastAt, line.Count, line.seq = now, now, 1, l.seq
 	n := &line
@@ -116,6 +145,7 @@ func (p *autoPicker) record(userID, day int64, line autoLogLine, now int64) {
 		delete(l.byKey, l.lines[oldest].key())
 		l.lines = slices.Delete(l.lines, oldest, oldest+1)
 	}
+	return true
 }
 
 // countsOf is a copy of userID's counts of day (empty when none, never nil).

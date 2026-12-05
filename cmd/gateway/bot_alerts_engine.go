@@ -117,6 +117,7 @@ func (b *botHub) alertSettingsLocked(userID int64) alertSettings {
 // alertsCodeRevoked forgets a revoked agent (connRegistry.CloseCode, before its socket closes): its graces end, its
 // open window and agent alerts resolve, its pauses and name go, and it never alerts again. Call it without b.mu.
 func (b *botHub) alertsCodeRevoked(codeID int64) {
+	b.verbose.forgetCode(codeID) // no verbose line is written for it any more
 	b.mu.Lock()
 	fx := &effects{}
 	b.endPromptsLocked(func(pr *codePrompt) bool { return pr.codeID == codeID }, fx) // its SMS code prompts end too

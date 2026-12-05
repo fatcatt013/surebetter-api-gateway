@@ -437,6 +437,12 @@ var migrations = []string{
 	// 19: the Orders page's history is ranged and paged by end time (GET /api/me/bot/orders, BotOrderHistory: keyset on
 	// (ended_at, id)). Orders are kept for good: nothing deletes bot_orders rows.
 	`CREATE INDEX bot_orders_user_ended ON bot_orders (user_id, ended_at, id);`,
+	// 20: the bot verbose log (contract 2026-12-05-bot-verbose-log-contract.md): each agent's verbose switch (Unix ms it ends;
+	// 0 or past = off) and the verbose flag of a log line (pruned after 48 h through the partial index; ordinary lines keep
+	// 7 days). Back up accounts.db before deploying it.
+	`ALTER TABLE bot_agents ADD COLUMN verbose_until INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE bot_logs ADD COLUMN verbose INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX bot_logs_verbose_ts ON bot_logs (ts) WHERE verbose = 1;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
