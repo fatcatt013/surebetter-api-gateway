@@ -142,6 +142,12 @@ func TestBot_NotPlacedLate(t *testing.T) {
 	if _, v := r.lateCashout(id, "1"); v.OK || v.Why != "the leg is not placed" {
 		t.Fatalf("late cashout leg 1: %+v", v)
 	}
+	// The user switched the bots to Dry run: no cashout (asked before the watch and right before the press).
+	setSettings(t, r.svc, r.bots, r.userID, func(st *accounts.BotSettings) { st.DryRun = true })
+	if _, v := r.lateCashout(id, "0"); v.OK || v.Why != "the bots are in dry run" {
+		t.Fatalf("late cashout in dry run: %+v", v)
+	}
+	setSettings(t, r.svc, r.bots, r.userID, func(st *accounts.BotSettings) { st.DryRun = false })
 	other, _ := newBotCode(t, r.srv, r.token, "Laptop")
 	if s, _ := request(t, r.srv, "GET", "/api/me/bot/orders/"+id+"/late-cashout?leg=0", "", "", bearer(other)); s != 404 {
 		t.Fatalf("another agent: %d", s)
@@ -302,7 +308,7 @@ func TestBotAlerts_NotPlacedLate(t *testing.T) {
 		}
 	}
 	if !resolved || oneLeg.OrderID != id || oneLeg.Severity != severityAttention || oneLeg.ResolvedAt != 0 ||
-		!strings.HasSuffix(oneLeg.Detail, "Not placed late · Betano: not in the bet history") {
+		!strings.HasSuffix(oneLeg.Detail, "Not placed late · Betano: not in the bet history · "+hintLateCashout) {
 		t.Fatalf("alerts: %+v", alerts)
 	}
 	if err := r.b.lateCashoutEnd(r.uid, r.code.ID, botEventIn{OrderID: id, Event: eventCashoutOpen, Bookmaker: "tipsport", Reason: "Tipsport placed alone: no cashout taken in 15 min, the bet stays open"}); err != nil {

@@ -73,7 +73,7 @@ https://sb.example/app/bots/orders?order=8d10c2aa00000000
 https://sb.example/app/bots/orders?order=8d10c2aa00000000
 
 ── alert attention: one leg placed (the other proven not placed late) ──
-⚠️ Vsazena jen jedna strana · Příkaz c55ebaf6 · Sparta – Slavia · Fortuna 1, Tipsport 1 (Home PC) · dodatečně ověřeno: nevsazeno · Tipsport: not in the bet history (3 reads over 6 min, the history reaches past the press) · 14:32
+⚠️ Vsazena jen jedna strana · Příkaz c55ebaf6 · Sparta – Slavia · Fortuna 1, Tipsport 1 (Home PC) · dodatečně ověřeno: nevsazeno · Tipsport: not in the bet history (3 reads over 6 min, the history reaches past the press) · bot se zhruba do 15 min pokusí vsazenou sázku vyplatit (cashout); označení příkazu jako zkontrolovaného nebo ruční nastavení nohy to zastaví · 14:32
 https://sb.example/app/bots/orders?order=c55ebaf600000000
 
 ── alert attention: bet left open (no cashout taken) ──

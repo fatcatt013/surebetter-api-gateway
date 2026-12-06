@@ -31,6 +31,8 @@ const (
 	titleOneLegPlaced = "One leg placed"
 	// titleBetLeftOpen: the standalone cashout of that bet took none: it stays open.
 	titleBetLeftOpen = "Bet left open"
+	// hintLateCashout ends the "One leg placed" detail: what the agent does next and how the owner stops it.
+	hintLateCashout = "The bot tries to cash out the placed bet within about 15 min; marking the order Checked or setting a leg by hand stops it"
 )
 
 // botAlert is one alert as the app gets it (GET /api/me/bot/alerts, {"type":"alert"}). AgentID 0, WindowID "" and

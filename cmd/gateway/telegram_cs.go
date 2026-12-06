@@ -93,6 +93,7 @@ var detailPartsCS = map[string]string{
 	"Over the order limit":     "nad limitem příkazu",
 	reasonConfirmedLate:        "potvrzeno dodatečně",
 	reasonNotPlacedLate:        "dodatečně ověřeno: nevsazeno",
+	hintLateCashout:            "bot se zhruba do 15 min pokusí vsazenou sázku vyplatit (cashout); označení příkazu jako zkontrolovaného nebo ruční nastavení nohy to zastaví",
 	// the auto pause reasons (with "order <id>" after them)
 	"Outcome unknown": "stav sázky neznámý",
 	"One leg placed":  "vsazena jen jedna strana",

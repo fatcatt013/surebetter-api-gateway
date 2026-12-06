@@ -25,8 +25,8 @@ import (
 //     cashed_out and checked, its open attention alerts resolved, a "Cashed out" alert raised;
 //   - `cashout_open`: none taken (none offered in time, a bookmaker without a cashout, not confirmed): the reason gets
 //     the agent's, a "Bet left open" alert is raised.
-// Never for a dry run or a prematch order, never once the owner checked the order or set a leg by hand. The bots' pause
-// is left on.
+// Never for a dry run or a prematch order, never while the user's Dry run is on, never once the owner checked the order
+// or set a leg by hand (the "One leg placed" alert says so: hintLateCashout). The bots' pause is left on.
 
 const (
 	eventNotPlacedLate = "not_placed_late"
@@ -130,7 +130,7 @@ func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 	fx = &effects{}
 	if b.alerts != nil {
 		b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: row.CodeID, OrderID: row.ID,
-			Title: titleOneLegPlaced, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), o.reason)}, nil, fx)
+			Title: titleOneLegPlaced, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), o.reason, hintLateCashout)}, nil, fx)
 	}
 	b.release(fx)
 	log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", o.reason).Msg("bot order: a leg proven not placed late")
@@ -332,11 +332,21 @@ type lateCashoutView struct {
 // (not_placed_late applied), not checked, leg n's ledger row open and never set by hand, every other leg's not_placed
 // by the agent. errUnknownOrder: no such order of that agent, or a dry run.
 func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (lateCashoutView, error) {
+	// The user's Dry run (the app's switch, as for every order): nothing is cashed out while it is on. b.mu before b.dbMu.
+	if err := b.loadSettings(userID); err != nil {
+		return lateCashoutView{}, err
+	}
+	b.mu.Lock()
+	dry := b.settingsLocked(userID).DryRun
+	b.mu.Unlock()
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
 	row, why, err := b.lateCashoutRowLocked(userID, codeID, orderID)
 	if err != nil || why != "" {
 		return lateCashoutView{Why: why}, err
+	}
+	if dry {
+		return lateCashoutView{Why: "the bots are in dry run"}, nil
 	}
 	_, legs := orderInfoOf(row)
 	if n >= len(legs) {
