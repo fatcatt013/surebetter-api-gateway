@@ -316,3 +316,34 @@ func (s *Service) BotLedgerTicketElsewhere(userID int64, ticketID, orderID strin
 		userID, ticketID, orderID, leg).Scan(&n)
 	return n > 0, err
 }
+
+// BotBankrollPeriod is userID's bankroll period start (migration 21): the latest stored change's start_at; nil = all
+// time (never set, or cleared).
+func (s *Service) BotBankrollPeriod(userID int64) (*int64, error) {
+	var start sql.NullInt64
+	err := s.db.QueryRow(`SELECT start_at FROM bot_bankroll_periods WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+		userID).Scan(&start)
+	if err == sql.ErrNoRows || (err == nil && !start.Valid) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &start.Int64, nil
+}
+
+// SetBotBankrollPeriod stores a change of userID's bankroll period at createdAt: startAt (nil = all time). The earlier
+// changes are kept (the history of resets).
+func (s *Service) SetBotBankrollPeriod(userID int64, startAt *int64, createdAt int64) error {
+	_, err := s.db.Exec(`INSERT INTO bot_bankroll_periods (user_id, start_at, created_at) VALUES (?, ?, ?)`, userID, startAt, createdAt)
+	return err
+}
+
+// FirstBotBalanceAt is the time of userID's oldest stored balance read; found false when there is none.
+func (s *Service) FirstBotBalanceAt(userID int64) (int64, bool, error) {
+	var at sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MIN(at) FROM bot_balances WHERE user_id = ?`, userID).Scan(&at); err != nil {
+		return 0, false, err
+	}
+	return at.Int64, at.Valid, nil
+}

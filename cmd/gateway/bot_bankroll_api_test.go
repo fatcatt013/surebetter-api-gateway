@@ -748,3 +748,116 @@ func TestBankroll_PruneKeepsTables(t *testing.T) {
 		}
 	}
 }
+
+// getBankroll reads GET /api/me/bot/bankroll with query.
+func getBankroll(t *testing.T, srv *httptest.Server, token, query string) bankrollView {
+	t.Helper()
+	s, body := request(t, srv, "GET", "/api/me/bot/bankroll"+query, token, "", nil)
+	var v bankrollView
+	if err := json.Unmarshal([]byte(body), &v); s != 200 || err != nil {
+		t.Fatalf("bankroll%s: %d %s", query, s, body)
+	}
+	return v
+}
+
+// The period: none at first (the first read's time given); PUT validates (a whole number, not ahead of now beyond a
+// clock's 5 min — stored as now —, not before the first read; a user without reads cannot set one), tells the app,
+// and the figures count from it (the range never before it, every agent); null goes back to all time.
+func TestBankroll_Period(t *testing.T) {
+	srv, svc, bots := newBotServer(t)
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	other := newUser(t, svc, "o@example.com", accounts.RoleUser)
+	userID := userIDOf(t, svc, token)
+	_, codeID := newBotCode(t, srv, token, "PC")
+	clk := &botClock{t: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)}
+	bots.now = clk.now
+	now := clk.now().UnixMilli()
+	const hour = int64(3600000)
+	t0, base := now-48*hour, now-3*hour
+	for _, r := range []accounts.BotBalanceRow{
+		{CodeID: codeID, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 5000, At: t0},
+		{CodeID: codeID, WindowID: "betano-1", Bookmaker: "betano", Amount: 2000, At: t0 + hour},
+	} {
+		r.UserID = userID
+		if err := svc.InsertBotBalance(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// o1 (settled at base + 5 s), o2 (booked 0), o3 (one leg open), o4 (a check order): see ledgerFixture.
+	ledgerFixture(t, svc, userID, codeID, base)
+	app := appSocket(t, srv, token)
+	put := func(tok, body string) (int, string) {
+		t.Helper()
+		return request(t, srv, "PUT", "/api/me/bot/bankroll/period", tok, body, nil)
+	}
+
+	v := getBankroll(t, srv, token, "?range=all")
+	if v.Period != nil || v.FirstBalanceAt == nil || *v.FirstBalanceAt != t0 || v.Total.Settled != 8 || v.Total.Orders != 3 {
+		t.Fatalf("no period: %s", mustJSON(v))
+	}
+	for _, body := range []string{`{}`, `nope`, `{"startAt":"` + strconv.FormatInt(t0, 10) + `"}`, `{"startAt":1.5}`, `{"startAt":0}`,
+		`{"startAt":` + strconv.FormatInt(now+5*60000+1, 10) + `}`} {
+		if s, b := put(token, body); s != 400 || !strings.Contains(b, "bad_period") {
+			t.Fatalf("%s: %d %s", body, s, b)
+		}
+	}
+	if s, b := put(token, `{"startAt":`+strconv.FormatInt(t0-1, 10)+`}`); s != 400 || !strings.Contains(b, "before_first_balance") {
+		t.Fatalf("before the first read: %d %s", s, b)
+	}
+	if s, b := put(other, `{"startAt":`+strconv.FormatInt(now, 10)+`}`); s != 400 || !strings.Contains(b, "before_first_balance") {
+		t.Fatalf("no read yet: %d %s", s, b)
+	}
+	if s, b := request(t, srv, "PUT", "/api/me/bot/bankroll/period", token, `{"startAt":null}`, map[string]string{"Origin": "https://evil.example"}); s != 403 {
+		t.Fatalf("cross-site: %d %s", s, b)
+	}
+
+	// A clock 1 min ahead: stored as now.
+	if s, b := put(token, `{"startAt":`+strconv.FormatInt(now+60000, 10)+`}`); s != 204 {
+		t.Fatalf("now: %d %s", s, b)
+	}
+	expectBot(t, app, "after the period")
+	if v := getBankroll(t, srv, token, ""); v.Period == nil || v.Period.StartAt != now {
+		t.Fatalf("period now: %s", mustJSON(v.Period))
+	}
+
+	// After o1 settled: o1 is out; o2 (booked) and o3 (open leg) are in; o4 (no real leg, created before) is out of the
+	// counts but stays pending.
+	start := base + 6000
+	if s, b := put(token, `{"startAt":`+strconv.FormatInt(start, 10)+`}`); s != 204 {
+		t.Fatalf("start: %d %s", s, b)
+	}
+	expectBot(t, app, "after the second period")
+	for _, q := range []string{"?range=all", "?range=7d", "?range=all&agent=" + strconv.FormatInt(codeID, 10)} {
+		v := getBankroll(t, srv, token, q)
+		if v.Period == nil || v.Period.StartAt != start || *v.FirstBalanceAt != t0 || v.Total.Settled != 0 || v.Total.Orders != 2 ||
+			v.Total.Pending != 2 || v.Counts != (bankrollCounts{Pending: 2, Booked: 1, Open: 2}) || v.Total.Staked != 140 {
+			t.Fatalf("%s: %s", q, mustJSON(v))
+		}
+		if len(v.Series) == 0 || v.Series[0].At != start || v.Series[len(v.Series)-1].At != now {
+			t.Fatalf("%s series: %s", q, mustJSON(v.Series))
+		}
+		accs := map[string]bankrollAccount{}
+		for _, a := range v.Accounts {
+			accs[a.WindowID] = a
+		}
+		// tipsport-1: 5000 − 100 − 50 + 210 (o1 won) = 5060 at the start, + o2's open 50; betano-1: 2000 − 102 − 40 + o3's open 40.
+		if tip, bet := accs["tipsport-1"], accs["betano-1"]; *tip.Start != 5110 || *tip.StartAt != start || *bet.Start != 1898 || *bet.ArbFlow != -40 {
+			t.Fatalf("%s accounts: %s", q, mustJSON(v.Accounts))
+		}
+	}
+	// Orders and the pending queue still list everything.
+	if a := getBankrollOrders(t, srv, token, ""); len(a.Orders) != 4 {
+		t.Fatalf("orders: %s", orderIDs(a))
+	}
+
+	if s, b := put(token, `{"startAt":null}`); s != 204 {
+		t.Fatalf("clear: %d %s", s, b)
+	}
+	expectBot(t, app, "after the clear")
+	if v := getBankroll(t, srv, token, "?range=all"); v.Period != nil || v.Total.Settled != 8 || v.Series[0].At != t0 {
+		t.Fatalf("cleared: %s", mustJSON(v))
+	}
+	if p, _ := svc.BotBankrollPeriod(userID); p != nil {
+		t.Fatalf("stored: %v", *p)
+	}
+}

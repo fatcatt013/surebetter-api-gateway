@@ -127,6 +127,11 @@ type orderEval struct {
 
 func legSettled(l accounts.BotLedgerLeg) bool { return l.Result != "open" && l.Payout != nil }
 
+// settledBefore: l was settled before t (a payout and a settling time < t). Nothing is settled before 0 (no period).
+func settledBefore(l accounts.BotLedgerLeg, t int64) bool {
+	return legSettled(l) && l.SettledAt != nil && *l.SettledAt < t
+}
+
 // realLeg: the leg reached the bookmaker (every ledger leg but a not-placed one).
 func realLeg(l accounts.BotLedgerLeg) bool { return l.Result != notPlaced }
 
@@ -231,37 +236,82 @@ func (o *ledgerOrder) eval(now int64) orderEval {
 	return e
 }
 
-// arbAt is o's arb profit as of t and the booked part of it: its settled profit once every real leg was placed and
-// settled by t, else its booking once both legs were placed by t (a market that cannot push), else 0. An order with a
-// leg nobody answered counts nothing (as on the cards).
-func (o *ledgerOrder) arbAt(t int64) (profit, booked float64) {
+// early is what o's real legs settled before start made: Σ payout − stake (0 without a period).
+func (o *ledgerOrder) early(start int64) float64 {
+	var v float64
+	for _, l := range o.real() {
+		if settledBefore(l, start) {
+			v += *l.Payout - l.Stake
+		}
+	}
+	return v
+}
+
+// arbAt is o's arb profit in the period from start (0 = all time) as of t ≥ start and the booked part of it: once every
+// real leg was placed and settled by t, Σ payout − stake of its legs not settled before start (all of them without a
+// period: its settled profit); else, once both legs were placed by t (a market that cannot push), its booking less what
+// its legs settled before start made; else 0. An order with a leg nobody answered counts nothing (as on the cards).
+func (o *ledgerOrder) arbAt(t, start int64) (profit, booked float64) {
 	real := o.real()
 	if len(real) == 0 || o.unresolved() {
 		return 0, 0
 	}
 	placed, settled := true, true
-	var paid, staked float64
+	var result float64
 	for _, l := range real {
 		if l.PlacedAt > t {
 			placed = false
 		}
-		if !legSettled(l) || l.SettledAt == nil || *l.SettledAt > t {
+		switch {
+		case !legSettled(l) || l.SettledAt == nil || *l.SettledAt > t:
 			settled = false
-		} else {
-			paid += *l.Payout
+		case !settledBefore(l, start):
+			result += *l.Payout - l.Stake
 		}
-		staked += l.Stake
 	}
 	switch {
 	case !placed:
 		return 0, 0
 	case settled:
-		return paid - staked, 0
+		return result, 0
 	case len(real) == 2 && !o.isVoidable():
-		b := booking(real)
+		b := booking(real) - o.early(start)
 		return b, b
 	}
 	return 0, 0
+}
+
+// orderPart is an order's share of the bankroll's period.
+type orderPart struct {
+	in     bool                    // the order counts in the period
+	legs   []accounts.BotLedgerLeg // its real legs in the period: not settled before its start
+	profit *float64                // settled: Σ payout − stake of those legs
+	booked *float64                // its booking less what its legs settled before the start made
+}
+
+// partOf is o's share (its eval e) of the period from start (0 = all time: the whole order). It counts when a real leg
+// was not settled before start (a leg open at start settles in the period), an order without real legs when it was
+// created at or after start.
+func (o *ledgerOrder) partOf(e orderEval, start int64) orderPart {
+	var p orderPart
+	real := o.real()
+	for _, l := range real {
+		if !settledBefore(l, start) {
+			p.legs = append(p.legs, l)
+		}
+	}
+	p.in = len(p.legs) > 0 || (len(real) == 0 && o.row.CreatedAt >= start)
+	if !p.in {
+		return p
+	}
+	early := o.early(start)
+	switch {
+	case e.profit != nil:
+		p.profit = roundPtr(*e.profit-early, 2)
+	case e.booked != nil:
+		p.booked = roundPtr(*e.booked-early, 2)
+	}
+	return p
 }
 
 // pragueDate is the Prague date (YYYY-MM-DD) of ms.
@@ -400,12 +450,15 @@ func (s sum) out() *float64 {
 }
 
 // arbFlowOf is the arb cash flow of account k with point 0 at start as of t: −stake of each of its real legs placed in
-// [start, t], + payout of those settled by t.
-func arbFlowOf(k acctKey, start int64, orders []*ledgerOrder, t int64) float64 {
+// [start, t], + payout of those settled by t. carry (a period): its real legs placed before start and not settled
+// before it (open at start) count too, −stake + payout when settled by t; their stakes are in its point 0
+// (periodAccounts), so a period moves neither the balance nor the outside money.
+func arbFlowOf(k acctKey, start int64, carry bool, orders []*ledgerOrder, t int64) float64 {
 	var flow float64
 	for _, o := range orders {
 		for _, l := range o.legs {
-			if !realLeg(l) || (acctKey{l.CodeID, l.WindowID}) != k || l.PlacedAt < start || l.PlacedAt > t {
+			if !realLeg(l) || (acctKey{l.CodeID, l.WindowID}) != k || l.PlacedAt > t ||
+				(l.PlacedAt < start && (!carry || settledBefore(l, start))) {
 				continue
 			}
 			flow -= l.Stake
@@ -417,14 +470,79 @@ func arbFlowOf(k acctKey, start int64, orders []*ledgerOrder, t int64) float64 {
 	return flow
 }
 
+// ledgerDelta is what account k's real legs did to its balance in [from, to): −stake of each placed in it, + payout
+// of each settled in it.
+func ledgerDelta(k acctKey, orders []*ledgerOrder, from, to int64) float64 {
+	var v float64
+	for _, o := range orders {
+		for _, l := range o.legs {
+			if !realLeg(l) || (acctKey{l.CodeID, l.WindowID}) != k {
+				continue
+			}
+			if l.PlacedAt >= from && l.PlacedAt < to {
+				v -= l.Stake
+			}
+			if legSettled(l) && l.SettledAt != nil && *l.SettledAt >= from && *l.SettledAt < to {
+				v += *l.Payout
+			}
+		}
+	}
+	return v
+}
+
+// openStakesAt is Σ stake of account k's real legs open at t: placed before t and not settled before it.
+func openStakesAt(k acctKey, orders []*ledgerOrder, t int64) float64 {
+	var v float64
+	for _, o := range orders {
+		for _, l := range o.legs {
+			if realLeg(l) && (acctKey{l.CodeID, l.WindowID}) == k && l.PlacedAt < t && !settledBefore(l, t) {
+				v += l.Stake
+			}
+		}
+	}
+	return v
+}
+
+// periodAccounts is accs with each account's point 0 moved to the period from start (0 = all time: accs unchanged).
+// The base read is the account's last stored read at or before start, else its first one after it; point 0's time is
+// c = max(start, the read's time) and point 0 = the read's amount + what its real legs did in [read, c) (ledgerDelta:
+// the balance rolled forward to c) + the stakes of its real legs open at c (openStakesAt). A read reflects what
+// happened before its time, as point 0 does without a period (a leg placed at start is in the flow). hist is oldest
+// first; an account without a read keeps its row.
+func periodAccounts(accs []accounts.BotAccountRow, hist []accounts.BotBalanceRow, orders []*ledgerOrder, start int64) []accounts.BotAccountRow {
+	if start == 0 {
+		return accs
+	}
+	base := map[acctKey]accounts.BotBalanceRow{}
+	for _, r := range hist {
+		k := acctKey{r.CodeID, r.WindowID}
+		if _, ok := base[k]; !ok || r.At <= start { // oldest first: the last read ≤ start, else the first one
+			base[k] = r
+		}
+	}
+	out := make([]accounts.BotAccountRow, 0, len(accs))
+	for _, a := range accs {
+		k := acctKey{a.CodeID, a.WindowID}
+		if r, ok := base[k]; ok {
+			c := max(start, r.At)
+			a.StartAmount = r.Amount + ledgerDelta(k, orders, r.At, c) + openStakesAt(k, orders, c)
+			a.StartAt = c
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // bankrollFigures are the cards at now: every account (point 0, a stored or live balance, or a real ledger leg) with
 // its figures, summed per bookmaker and in total, and the order counts. latest is each account's newest balance;
 // present the accounts the agents still have (the others are listed as removed); staked counts every real leg placed
 // by now, whatever the range (the same base as arb profit); maxLeg the max leg of maxLegOf (nil: no cover figures). Accounts without
 // point 0 have null balance figures and stay out of the balance sums; their open stakes and arb profit count. A
-// not-placed leg is in no figure.
+// not-placed leg is in no figure. start is the period's start (0 = all time; accs already moved by periodAccounts):
+// arb profit, staked, the per-book profit and the order counts but pending are each order's part of the period
+// (partOf); pending stays every pending order (the queue).
 func bankrollFigures(accs []accounts.BotAccountRow, latest []accounts.BotBalanceRow, orders []*ledgerOrder, present map[acctKey]bool,
-	now int64, maxLeg *float64) bankrollCards {
+	now, start int64, maxLeg *float64) bankrollCards {
 	list := map[acctKey]*bankrollAccount{}
 	get := func(k acctKey, book string) *bankrollAccount {
 		a := list[k]
@@ -451,9 +569,20 @@ func bankrollFigures(accs []accounts.BotAccountRow, latest []accounts.BotBalance
 		if e.pending {
 			total.Pending++
 		}
-		switch e.status {
-		case "pending":
+		if e.status == "pending" {
 			counts.Pending++
+		}
+		for _, l := range o.real() {
+			a := get(acctKey{l.CodeID, l.WindowID}, l.Bookmaker)
+			if !legSettled(l) {
+				a.OpenStakes += l.Stake
+			}
+		}
+		p := o.partOf(e, start)
+		if !p.in {
+			continue
+		}
+		switch e.status {
 		case "booked":
 			counts.Booked++
 		case "settled":
@@ -462,30 +591,25 @@ func bankrollFigures(accs []accounts.BotAccountRow, latest []accounts.BotBalance
 		if e.open {
 			counts.Open++
 		}
-		real := o.real()
-		if len(real) == 0 {
+		if len(p.legs) == 0 {
 			continue
 		}
 		total.Orders++
 		switch {
-		case e.settled:
-			total.Settled += *e.profit
-		case e.booked != nil:
-			total.Booked += *e.booked
+		case p.profit != nil:
+			total.Settled += *p.profit
+		case p.booked != nil:
+			total.Booked += *p.booked
 		}
-		for _, l := range real {
+		for _, l := range p.legs {
 			if l.PlacedAt <= now {
 				total.Staked += l.Stake
 			}
-			a := get(acctKey{l.CodeID, l.WindowID}, l.Bookmaker)
-			if !legSettled(l) {
-				a.OpenStakes += l.Stake
-			}
 			switch {
-			case e.settled:
+			case p.profit != nil:
 				bookProfit[l.Bookmaker] += *l.Payout - l.Stake
-			case e.booked != nil:
-				bookProfit[l.Bookmaker] += *e.booked / 2
+			case p.booked != nil:
+				bookProfit[l.Bookmaker] += *p.booked / float64(len(p.legs))
 			}
 		}
 	}
@@ -525,7 +649,7 @@ func bankrollFigures(accs []accounts.BotAccountRow, latest []accounts.BotBalance
 		if a.Start == nil {
 			a.Balance, a.BalanceAt = nil, nil // no point 0: listed with nulls
 		} else {
-			flow := arbFlowOf(k, *a.StartAt, orders, now)
+			flow := arbFlowOf(k, *a.StartAt, start > 0, orders, now)
 			a.ArbFlow = roundPtr(flow, 2)
 			s.start.add(*a.Start)
 			tot.start.add(*a.Start)
@@ -585,14 +709,21 @@ var bankrollRanges = map[string]int64{"7d": 7 * 24 * 3600 * 1000, "30d": 30 * 24
 // seriesMax is the most points a curve has.
 const seriesMax = 400
 
-// seriesTimes are the curve's times: every stored balance read and every real leg's placing and settling in [from, now]
-// (from 0 = no bound), plus now; sorted, each once, downsampled to seriesMax.
-func seriesTimes(hist []accounts.BotBalanceRow, orders []*ledgerOrder, from, now int64) []int64 {
+// seriesTimes are the curve's times: the period's start (0 = none), every account's point 0, every stored balance read
+// and every real leg's placing and settling in [from, now] (from 0 = no bound), plus now; sorted, each once,
+// downsampled to seriesMax.
+func seriesTimes(accs []accounts.BotAccountRow, hist []accounts.BotBalanceRow, orders []*ledgerOrder, start, from, now int64) []int64 {
 	var ts []int64
 	add := func(t int64) {
 		if t >= from && t <= now {
 			ts = append(ts, t)
 		}
+	}
+	if start > 0 {
+		add(start)
+	}
+	for _, a := range accs {
+		add(a.StartAt)
 	}
 	for _, r := range hist {
 		add(r.At)
@@ -629,16 +760,18 @@ func downsample(ts []int64, max int) []int64 {
 
 // bankrollSeries is the curve at the sorted times: the total balance (each account with point 0 by then: its last
 // stored read ≤ T; hist oldest first), the arb profit as of T with its booked part, and the outside money of those
-// accounts as of T (null without any); and per bookmaker of accs, its accounts' balance at the same times.
-func bankrollSeries(accs []accounts.BotAccountRow, hist []accounts.BotBalanceRow, orders []*ledgerOrder,
+// accounts as of T (null without any); and per bookmaker of accs, its accounts' balance at the same times. start is the
+// period's start (0 = all time; accs moved by periodAccounts, times ≥ start): an account whose last read is older than
+// its point 0 has point 0 + its arb flow as its balance (the read rolled forward by the ledger), outside 0.
+func bankrollSeries(accs []accounts.BotAccountRow, hist []accounts.BotBalanceRow, orders []*ledgerOrder, start int64,
 	times []int64) ([]bankrollPoint, map[string][]bankrollBookPoint) {
 	out := make([]bankrollPoint, 0, len(times))
 	books := map[string][]bankrollBookPoint{}
-	last := map[acctKey]float64{}
+	last := map[acctKey]balMark{}
 	j := 0
 	for _, t := range times {
 		for ; j < len(hist) && hist[j].At <= t; j++ {
-			last[acctKey{hist[j].CodeID, hist[j].WindowID}] = hist[j].Amount
+			last[acctKey{hist[j].CodeID, hist[j].WindowID}] = balMark{hist[j].Amount, hist[j].At}
 		}
 		p := bankrollPoint{At: t}
 		var balance, outside sum
@@ -648,17 +781,22 @@ func bankrollSeries(accs []accounts.BotAccountRow, hist []accounts.BotBalanceRow
 				bookBal[a.Bookmaker] = &sum{}
 			}
 			k := acctKey{a.CodeID, a.WindowID}
-			amount, ok := last[k]
+			m, ok := last[k]
 			if a.StartAt > t || !ok {
 				continue
 			}
+			flow := arbFlowOf(k, a.StartAt, start > 0, orders, t)
+			amount := m.amount
+			if m.at < a.StartAt {
+				amount = a.StartAmount + flow
+			}
 			balance.add(amount)
 			bookBal[a.Bookmaker].add(amount)
-			outside.add(amount - a.StartAmount - arbFlowOf(k, a.StartAt, orders, t))
+			outside.add(amount - a.StartAmount - flow)
 		}
 		var profit, booked float64
 		for _, o := range orders {
-			pr, bk := o.arbAt(t)
+			pr, bk := o.arbAt(t, start)
 			profit += pr
 			booked += bk
 		}

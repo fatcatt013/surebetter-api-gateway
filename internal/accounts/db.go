@@ -443,6 +443,15 @@ var migrations = []string{
 	`ALTER TABLE bot_agents ADD COLUMN verbose_until INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE bot_logs ADD COLUMN verbose INTEGER NOT NULL DEFAULT 0;
 	CREATE INDEX bot_logs_verbose_ts ON bot_logs (ts) WHERE verbose = 1;`,
+	// 21: the bot bankroll's period ("new period", point 0 reset): one row per change, the latest (created_at, then
+	// rowid) counts; start_at NULL = all time (the period cleared). Nothing else is deleted or changed: the balance
+	// reads, point 0 and the ledger stay; the bankroll's figures count from start_at. Kept for good.
+	`CREATE TABLE bot_bankroll_periods (
+		user_id    INTEGER NOT NULL REFERENCES users (id),
+		start_at   INTEGER,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX bot_bankroll_periods_user ON bot_bankroll_periods (user_id, created_at);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

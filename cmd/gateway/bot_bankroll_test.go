@@ -212,7 +212,7 @@ func TestBankrollFigures(t *testing.T) {
 		{CodeID: 2, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 1000, At: 10 * h},
 	}
 	present := map[acctKey]bool{{1, "tipsport-1"}: true, {1, "betano-1"}: true}
-	f := bankrollFigures(accs, latest, []*ledgerOrder{o0, o1, o2, o3}, present, now, nil)
+	f := bankrollFigures(accs, latest, []*ledgerOrder{o0, o1, o2, o3}, present, now, 0, nil)
 	byKey := map[acctKey]bankrollAccount{}
 	for _, a := range f.Accounts {
 		byKey[acctKey{a.AgentID, a.WindowID}] = a
@@ -260,7 +260,7 @@ func TestBankrollFigures(t *testing.T) {
 	if f.Counts != (bankrollCounts{Pending: 1, Booked: 1, Settled: 2, Open: 2}) {
 		t.Fatalf("counts: %+v", f.Counts)
 	}
-	if f := bankrollFigures(accs, latest, nil, present, now, nil); f.Total.Staked != 0 || f.Total.ProfitPct != nil {
+	if f := bankrollFigures(accs, latest, nil, present, now, 0, nil); f.Total.Staked != 0 || f.Total.ProfitPct != nil {
 		t.Fatalf("nothing staked: %+v", f.Total)
 	}
 }
@@ -288,7 +288,7 @@ func TestBankrollFreshCover(t *testing.T) {
 	// A check order: its tipsport-1 leg never reached the book (not placed), its betano-1 leg is open.
 	chk := &ledgerOrder{row: accounts.BotOrderRow{State: "outcome_unknown"}, check: true, stored: make([]storedLeg, 2),
 		legs: []accounts.BotLedgerLeg{np(lleg("c", 0, "tipsport", 2, 999, 50*h), 60*h), lleg("c", 1, "betano", 2, 100, 50*h)}}
-	f := bankrollFigures(accs, latest(now-fresh-1), []*ledgerOrder{chk}, present, now, fp(2500))
+	f := bankrollFigures(accs, latest(now-fresh-1), []*ledgerOrder{chk}, present, now, 0, fp(2500))
 	by := map[string]bankrollAccount{}
 	for _, a := range f.Accounts {
 		by[a.WindowID] = a
@@ -333,7 +333,7 @@ func TestBankrollFreshCover(t *testing.T) {
 	}
 
 	// tipsport-2 read fresh: the total is no longer stale (the removed fortuna-1 does not count), tipsport can pay.
-	f = bankrollFigures(accs, latest(now), []*ledgerOrder{chk}, present, now, fp(2500))
+	f = bankrollFigures(accs, latest(now), []*ledgerOrder{chk}, present, now, 0, fp(2500))
 	if f.Total.Stale {
 		t.Fatalf("stale with only a removed window old: %s", mustJSON(f.Total))
 	}
@@ -343,14 +343,14 @@ func TestBankrollFreshCover(t *testing.T) {
 		}
 	}
 	// No max leg: no cover, no can-pay.
-	f = bankrollFigures(accs, latest(now), nil, present, now, nil)
+	f = bankrollFigures(accs, latest(now), nil, present, now, 0, nil)
 	for _, a := range f.Accounts {
 		if a.MaxLeg != nil || a.Covers != nil || a.CanPay != nil {
 			t.Fatalf("no max leg: %s", mustJSON(a))
 		}
 	}
 	// An account without a balance: not fresh, age null, no cover, cannot pay.
-	f = bankrollFigures(accs[:1], nil, nil, present, now, fp(2500))
+	f = bankrollFigures(accs[:1], nil, nil, present, now, 0, fp(2500))
 	if a := f.Accounts[0]; a.Fresh || a.BalanceAge != nil || a.Covers != nil || a.CanPay == nil || *a.CanPay || !f.Total.Stale {
 		t.Fatalf("no balance: %s %s", mustJSON(a), mustJSON(f.Total))
 	}
@@ -390,17 +390,17 @@ func TestSeriesTimes(t *testing.T) {
 	b := lleg("o", 1, "betano", 2.05, 102, day(25, 1)) // the same time as a read
 	o := &ledgerOrder{legs: []accounts.BotLedgerLeg{settle(a, "won", day(25, 11)), b}}
 	n := &ledgerOrder{check: true, legs: []accounts.BotLedgerLeg{np(lleg("n", 0, "fortuna", 2, 50, day(25, 5)), day(25, 6))}} // no event
-	got := seriesTimes(hist, []*ledgerOrder{o, n}, day(25, 0), now)
+	got := seriesTimes(nil, hist, []*ledgerOrder{o, n}, 0, day(25, 0), now)
 	want := []int64{day(25, 1), day(25, 11), day(25, 12), now}
 	if !slices.Equal(got, want) {
 		t.Fatalf("from the 25th: %v, want %v", got, want)
 	}
-	got = seriesTimes(hist, []*ledgerOrder{o, n}, 0, now)
+	got = seriesTimes(nil, hist, []*ledgerOrder{o, n}, 0, 0, now)
 	want = []int64{day(24, 10), day(24, 11), day(24, 12), day(25, 1), day(25, 11), day(25, 12), now}
 	if !slices.Equal(got, want) {
 		t.Fatalf("all: %v, want %v", got, want)
 	}
-	if got := seriesTimes(nil, nil, 0, now); !slices.Equal(got, []int64{now}) {
+	if got := seriesTimes(nil, nil, nil, 0, 0, now); !slices.Equal(got, []int64{now}) {
 		t.Fatalf("no data: %v", got)
 	}
 }
@@ -459,7 +459,7 @@ func TestBankrollSeries(t *testing.T) {
 	a := lleg("o", 0, "tipsport", 2.1, 100, day(24, 11))
 	b := lleg("o", 1, "betano", 2.05, 102, day(25, 1)) // second leg after midnight (before betano's point 0): booked from the 25th
 	o := &ledgerOrder{legs: []accounts.BotLedgerLeg{settle(a, "won", day(25, 11)), settle(b, "lost", day(26, 9))}}
-	got, books := bankrollSeries(accs, hist, []*ledgerOrder{o}, []int64{day(24, 0), day(25, 0), day(26, 0), now})
+	got, books := bankrollSeries(accs, hist, []*ledgerOrder{o}, 0, []int64{day(24, 0), day(25, 0), day(26, 0), now})
 	want := []struct {
 		balance, outside *float64
 		profit, booked   float64
@@ -493,5 +493,172 @@ func TestBankrollSeries(t *testing.T) {
 	}
 	if len(books) != 2 {
 		t.Fatalf("books: %s", mustJSON(books))
+	}
+}
+
+// periodLedger is one ledger for the period tests (h = 1 hour; T = 10 h), two accounts of code 1:
+//
+//	A (2 h) tipsport 100 @ 2.1 won / betano 102 @ 2.05 lost, both settled at 3 h: entirely before T.
+//	B (4 h) tipsport 200 @ 2.0 / betano 190 @ 2.2: betano lost at 5 h (before T), tipsport open at T, won at 12 h.
+//	C (6 h) tipsport 52 @ 2.0 / betano 48 @ 2.2: both open at T and still open (booked 104 − 100 = 4).
+//	D (11 h) tipsport 100 @ 2.1 lost / betano 102 @ 2.05 won, settled at 13 h: entirely after T (7.1).
+//
+// Tipsport: 5000 at 1 h → 5110 (A) → 4910 (B, read at 5 h) → 4858 (C at 6 h, no read until after T) → 4758 (D at 11 h)
+// → 5158 (B won at 12 h, read at 14 h). Betano: 2000 at 1 h → 1898 → 1708 → 1660 (read at 9 h) → 1558 → 1767.1 (read at
+// 14 h). Fortuna's first read is after T (300 at 11 h). No money in or out.
+func periodLedger(h int64) ([]accounts.BotAccountRow, []accounts.BotBalanceRow, []*ledgerOrder) {
+	accs := []accounts.BotAccountRow{
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", StartAmount: 5000, StartAt: h},
+		{CodeID: 1, WindowID: "betano-1", Bookmaker: "betano", StartAmount: 2000, StartAt: h},
+		{CodeID: 1, WindowID: "fortuna-1", Bookmaker: "fortuna", StartAmount: 300, StartAt: 11 * h},
+	}
+	hist := []accounts.BotBalanceRow{
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 5000, At: h},
+		{CodeID: 1, WindowID: "betano-1", Bookmaker: "betano", Amount: 2000, At: h},
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 4910, At: 5 * h},
+		{CodeID: 1, WindowID: "betano-1", Bookmaker: "betano", Amount: 1660, At: 9 * h},
+		{CodeID: 1, WindowID: "fortuna-1", Bookmaker: "fortuna", Amount: 300, At: 11 * h},
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 5158, At: 14 * h},
+		{CodeID: 1, WindowID: "betano-1", Bookmaker: "betano", Amount: 1767.1, At: 14 * h},
+	}
+	order := func(id string, created int64, legs ...accounts.BotLedgerLeg) *ledgerOrder {
+		return &ledgerOrder{row: accounts.BotOrderRow{ID: id, State: "placed", CreatedAt: created}, stored: make([]storedLeg, len(legs)), legs: legs}
+	}
+	orders := []*ledgerOrder{
+		order("A", 2*h, settle(lleg("A", 0, "tipsport", 2.1, 100, 2*h), "won", 3*h), settle(lleg("A", 1, "betano", 2.05, 102, 2*h), "lost", 3*h)),
+		order("B", 4*h, settle(lleg("B", 0, "tipsport", 2.0, 200, 4*h), "won", 12*h), settle(lleg("B", 1, "betano", 2.2, 190, 4*h), "lost", 5*h)),
+		order("C", 6*h, lleg("C", 0, "tipsport", 2.0, 52, 6*h), lleg("C", 1, "betano", 2.2, 48, 6*h)),
+		order("D", 11*h, settle(lleg("D", 0, "tipsport", 2.1, 100, 11*h), "lost", 13*h), settle(lleg("D", 1, "betano", 2.05, 102, 11*h), "won", 13*h)),
+	}
+	return accs, hist, orders
+}
+
+// A new period at T, with a leg (B's tipsport) open at T: point 0 is each account's balance as of T (the last read
+// before T rolled forward by the ledger; Fortuna's first read after T) plus its stakes open at T; the open leg settles
+// in the period (its result, 400 − 200, is the period's arb profit with D's 7.1; B's betano loss before T is not);
+// balances are the same with and without the period and outside money stays 0 (no money in or out), on the cards and
+// on the curve. C (booked, open at T) counts in both.
+func TestBankrollPeriod_OpenLegAtReset(t *testing.T) {
+	const h = int64(3600000)
+	now, T := 20*h, 10*h
+	accs, hist, orders := periodLedger(h)
+	latest := []accounts.BotBalanceRow{hist[5], hist[6], hist[4]}
+	present := map[acctKey]bool{{1, "tipsport-1"}: true, {1, "betano-1"}: true, {1, "fortuna-1"}: true}
+	figs := func(start int64) bankrollCards {
+		return bankrollFigures(periodAccounts(accs, hist, orders, start), latest, orders, present, now, start, nil)
+	}
+	all, per := figs(0), figs(T)
+	acct := func(c bankrollCards, w string) bankrollAccount {
+		for _, a := range c.Accounts {
+			if a.WindowID == w {
+				return a
+			}
+		}
+		t.Fatalf("no %s", w)
+		return bankrollAccount{}
+	}
+	type want struct {
+		start   float64
+		startAt int64
+		flow    float64
+	}
+	for w, x := range map[string]want{
+		// 4910 (read at 5 h) − 52 (C placed at 6 h) + 200 (B open) + 52 (C open) = 4858 + 252; flow 200 (B) − 52 (C) − 100 (D).
+		"tipsport-1": {5110, T, 48},
+		// 1660 (read at 9 h) + 48 (C open; B's betano settled at 5 h); flow −48 (C) − 102 + 209.1 (D).
+		"betano-1":  {1708, T, 59.1},
+		"fortuna-1": {300, 11 * h, 0},
+	} {
+		a, b := acct(per, w), acct(all, w)
+		if !sameMoney(a.Start, &x.start) || *a.StartAt != x.startAt || !sameMoney(a.ArbFlow, &x.flow) || !sameMoney(a.Outside, fp(0)) {
+			t.Errorf("%s with the period: %s", w, mustJSON(a))
+		}
+		if *a.Balance != *b.Balance || a.OpenStakes != b.OpenStakes || !sameMoney(b.Outside, fp(0)) {
+			t.Errorf("%s: balance / open stakes / outside differ: %s vs %s", w, mustJSON(a), mustJSON(b))
+		}
+	}
+	// All time: A 8 + B 10 + D 7.1 settled, C booked 4. The period: B's tipsport leg (+200, its betano loss was before T)
+	// + D 7.1 settled, C booked 4; A is not in it. Nothing double counted: point 0 + settled + outside = balance + open bets.
+	if tot := all.Total; tot.Settled != 25.1 || tot.Booked != 4 || tot.ArbProfit != 29.1 || tot.Orders != 4 || tot.Staked != 894 || *tot.Outside != 0 {
+		t.Fatalf("all time total: %s", mustJSON(tot))
+	}
+	tot := per.Total
+	if tot.Settled != 207.1 || tot.Booked != 4 || tot.ArbProfit != 211.1 || tot.Orders != 3 || tot.Staked != 502 || *tot.Outside != 0 ||
+		*tot.Start != 7118 || *tot.Balance != 7225.1 || tot.OpenStakes != 100 || *tot.ProfitPct != 42.05 {
+		t.Fatalf("period total: %s", mustJSON(tot))
+	}
+	if held := *tot.Balance + tot.OpenStakes; math.Abs(held-(*tot.Start+tot.Settled+*tot.Outside)) > 0.005 {
+		t.Fatalf("statement: held %v ≠ point 0 %v + settled %v + outside %v", held, *tot.Start, tot.Settled, *tot.Outside)
+	}
+	if per.Counts != (bankrollCounts{Booked: 1, Settled: 2, Open: 1}) || all.Counts != (bankrollCounts{Booked: 1, Settled: 3, Open: 1}) {
+		t.Fatalf("counts: %+v / %+v", per.Counts, all.Counts)
+	}
+	books := map[string]float64{}
+	for _, b := range per.Books {
+		books[b.Bookmaker] = b.ArbProfit
+	}
+	if books["tipsport"] != 102 || books["betano"] != 109.1 { // 200 − 100 + 4/2; 107.1 + 4/2
+		t.Fatalf("books: %s", mustJSON(per.Books))
+	}
+
+	// The curve from T: the balances are the real ones (the stale reads rolled forward), outside money 0 throughout; B's
+	// open leg is booked at 200 (its betano lost before T, so its tipsport leg must win) until it settles.
+	paccs := periodAccounts(accs, hist, orders, T)
+	times := seriesTimes(paccs, hist, orders, T, T, now)
+	if want := []int64{T, 11 * h, 12 * h, 13 * h, 14 * h, now}; !slices.Equal(times, want) {
+		t.Fatalf("times %v, want %v", times, want)
+	}
+	pts, bookPts := bankrollSeries(paccs, hist, orders, T, times)
+	wantPts := []struct{ balance, profit, booked float64 }{
+		{4858 + 1660, 204, 204},           // T
+		{4758 + 1558 + 300, 211.1, 211.1}, // D placed (booked 7.1), fortuna's point 0
+		{5158 + 1558 + 300, 211.1, 11.1},  // B settled: its 200 settled
+		{5158 + 1767.1 + 300, 211.1, 4},   // D settled
+		{5158 + 1767.1 + 300, 211.1, 4},   // the reads
+		{5158 + 1767.1 + 300, 211.1, 4},   // now
+	}
+	for i, w := range wantPts {
+		p := pts[i]
+		if !sameMoney(p.Balance, &w.balance) || !sameMoney(p.Outside, fp(0)) || math.Abs(p.ArbProfit-w.profit) > 0.005 || math.Abs(p.Booked-w.booked) > 0.005 {
+			t.Errorf("point %d: %s, want balance %v profit %v booked %v", i, mustJSON(p), w.balance, w.profit, w.booked)
+		}
+	}
+	if tip := bookPts["tipsport"]; *tip[0].Balance != 4858 || *tip[2].Balance != 5158 {
+		t.Errorf("tipsport curve: %s", mustJSON(tip))
+	}
+	if last := pts[len(pts)-1]; math.Abs(last.ArbProfit-tot.ArbProfit) > 0.005 {
+		t.Errorf("the curve ends at %v, the cards say %v", last.ArbProfit, tot.ArbProfit)
+	}
+}
+
+// A deposit in the period is outside money; one before T is not. A period at the account's first read is point 0 as
+// before (no legs open). A leg placed exactly at T is in the period's flow, not in point 0.
+func TestBankrollPeriod_OutsideAndBounds(t *testing.T) {
+	const h = int64(3600000)
+	now := 20 * h
+	accs := []accounts.BotAccountRow{{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", StartAmount: 1000, StartAt: h}}
+	hist := []accounts.BotBalanceRow{
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 1000, At: h},
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 1500, At: 3 * h},  // +500 deposit before T
+		{CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 1900, At: 12 * h}, // −100 at T, +500 after
+	}
+	o := &ledgerOrder{row: accounts.BotOrderRow{ID: "o", State: "stopped", CreatedAt: 10 * h}, stored: make([]storedLeg, 1),
+		legs: []accounts.BotLedgerLeg{lleg("o", 0, "tipsport", 2, 100, 10*h)}}
+	present := map[acctKey]bool{{1, "tipsport-1"}: true}
+	latest := []accounts.BotBalanceRow{hist[2]}
+	for _, c := range []struct {
+		start          int64
+		p0, flow, outs float64
+	}{
+		{0, 1000, -100, 1000},     // all time: both deposits
+		{h, 1000, -100, 1000},     // at the first read: the same
+		{10 * h, 1500, -100, 500}, // T: point 0 1500 (the leg at T is not open at T), the later deposit only
+	} {
+		paccs := periodAccounts(accs, hist, []*ledgerOrder{o}, c.start)
+		f := bankrollFigures(paccs, latest, []*ledgerOrder{o}, present, now, c.start, nil)
+		a := f.Accounts[0]
+		if *a.Start != c.p0 || *a.ArbFlow != c.flow || *a.Outside != c.outs || f.Total.Orders != 1 {
+			t.Errorf("start %d: %s", c.start, mustJSON(a))
+		}
 	}
 }

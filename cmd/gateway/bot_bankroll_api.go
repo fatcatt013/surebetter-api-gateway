@@ -268,21 +268,30 @@ func ofAgent[T any](items []T, agent int64, code func(T) int64) []T {
 	return out
 }
 
+// bankrollPeriodView is the bankroll's period: the figures count from startAt (Unix ms).
+type bankrollPeriodView struct {
+	StartAt int64 `json:"startAt"`
+}
+
 // bankrollView is the GET /api/me/bot/bankroll body.
 type bankrollView struct {
-	Agents     []bankrollAgent                `json:"agents"`
-	Accounts   []bankrollAccount              `json:"accounts"`
-	Books      []bankrollBook                 `json:"books"`
-	Total      bankrollTotal                  `json:"total"`
-	Counts     bankrollCounts                 `json:"counts"`
-	Series     []bankrollPoint                `json:"series"`
-	BookSeries map[string][]bankrollBookPoint `json:"bookSeries"`
+	Period         *bankrollPeriodView            `json:"period"`         // null = all time
+	FirstBalanceAt *int64                         `json:"firstBalanceAt"` // the user's oldest stored read (any agent); null = none
+	Agents         []bankrollAgent                `json:"agents"`
+	Accounts       []bankrollAccount              `json:"accounts"`
+	Books          []bankrollBook                 `json:"books"`
+	Total          bankrollTotal                  `json:"total"`
+	Counts         bankrollCounts                 `json:"counts"`
+	Series         []bankrollPoint                `json:"series"`
+	BookSeries     map[string][]bankrollBookPoint `json:"bookSeries"`
 }
 
 // handleBankroll is GET /api/me/bot/bankroll?range=7d|30d|all (default 7d)&agent=: the cards at now (each account's
 // newest balance: the stored one, or the agent's last status when that read is newer), the order counts, the curve over
 // the range (event points) and each book's balance curve; agents lists every agent with an account or an order. agent
 // (a code id) limits everything else to that agent's accounts and orders; 404 unknown_agent: not one of the user's.
+// With a period (the user's, for every agent) point 0, the figures and the curve count from its start (periodAccounts,
+// partOf) and the range never reaches before it.
 func (b *botHub) handleBankroll(w http.ResponseWriter, r *http.Request) {
 	userID := principalOf(r).UserID
 	rng := r.URL.Query().Get("range")
@@ -304,6 +313,15 @@ func (b *botHub) handleBankroll(w http.ResponseWriter, r *http.Request) {
 	var agents []accounts.BotAgentRow
 	var names map[int64]string
 	var st accounts.BotSettings
+	var period *int64
+	var firstAt int64
+	var hasFirst bool
+	if err == nil {
+		period, err = b.acc.BotBankrollPeriod(userID)
+	}
+	if err == nil {
+		firstAt, hasFirst, err = b.acc.FirstBotBalanceAt(userID)
+	}
 	if err == nil {
 		latest, err = b.acc.LatestBotBalances(userID, 0)
 	}
@@ -370,14 +388,79 @@ func (b *botHub) handleBankroll(w http.ResponseWriter, r *http.Request) {
 	latest = ofAgent(latest, agent, func(r accounts.BotBalanceRow) int64 { return r.CodeID })
 	hist = ofAgent(hist, agent, func(r accounts.BotBalanceRow) int64 { return r.CodeID })
 	orders = ofAgent(orders, agent, func(o *ledgerOrder) int64 { return o.row.CodeID })
-	var from int64
+	var start, from int64
+	view := bankrollView{Agents: list}
+	if period != nil {
+		start = *period
+		view.Period = &bankrollPeriodView{StartAt: start}
+	}
+	if hasFirst {
+		view.FirstBalanceAt = &firstAt
+	}
 	if rng != "all" {
 		from = now - bankrollRanges[rng]
 	}
-	cards := bankrollFigures(accs, latest, orders, present, now, maxLegOf(st))
-	series, books := bankrollSeries(accs, hist, orders, seriesTimes(hist, orders, from, now))
-	accounts.WriteJSON(w, http.StatusOK, bankrollView{Agents: list, Accounts: cards.Accounts, Books: cards.Books, Total: cards.Total,
-		Counts: cards.Counts, Series: series, BookSeries: books})
+	from = max(from, start)
+	accs = periodAccounts(accs, hist, orders, start)
+	cards := bankrollFigures(accs, latest, orders, present, now, start, maxLegOf(st))
+	view.Series, view.BookSeries = bankrollSeries(accs, hist, orders, start, seriesTimes(accs, hist, orders, start, from, now))
+	view.Accounts, view.Books, view.Total, view.Counts = cards.Accounts, cards.Books, cards.Total, cards.Counts
+	accounts.WriteJSON(w, http.StatusOK, view)
+}
+
+// periodIn is the PUT /api/me/bot/bankroll/period body: startAt (Unix ms) or null (all time). The key is required.
+type periodIn struct {
+	StartAt json.RawMessage `json:"startAt"`
+}
+
+// handleBankrollPeriod is PUT /api/me/bot/bankroll/period {"startAt": ms | null}: the user's new bankroll period (for
+// every agent), from startAt, or all time again (null). startAt must be a whole number not before the user's oldest
+// stored balance read and not after now (up to settleAheadMs ahead is a clock ahead: stored as now). Nothing is deleted:
+// the change is a new row of bot_bankroll_periods. 400 bad_period: a bad body or a time ahead; 400 before_first_balance:
+// before the first read, or no read yet. The user's app sockets get {"type":"bot"}; 204.
+func (b *botHub) handleBankrollPeriod(w http.ResponseWriter, r *http.Request) {
+	userID := principalOf(r).UserID
+	now := b.now().UnixMilli()
+	var in periodIn
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&in); err != nil || len(in.StartAt) == 0 {
+		accounts.WriteError(w, http.StatusBadRequest, "bad_period")
+		return
+	}
+	var start *int64
+	if string(in.StartAt) != "null" {
+		v, err := strconv.ParseInt(string(in.StartAt), 10, 64)
+		if err != nil || v <= 0 || v > now+settleAheadMs {
+			accounts.WriteError(w, http.StatusBadRequest, "bad_period")
+			return
+		}
+		v = min(v, now)
+		first, ok, err := b.acc.FirstBotBalanceAt(userID)
+		if err != nil {
+			log.Error().Err(err).Msg("bot bankroll period read failed")
+			accounts.WriteError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		if !ok || v < first {
+			accounts.WriteError(w, http.StatusBadRequest, "before_first_balance")
+			return
+		}
+		start = &v
+	}
+	b.dbMu.Lock()
+	err := b.acc.SetBotBankrollPeriod(userID, start, now)
+	b.dbMu.Unlock()
+	if err != nil {
+		log.Error().Err(err).Msg("bot bankroll period write failed")
+		accounts.WriteError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	ev := log.Info().Int64("user", userID)
+	if start != nil {
+		ev = ev.Int64("start_at", *start)
+	}
+	ev.Msg("bot bankroll period set")
+	b.changed(userID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // bankrollLegView is one leg of an order in GET /api/me/bot/bankroll/orders. A leg of an order that needs a check and

@@ -1,8 +1,12 @@
 package accounts
 
 import (
+	"database/sql"
+	"path/filepath"
 	"testing"
 )
+
+func ptr[T any](v T) *T { return &v }
 
 func TestBotLedger_Migration(t *testing.T) {
 	s, _, _ := newTestService(t)
@@ -133,5 +137,90 @@ func TestBotLedger_OrdersAndBackfillSource(t *testing.T) {
 	rows, err = s.BotOrdersWithPlacedLegs()
 	if err != nil || len(rows) != 1 || rows[0].ID != "a-ledger" {
 		t.Fatalf("with placed legs: %v %v", botOrderIDs(rows), err)
+	}
+}
+
+// Migration 21 on a version-20 database: the bot_bankroll_periods table and its index; the bankroll rows are untouched.
+func TestMigrate_21BankrollPeriods(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := append(append([]string{}, migrations[:20]...), `PRAGMA user_version = 20`,
+		`INSERT INTO users (id, email, password_hash, role, created_at) VALUES (1, 'u@example.com', 'x', 'user', 0)`,
+		`INSERT INTO bot_balances (user_id, code_id, window_id, bookmaker, amount, at) VALUES (1, 7, 'tipsport-1', 'tipsport', 5000, 10)`,
+		`INSERT INTO bot_accounts (user_id, code_id, window_id, bookmaker, start_amount, start_at) VALUES (1, 7, 'tipsport-1', 'tipsport', 5000, 10)`)
+	for _, q := range steps {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%.60s: %v", q, err)
+		}
+	}
+	db.Close()
+	db, err = OpenDB(path)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defer db.Close()
+	var version, n int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 21 || version != len(migrations) {
+		t.Fatalf("user_version = %d (err %v), want 21 = %d", version, err, len(migrations))
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'bot_bankroll_periods_user'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("index: %d (err %v)", n, err)
+	}
+	if _, err := db.Exec(`INSERT INTO bot_bankroll_periods (user_id, start_at, created_at) VALUES (1, NULL, 5), (1, 20, 6)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM bot_balances) + (SELECT COUNT(*) FROM bot_accounts)`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("bankroll rows: %d (err %v)", n, err)
+	}
+}
+
+// The period: none until set; the latest change counts (a clear is a change to all time); the history is kept; per
+// user. The first balance read's time.
+func TestBotBankrollPeriod(t *testing.T) {
+	s, _, _ := newTestService(t)
+	u, _ := mustUser(t, s, "u@example.com", RoleUser)
+	other, _ := mustUser(t, s, "o@example.com", RoleUser)
+	if p, err := s.BotBankrollPeriod(u.UserID); p != nil || err != nil {
+		t.Fatalf("never set: %v %v", p, err)
+	}
+	if _, ok, err := s.FirstBotBalanceAt(u.UserID); ok || err != nil {
+		t.Fatalf("first balance without rows: %v %v", ok, err)
+	}
+	for _, r := range []BotBalanceRow{
+		{UserID: u.UserID, CodeID: 1, WindowID: "tipsport-1", Bookmaker: "tipsport", Amount: 5000, At: 2000},
+		{UserID: u.UserID, CodeID: 2, WindowID: "betano-1", Bookmaker: "betano", Amount: 300, At: 1500},
+		{UserID: other.UserID, CodeID: 3, WindowID: "betano-1", Bookmaker: "betano", Amount: 1, At: 100},
+	} {
+		if err := s.InsertBotBalance(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if at, ok, err := s.FirstBotBalanceAt(u.UserID); at != 1500 || !ok || err != nil {
+		t.Fatalf("first balance: %d %v %v", at, ok, err)
+	}
+	start := int64(1800)
+	steps := []struct {
+		start *int64
+		at    int64
+		want  *int64
+	}{{&start, 10, &start}, {nil, 11, nil}, {ptr(int64(1900)), 12, ptr(int64(1900))}, {ptr(int64(1600)), 12, ptr(int64(1600))}}
+	for i, st := range steps {
+		if err := s.SetBotBankrollPeriod(u.UserID, st.start, st.at); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.BotBankrollPeriod(u.UserID)
+		if err != nil || (got == nil) != (st.want == nil) || (got != nil && *got != *st.want) {
+			t.Fatalf("step %d: %v %v, want %v", i, got, err, st.want)
+		}
+	}
+	if p, _ := s.BotBankrollPeriod(other.UserID); p != nil {
+		t.Fatalf("other user: %v", *p)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM bot_bankroll_periods WHERE user_id = ?`, u.UserID).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("history: %d %v", n, err)
 	}
 }
