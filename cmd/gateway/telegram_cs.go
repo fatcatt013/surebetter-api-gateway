@@ -31,6 +31,8 @@ var alertTitlesCS = map[string]string{
 	"Window down":       "Okno nefunguje",
 	"Log in needed":     "Je potřeba se přihlásit",
 	"Login refused":     "Přihlášení odmítnuto",
+	titleOneLegPlaced:   "Vsazena jen jedna strana",
+	titleBetLeftOpen:    "Sázka zůstala otevřená",
 }
 
 // outcomeUnknownHintCS follows an outcome unknown alert's line.
@@ -90,6 +92,7 @@ var detailPartsCS = map[string]string{
 	"Over the leg limit":       "nad limitem sázky",
 	"Over the order limit":     "nad limitem příkazu",
 	reasonConfirmedLate:        "potvrzeno dodatečně",
+	reasonNotPlacedLate:        "dodatečně ověřeno: nevsazeno",
 	// the auto pause reasons (with "order <id>" after them)
 	"Outcome unknown": "stav sázky neznámý",
 	"One leg placed":  "vsazena jen jedna strana",

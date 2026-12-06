@@ -1360,6 +1360,10 @@ func (b *botHub) handleEvent(w http.ResponseWriter, r *http.Request) {
 		b.handleConfirmedLate(w, r, in)
 		return
 	}
+	if in.Event == eventNotPlacedLate || in.Event == eventCashedOutLate || in.Event == eventCashoutOpen {
+		b.handleLateProofEvent(w, r, in)
+		return
+	}
 	if in.Event == eventProxySafetyClose {
 		b.handleProxySafetyClose(w, r, in)
 		return

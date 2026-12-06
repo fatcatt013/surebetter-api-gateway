@@ -309,6 +309,54 @@ func (s *Service) ConfirmBotOrderLate(userID int64, id, reason, legsJSON string,
 	return true, tx.Commit()
 }
 
+// MarkBotOrderNotPlacedLate, in one transaction: userID's order id, still outcome_unknown and not checked, takes reason
+// and legsJSON (the agent proved one leg not placed, protocol 12; the state stays outcome_unknown: the other bet stands
+// alone), and that leg's ledger row (`leg`, inserted when it is missing) becomes not_placed: no payout, settled at `at`,
+// result source bot. A manual leg (result source manual, result not open) is left as it is. false (nothing written): the
+// order is not outcome_unknown, is checked, or is not userID's.
+func (s *Service) MarkBotOrderNotPlacedLate(userID int64, id, reason, legsJSON string, at int64, leg BotLedgerLeg) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE bot_orders SET reason = ?, legs_json = ?
+		WHERE id = ? AND user_id = ? AND state = 'outcome_unknown' AND checked_at = 0`, reason, legsJSON, id, userID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := insertLedgerLegs(tx, []BotLedgerLeg{leg}); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE bot_ledger_legs SET result = 'not_placed', payout = NULL, settled_at = ?, result_source = 'bot', updated_at = ?
+		WHERE order_id = ? AND leg = ? AND user_id = ? AND NOT (result_source = 'manual' AND result <> 'open')`,
+		at, at, leg.OrderID, leg.Leg, userID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// EndBotOrderLate moves userID's order id, still outcome_unknown and not checked, to state with reason and counted
+// stake (protocol 12: the standalone cashout of the placed leg after not_placed_late); checked: it is also marked
+// checked at `at` (the agent's needs-check windows clear). false (nothing written): the order is not outcome_unknown,
+// is checked, or is not userID's.
+func (s *Service) EndBotOrderLate(userID int64, id, state, reason string, stake int64, checked bool, at int64) (bool, error) {
+	checkedAt := int64(0)
+	if checked {
+		checkedAt = at
+	}
+	res, err := s.db.Exec(`UPDATE bot_orders SET state = ?, reason = ?, stake = ?, checked_at = ?
+		WHERE id = ? AND user_id = ? AND state = 'outcome_unknown' AND checked_at = 0`, state, reason, stake, checkedAt, id, userID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // BotLedgerTicketElsewhere: ticketID is stored on another ledger leg of userID than (orderID, leg).
 func (s *Service) BotLedgerTicketElsewhere(userID int64, ticketID, orderID string, leg int) (bool, error) {
 	var n int

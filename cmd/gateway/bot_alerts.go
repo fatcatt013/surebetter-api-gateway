@@ -27,6 +27,10 @@ const (
 	titleStuck          = "Stuck order"
 	titleAgentOffline   = "Agent offline"
 	titleAgentBack      = "Agent back"
+	// titleOneLegPlaced: a live order's unconfirmed leg proven not placed (protocol 12); the other bet stands alone.
+	titleOneLegPlaced = "One leg placed"
+	// titleBetLeftOpen: the standalone cashout of that bet took none: it stays open.
+	titleBetLeftOpen = "Bet left open"
 )
 
 // botAlert is one alert as the app gets it (GET /api/me/bot/alerts, {"type":"alert"}). AgentID 0, WindowID "" and
