@@ -435,7 +435,7 @@ func TestLoginCodes_AfterARestart(t *testing.T) {
 		t.Fatalf("superseded: %+v", got)
 	}
 	// Telegram: the line and the link to the window's Fleet row.
-	want := "⚠️ SMS code needed · Fortuna 2 (Home PC) · " + time.UnixMilli(got[1].CreatedAt).In(prague).Format("15:04") +
+	want := "⚠️ Je potřeba SMS kód · Fortuna 2 (Home PC) · " + time.UnixMilli(got[1].CreatedAt).In(prague).Format("15:04") +
 		"\nhttps://sb.example/app/bots/fleet?agent=" + i64s(r.code.ID) + "&window=fortuna-2"
 	if txt := alertText(got[1], "https://sb.example", prague); txt != want {
 		t.Fatalf("telegram text:\n%s\nwant\n%s", txt, want)

@@ -108,7 +108,7 @@ func TestNotifier_GoneIgnoresThrottleAndUntracks(t *testing.T) {
 	sendLive(t, n, out, "k", SampleArb(now), now, 1)
 	n.handle(bg, remove("k"), now.Add(time.Second))
 	j := onlyJob(t, out, JobGone)
-	if !strings.Contains(j.Text, "GONE") || j.MessageID != 1 {
+	if !strings.Contains(j.Text, "ZMIZEL") || j.MessageID != 1 {
 		t.Fatalf("gone job %+v", j)
 	}
 	n.onResult(bg, Result{Job: j, MessageID: 1}, now.Add(2*time.Second))
@@ -317,7 +317,7 @@ func TestNotifier_AmbiguousSendProbesGapAndFadesAcceptedOrphans(t *testing.T) {
 	if len(jobs) != 2 || jobs[0].Kind != JobOrphan || jobs[0].MessageID != 11 || jobs[1].MessageID != 12 {
 		t.Fatalf("probe jobs %+v, want orphan probes for 11 and 12", jobs)
 	}
-	if !strings.Contains(jobs[0].Text, "GONE") {
+	if !strings.Contains(jobs[0].Text, "ZMIZEL") {
 		t.Fatalf("probe text %q, want a GONE render", jobs[0].Text)
 	}
 

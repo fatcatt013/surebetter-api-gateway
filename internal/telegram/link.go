@@ -38,13 +38,18 @@ const (
 	linkRepliedMax = 1000
 )
 
-// The linker's one-line answers in a private chat.
+// The linker's one-line answers in a private chat, in Czech like every Telegram text (the app's page names stay as the
+// app shows them: Bots › Settings).
 const (
-	linkedText     = "Connected: SureBetter bot alerts will come here."
-	badCodeText    = "This link has expired. Open SureBetter › Bots › Settings and connect Telegram again."
-	saveFailedText = "Not connected: please try again."
-	onlyAlertsText = "This bot only sends SureBetter alerts."
+	linkedText     = "Propojeno: upozornění SureBetter botů budou chodit sem."
+	badCodeText    = "Tento odkaz už vypršel. Otevři SureBetter › Bots › Settings a propoj Telegram znovu."
+	saveFailedText = "Propojení se nepovedlo, zkus to prosím znovu."
+	onlyAlertsText = "Tento bot posílá jen upozornění ze SureBetteru."
 )
+
+// LinkAnswers is the linker's answers (connected, expired link, save failed, any other message), for the gateway's
+// review test of every Telegram text.
+func LinkAnswers() []string { return []string{linkedText, badCodeText, saveFailedText, onlyAlertsText} }
 
 type linkCode struct {
 	userID  int64

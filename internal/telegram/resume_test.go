@@ -56,7 +56,7 @@ func TestResume_BackWithinGraceEditsTheGoneMessageBackToLive(t *testing.T) {
 	back := end.Add(10 * time.Second)
 	n.handle(bg, upsert("k", a), back)
 	j := onlyJob(t, out, JobEdit)
-	if j.MessageID != 1 || strings.Contains(j.Text, "GONE") {
+	if j.MessageID != 1 || strings.Contains(j.Text, "ZMIZEL") {
 		t.Fatalf("want the message edited back to live, got %+v", j)
 	}
 	if len(rec.sent) != 1 || !reflect.DeepEqual(rec.resumes, []SentResume{{MessageID: 1, NewMessageID: 1}}) {

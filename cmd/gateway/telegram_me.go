@@ -17,8 +17,6 @@ var telegramTestWait = 20 * time.Second
 // telegramTestEvery: one Send test per user this often (429 too_many otherwise; a var so a test can change it).
 var telegramTestEvery = 10 * time.Second
 
-const telegramTestText = "🧪 Test · SureBetter bot alerts come here"
-
 // telegramMeAPI serves /api/me/telegram*: the user's private chat for bot alerts.
 type telegramMeAPI struct {
 	acc *accounts.Service

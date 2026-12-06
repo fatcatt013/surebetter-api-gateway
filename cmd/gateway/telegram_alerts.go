@@ -43,12 +43,12 @@ func alertPath(a botAlert) string {
 	return "/app/bots/fleet"
 }
 
-// alertText is a as its Telegram message: one line (title, detail, the time in loc; an outcome unknown adds what to
-// do), then the link into the app at appURL (APP_PUBLIC_URL; none when it is not set).
+// alertText is a as its Telegram message, in Czech (telegram_cs.go): one line (title, detail, the time in loc; an
+// outcome unknown adds what to do), then the link into the app at appURL (APP_PUBLIC_URL; none when it is not set).
 func alertText(a botAlert, appURL string, loc *time.Location) string {
-	line := severityIcons[a.Severity] + " " + joinDetail(a.Title, a.Detail, time.UnixMilli(a.CreatedAt).In(loc).Format("15:04"))
+	line := severityIcons[a.Severity] + " " + joinDetail(alertTitleCS(a.Title), alertDetailCS(a.Detail), time.UnixMilli(a.CreatedAt).In(loc).Format("15:04"))
 	if a.Title == titleOutcomeUnknown {
-		line += " — check the bookmaker before retrying"
+		line += outcomeUnknownHintCS
 	}
 	if appURL != "" {
 		line += "\n" + appURL + alertPath(a)

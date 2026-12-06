@@ -65,7 +65,7 @@ func TestProxySafety_AlertsAtOnceOncePerWindow(t *testing.T) {
 		t.Fatalf("botEvent: %+v", events)
 	}
 	jobs := r.out.take()
-	if len(jobs) != 1 || jobs[0].ChatID != 555 || !strings.Contains(jobs[0].Text, "Proxy safety: Betano 2 closed · Proxy home shows the real IP · ") ||
+	if len(jobs) != 1 || jobs[0].ChatID != 555 || !strings.Contains(jobs[0].Text, "Ochrana proxy: Betano 2 zavřeno · Proxy home shows the real IP · ") ||
 		!strings.HasSuffix(jobs[0].Text, "https://sb.example/app/bots/fleet?agent="+i64s(r.code.ID)+"&window=betano-2") {
 		t.Fatalf("telegram: %+v", jobs)
 	}
@@ -145,7 +145,7 @@ func TestProxySafety_FollowsTheAttentionSwitches(t *testing.T) {
 		t.Fatalf("botEvent: %+v", events)
 	}
 	// The window label comes from the id when the status does not list the window.
-	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Proxy safety: Betano 2 closed · ") {
+	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Ochrana proxy: Betano 2 zavřeno · ") {
 		t.Fatalf("telegram: %+v", jobs)
 	}
 	// Not in the app, so nobody can dismiss it: every close goes to Telegram.
@@ -153,7 +153,7 @@ func TestProxySafety_FollowsTheAttentionSwitches(t *testing.T) {
 	if _, alerts := r.appMessages(); len(alerts) != 0 || len(r.rows()) != 0 {
 		t.Fatalf("repeat with app off: %+v", alerts)
 	}
-	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Proxy safety: Betano 2 closed · Chrome ran without proxy home · ") {
+	if jobs := r.out.take(); len(jobs) != 1 || !strings.Contains(jobs[0].Text, "Ochrana proxy: Betano 2 zavřeno · Chrome ran without proxy home · ") {
 		t.Fatalf("repeat telegram: %+v", jobs)
 	}
 

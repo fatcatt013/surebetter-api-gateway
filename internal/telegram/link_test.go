@@ -91,7 +91,7 @@ func TestLinker_StartWithAValidCodeLinksOnce(t *testing.T) {
 		t.Fatalf("link: %+v", store.links)
 	}
 	jobs := out.take()
-	if len(jobs) != 1 || jobs[0].Kind != JobAlert || jobs[0].ChatID != 555 || jobs[0].Text != "Connected: SureBetter bot alerts will come here." {
+	if len(jobs) != 1 || jobs[0].Kind != JobAlert || jobs[0].ChatID != 555 || jobs[0].Text != "Propojeno: upozornění SureBetter botů budou chodit sem." {
 		t.Fatalf("reply: %+v", jobs)
 	}
 	l.handle(private(2, 999, "/start "+code)) // one time only
@@ -128,7 +128,7 @@ func TestLinker_GroupsIgnoredOtherMessagesAnswered(t *testing.T) {
 		t.Fatalf("a group message was handled: %+v", store.links)
 	}
 	l.handle(private(3, 555, "hello"))
-	if got := replies(out); len(got) != 1 || got[0] != "This bot only sends SureBetter alerts." {
+	if got := replies(out); len(got) != 1 || got[0] != "Tento bot posílá jen upozornění ze SureBetteru." {
 		t.Fatalf("reply: %v", got)
 	}
 	l.handle(private(4, 555, "/start "+code)) // the group message did not use it

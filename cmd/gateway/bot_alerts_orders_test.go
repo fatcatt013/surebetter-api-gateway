@@ -56,7 +56,8 @@ func TestBotAlerts_OutcomeUnknownOfARealOrder(t *testing.T) {
 		t.Fatalf("alert: %+v, want detail %q", got, want)
 	}
 	jobs := r.out.take()
-	if len(jobs) != 1 || !strings.Contains(jobs[0].Text, "— check the bookmaker before retrying") ||
+	if len(jobs) != 1 || !strings.Contains(jobs[0].Text, "⚠️ Stav sázky neznámý · Příkaz "+id[:8]+" · "+where+" · no confirmation · boti pozastaveni · ") ||
+		!strings.Contains(jobs[0].Text, "— než to zkusíš znovu, zkontroluj tiket u sázkové kanceláře") ||
 		!strings.HasSuffix(jobs[0].Text, "\nhttps://sb.example/app/bots/orders?order="+id) {
 		t.Fatalf("telegram: %+v", jobs)
 	}

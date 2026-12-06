@@ -1135,7 +1135,7 @@ func TestAuto_RestartRebuildsFromRows(t *testing.T) {
 func TestAuto_AlertLinksTheAutoTab(t *testing.T) {
 	a := botAlert{Kind: alertAttention, Severity: severityAttention, OrderID: "8d10c2aa00000000", Title: titleAutoPaused, Detail: "Outcome unknown · order 8d10c2aa",
 		CreatedAt: time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC).UnixMilli()}
-	if got := alertText(a, "https://x", prague); got != "⚠️ Auto paused · Outcome unknown · order 8d10c2aa · 14:00\nhttps://x/app/bots/auto" {
+	if got := alertText(a, "https://x", prague); got != "⚠️ Automatický režim pozastaven · Stav sázky neznámý · příkaz 8d10c2aa · 14:00\nhttps://x/app/bots/auto" {
 		t.Fatalf("text %q", got)
 	}
 }

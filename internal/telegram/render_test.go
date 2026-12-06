@@ -30,19 +30,19 @@ func newTestRenderer(t *testing.T) *Renderer {
 	return r
 }
 
-const goldenLive = `🟢 <b>+296 CZK</b> · <i>+2.96%</i> · 🎾 Tennis · 🔴 LIVE
+const goldenLive = `🟢 <b>+296 CZK</b> · <i>+2.96%</i> · 🎾 Tenis · 🔴 LIVE
 <b>Cody Benton — Kai-Luca Ampaw</b>
-<i>ITF M25 Monastir</i> · started 14:30
+<i>ITF M25 Monastir</i> · začal 14:30
 ━━━━━━━━━━━━━━━━━━━━━━
 <blockquote>🟧 <b>Betano</b> · <i>Handicap (gamy)</i> · @ <b>2.10</b>
 <b><u>Cody Benton +3.5</u></b>
-Stake <b>4 903 CZK</b> · <a href="https://www.betano.cz/">open ↗</a></blockquote>
+Vklad <b>4 903 CZK</b> · <a href="https://www.betano.cz/">otevřít ↗</a></blockquote>
 <blockquote>🟦 <b>Tipsport</b> · <i>Handicap na gamy</i> · @ <b>2.02</b>
 <b><u>Kai-Luca Ampaw -3.5</u></b>
-Stake <b>5 097 CZK</b> · <a href="https://www.tipsport.cz/">open ↗</a></blockquote>
+Vklad <b>5 097 CZK</b> · <a href="https://www.tipsport.cz/">otevřít ↗</a></blockquote>
 ━━━━━━━━━━━━━━━━━━━━━━
 💰 10 000 CZK → 10 296 CZK (<b>+296 CZK</b>)
-⏱ found 14:32:05 · preset: <i>Live tennis &gt;2%</i>`
+⏱ nalezen 14:32:05 · předvolba: <i>Live tennis &gt;2%</i>`
 
 func TestRender_LiveGolden(t *testing.T) {
 	now := sampleNow(t)
@@ -57,11 +57,11 @@ func TestRender_GoneGolden(t *testing.T) {
 	a := SampleArb(now)
 	goneAt := time.UnixMilli(a.FirstDetectedAt).Add(2*time.Minute + 14*time.Second)
 	got := newTestRenderer(t).Render(View{Arb: a, Bankroll: DefaultBankroll, PresetName: "Live tennis >2%", Now: goneAt, Gone: true, GoneAt: goneAt, PeakProfit: 3.10})
-	wantHead := "❌ <b>GONE</b> after 2m 14s · <s>+2.96%</s> (peak +3.10%)\n<b>Cody Benton — Kai-Luca Ampaw</b>\n"
+	wantHead := "❌ <b>ZMIZEL</b> po 2 min 14 s · <s>+2.96%</s> (max. +3.10%)\n<b>Cody Benton — Kai-Luca Ampaw</b>\n"
 	if !strings.HasPrefix(got, wantHead) {
 		t.Fatalf("gone head mismatch:\n%s", got)
 	}
-	if !strings.Contains(got, "@ <s>2.10</s>\n") || !strings.Contains(got, "Stake <s>4 903 CZK</s> · <a href=\"https://www.betano.cz/\">open ↗</a>") {
+	if !strings.Contains(got, "@ <s>2.10</s>\n") || !strings.Contains(got, "Vklad <s>4 903 CZK</s> · <a href=\"https://www.betano.cz/\">otevřít ↗</a>") {
 		t.Fatalf("gone leg must strike odds and stake:\n%s", got)
 	}
 }
@@ -80,17 +80,17 @@ func TestRender_TestPrefixPrematchEscapingNoURL(t *testing.T) {
 	a.Stakes[1].MarketName = ""
 	got := newTestRenderer(t).Render(View{Arb: a, Bankroll: DefaultBankroll, Now: now, Test: true})
 	for _, want := range []string{
-		"🧪 TEST · 🟢 <b>+296 CZK</b> · <i>+2.96%</i> · ⚽ Football · 🕒 PREMATCH",
+		"🧪 TEST · 🟢 <b>+296 CZK</b> · <i>+2.96%</i> · ⚽ Fotbal · 🕒 PREMATCH",
 		"<b>Brighton &amp; Hove &lt;Albion&gt; — Kai-Luca Ampaw</b>",
-		"· starts 5 Nov 16:32",
+		"· začíná 5. 11. 16:32",
 		"🟦 <b>Tipsport</b> · <i>Total goals 2.5</i> · @ <b>2.02</b>", // no leg market name → the arb's market
-		"Stake <b>5 097 CZK</b></blockquote>",
+		"Vklad <b>5 097 CZK</b></blockquote>",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "preset:") {
+	if strings.Contains(got, "předvolba:") {
 		t.Errorf("no preset name → no preset part:\n%s", got)
 	}
 }
@@ -131,7 +131,7 @@ func TestFormatHelpers(t *testing.T) {
 	if groupNumber(1234567) != "1 234 567" || groupNumber(-10) != "-10" || groupNumber(999) != "999" {
 		t.Fatal("groupNumber")
 	}
-	for d, want := range map[time.Duration]string{45 * time.Second: "45s", 134 * time.Second: "2m 14s", 63 * time.Minute: "1h 03m"} {
+	for d, want := range map[time.Duration]string{45 * time.Second: "45 s", 134 * time.Second: "2 min 14 s", 63 * time.Minute: "1 h 03 min"} {
 		if got := formatDuration(d); got != want {
 			t.Errorf("formatDuration(%v) = %q, want %q", d, got, want)
 		}
@@ -139,7 +139,7 @@ func TestFormatHelpers(t *testing.T) {
 	if bookmakerName("sazkabet") != "SazkaBet" || bookmakerName("newbook") != "Newbook" {
 		t.Fatal("bookmakerName")
 	}
-	if e, l := sportMeta("table-tennis-live"); e != "🏓" || l != "Table tennis" {
+	if e, l := sportMeta("table-tennis-live"); e != "🏓" || l != "Stolní tenis" {
 		t.Fatal("sportMeta known")
 	}
 	if e, l := sportMeta("handball"); e != "🏅" || l != "Handball" {
@@ -149,11 +149,11 @@ func TestFormatHelpers(t *testing.T) {
 
 func TestSportMeta_AmericanFootballIsNotFootball(t *testing.T) {
 	for _, s := range []string{"american-football", "american-football-live"} {
-		if e, l := sportMeta(s); e != "🏈" || l != "American football" {
-			t.Errorf("sportMeta(%q) = (%q, %q), want (🏈, American football)", s, e, l)
+		if e, l := sportMeta(s); e != "🏈" || l != "Americký fotbal" {
+			t.Errorf("sportMeta(%q) = (%q, %q), want (🏈, Americký fotbal)", s, e, l)
 		}
 	}
-	if e, l := sportMeta("football-live"); e != "⚽" || l != "Football" {
+	if e, l := sportMeta("football-live"); e != "⚽" || l != "Fotbal" {
 		t.Errorf("sportMeta(football-live) = (%q, %q)", e, l)
 	}
 	if b := BaseSport("american-football-live"); b != "american-football" {
@@ -188,16 +188,16 @@ func TestMarketLabel_AmericanFootballTypes(t *testing.T) {
 
 func TestSportMeta_EsportsShowsTheGame(t *testing.T) {
 	for sport, want := range map[string]string{
-		"esports-cs2":           "Esports · CS2",
-		"esports-cs2-live":      "Esports · CS2",
-		"esports-dota2":         "Esports · Dota 2",
-		"esports-lol-live":      "Esports · LoL",
-		"esports-efootball":     "Esports · eFootball",
-		"esports-mlbb":          "Esports · MLBB",
-		"esports-mlbb-live":     "Esports · MLBB",
-		"esports-crossfire":     "Esports · CrossFire",
-		"esports-rocket-league": "Esports · Rocket League",
-		"esports":               "Esports",
+		"esports-cs2":           "E-sporty · CS2",
+		"esports-cs2-live":      "E-sporty · CS2",
+		"esports-dota2":         "E-sporty · Dota 2",
+		"esports-lol-live":      "E-sporty · LoL",
+		"esports-efootball":     "E-sporty · eFootball",
+		"esports-mlbb":          "E-sporty · MLBB",
+		"esports-mlbb-live":     "E-sporty · MLBB",
+		"esports-crossfire":     "E-sporty · CrossFire",
+		"esports-rocket-league": "E-sporty · Rocket League",
+		"esports":               "E-sporty",
 	} {
 		if e, l := sportMeta(sport); e != "🎮" || l != want {
 			t.Errorf("sportMeta(%q) = (%q, %q), want (🎮, %q)", sport, e, l, want)
@@ -236,7 +236,7 @@ func TestRender_EsportsHeadCarriesGameTag(t *testing.T) {
 	a.Sport, a.EventID = "esports-cs2-live", "esports-cs2-live:sample"
 	got := newTestRenderer(t).Render(View{Arb: a, Bankroll: DefaultBankroll, PresetName: "x", Now: now})
 	head := strings.SplitN(got, "\n", 2)[0]
-	if want := "🟢 <b>+296 CZK</b> · <i>+2.96%</i> · 🎮 Esports · CS2 · 🔴 LIVE"; head != want {
+	if want := "🟢 <b>+296 CZK</b> · <i>+2.96%</i> · 🎮 E-sporty · CS2 · 🔴 LIVE"; head != want {
 		t.Fatalf("head = %q, want %q", head, want)
 	}
 }

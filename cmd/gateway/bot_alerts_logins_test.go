@@ -45,7 +45,7 @@ func TestBotLoginAlerts_Table(t *testing.T) {
 			t.Fatalf("%s: %+v", result, got)
 		}
 		jobs := r.out.take()
-		if len(jobs) != 1 || !strings.Contains(jobs[0].Text, tw[0]+" · "+tw[1]+" · ") || !strings.Contains(jobs[0].Text, "https://sb.example/app/bots/fleet") {
+		if len(jobs) != 1 || !strings.Contains(jobs[0].Text, alertTitleCS(tw[0])+" · "+alertDetailCS(tw[1])+" · ") || !strings.Contains(jobs[0].Text, "https://sb.example/app/bots/fleet") {
 			t.Fatalf("%s telegram: %+v", result, jobs)
 		}
 	}

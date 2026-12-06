@@ -27,7 +27,7 @@ func keepGone(t *testing.T, n *Notifier, out *fakeOut, now time.Time, count int)
 		sendLive(t, n, out, key, SampleArb(now), now, int64(i))
 		n.handle(bg, remove(key), now.Add(time.Second))
 		j := onlyJob(t, out, JobGone)
-		if !strings.Contains(j.Text, "GONE") {
+		if !strings.Contains(j.Text, "ZMIZEL") {
 			t.Fatalf("a kept message shows GONE, got %q", j.Text)
 		}
 		n.onResult(bg, Result{Job: j, MessageID: j.MessageID}, now.Add(2*time.Second))

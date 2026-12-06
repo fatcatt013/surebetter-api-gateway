@@ -11,7 +11,7 @@ import (
 	_ "time/tzdata" // the scratch image copies zoneinfo too; this makes LoadLocation independent of it
 )
 
-// Renderer turns an arb into the Telegram HTML message (parse_mode HTML).
+// Renderer turns an arb into the Telegram HTML message (parse_mode HTML), in Czech (the app itself stays English).
 type Renderer struct{ loc *time.Location }
 
 // NewRenderer loads the timezone used for every time in a message (TELEGRAM_TZ).
@@ -43,13 +43,13 @@ func (r *Renderer) Render(v View) string {
 
 	var head string
 	if v.Gone {
-		head = "❌ <b>GONE</b>"
+		head = "❌ <b>ZMIZEL</b>"
 		if a.FirstSeen() > 0 {
-			head += " after " + formatDuration(v.GoneAt.Sub(time.UnixMilli(a.FirstSeen())))
+			head += " po " + formatDuration(v.GoneAt.Sub(time.UnixMilli(a.FirstSeen())))
 		}
 		head += " · <s>" + pct(plan.ROI) + "</s>"
 		if v.PeakProfit > a.ProfitPct+0.005 {
-			head += " (peak " + pct(v.PeakProfit) + ")"
+			head += " (max. " + pct(v.PeakProfit) + ")"
 		}
 	} else {
 		dot := "🟢"
@@ -80,9 +80,9 @@ func (r *Renderer) Render(v View) string {
 	}
 	if a.StartTime > 0 {
 		st := time.UnixMilli(a.StartTime)
-		verb := "starts"
+		verb := "začíná"
 		if IsLive(a.Sport) || !st.After(v.Now) {
-			verb = "started"
+			verb = "začal"
 		}
 		meta = append(meta, verb+" "+r.clock(st, v.Now, false))
 	}
@@ -114,9 +114,9 @@ func (r *Renderer) Render(v View) string {
 		fmt.Fprintf(&b, "<blockquote>%s <b>%s</b> · <i>%s</i> · @ %s\n", bookmakerDot(s.Bookmaker), esc(bookmakerName(s.Bookmaker)),
 			esc(market), mark(fmt.Sprintf("%.2f", s.DecimalOdds)))
 		fmt.Fprintf(&b, "<b><u>%s</u></b>\n", esc(label))
-		fmt.Fprintf(&b, "Stake %s", mark(amount))
+		fmt.Fprintf(&b, "Vklad %s", mark(amount))
 		if s.MatchURL != "" {
-			fmt.Fprintf(&b, ` · <a href="%s">open ↗</a>`, esc(s.MatchURL))
+			fmt.Fprintf(&b, ` · <a href="%s">otevřít ↗</a>`, esc(s.MatchURL))
 		}
 		b.WriteString("</blockquote>\n")
 	}
@@ -129,20 +129,21 @@ func (r *Renderer) Render(v View) string {
 
 	var foot []string
 	if a.FirstSeen() > 0 {
-		f := "⏱ found " + r.clock(time.UnixMilli(a.FirstSeen()), v.Now, true)
+		f := "⏱ nalezen " + r.clock(time.UnixMilli(a.FirstSeen()), v.Now, true)
 		if a.FirstDetectedAt > 0 && a.LastChangedAt > a.FirstDetectedAt {
-			f += " · changed " + r.clock(time.UnixMilli(a.LastChangedAt), v.Now, true)
+			f += " · změna " + r.clock(time.UnixMilli(a.LastChangedAt), v.Now, true)
 		}
 		foot = append(foot, f)
 	}
 	if v.PresetName != "" {
-		foot = append(foot, "preset: <i>"+esc(v.PresetName)+"</i>")
+		foot = append(foot, "předvolba: <i>"+esc(v.PresetName)+"</i>")
 	}
 	b.WriteString(strings.Join(foot, " · "))
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// clock formats t in the renderer's zone as HH:MM (or HH:MM:SS), prefixed "2 Jan " when t is not on now's day.
+// clock formats t in the renderer's zone as HH:MM (or HH:MM:SS), prefixed with the Czech date "2. 1. " (day, month)
+// when t is not on now's day.
 func (r *Renderer) clock(t, now time.Time, secs bool) string {
 	lt, ln := t.In(r.loc), now.In(r.loc)
 	layout := "15:04"
@@ -150,7 +151,7 @@ func (r *Renderer) clock(t, now time.Time, secs bool) string {
 		layout = "15:04:05"
 	}
 	if lt.YearDay() != ln.YearDay() || lt.Year() != ln.Year() {
-		layout = "2 Jan " + layout
+		layout = "2. 1. " + layout
 	}
 	return lt.Format(layout)
 }
@@ -243,11 +244,11 @@ func formatDuration(d time.Duration) string {
 	}
 	switch {
 	case s < 60:
-		return fmt.Sprintf("%ds", s)
+		return fmt.Sprintf("%d s", s)
 	case s < 3600:
-		return fmt.Sprintf("%dm %ds", s/60, s%60)
+		return fmt.Sprintf("%d min %d s", s/60, s%60)
 	default:
-		return fmt.Sprintf("%dh %02dm", s/3600, (s%3600)/60)
+		return fmt.Sprintf("%d h %02d min", s/3600, (s%3600)/60)
 	}
 }
 
@@ -278,11 +279,12 @@ func bookmakerName(id string) string {
 	return titleCase(id)
 }
 
-// Mirrors surebetter-frontend/src/app/config/sport-meta.ts labels.
+// The sports of surebetter-frontend/src/app/config/sport-meta.ts with their emoji, labelled in Czech for Telegram
+// (the app's labels stay English).
 var sports = map[string][2]string{
-	"football": {"⚽", "Football"}, "ice-hockey": {"🏒", "Hockey"}, "tennis": {"🎾", "Tennis"},
-	"volleyball": {"🏐", "Volleyball"}, "basketball": {"🏀", "Basketball"}, "table-tennis": {"🏓", "Table tennis"},
-	"esports": {"🎮", "Esports"}, "american-football": {"🏈", "American football"},
+	"football": {"⚽", "Fotbal"}, "ice-hockey": {"🏒", "Hokej"}, "tennis": {"🎾", "Tenis"},
+	"volleyball": {"🏐", "Volejbal"}, "basketball": {"🏀", "Basketbal"}, "table-tennis": {"🏓", "Stolní tenis"},
+	"esports": {"🎮", "E-sporty"}, "american-football": {"🏈", "Americký fotbal"},
 }
 
 // Mirrors ESPORTS_GAMES in surebetter-frontend/src/app/config/sport-meta.ts: the game
@@ -326,7 +328,7 @@ func sportMeta(sport string) (emoji, label string) {
 
 func titleCase(s string) string {
 	if s == "" {
-		return "Unknown"
+		return "Neznámý"
 	}
 	return strings.ToUpper(s[:1]) + s[1:]
 }

@@ -160,7 +160,7 @@ func TestTelegramMe_SendTest(t *testing.T) {
 	}
 	jobs := r.out.take()
 	if len(jobs) != 1 || jobs[0].ChatID != 555 || jobs[0].Attempt != telegram.AlertNoRetry ||
-		jobs[0].Text != "🧪 Test · SureBetter bot alerts come here\nhttps://sb.example/app/bots/settings" {
+		jobs[0].Text != "🧪 Test · Sem budou chodit upozornění SureBetter botů\nhttps://sb.example/app/bots/settings" {
 		t.Fatalf("job: %+v", jobs)
 	}
 	r.out.answer = func(j telegram.Job) telegram.Result {

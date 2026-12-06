@@ -58,18 +58,18 @@ func TestAlertText(t *testing.T) {
 	at := time.Date(2026, 11, 23, 13, 32, 0, 0, time.UTC).UnixMilli() // 14:32 in Prague
 	a := botAlert{Kind: alertAttention, Severity: severityAttention, OrderID: "8d10c2aa00000000", Title: titleOutcomeUnknown,
 		Detail: "Order 8d10c2aa · Tipsport 1 (Home PC)", CreatedAt: at}
-	want := "⚠️ Outcome unknown · Order 8d10c2aa · Tipsport 1 (Home PC) · 14:32 — check the bookmaker before retrying\n" +
+	want := "⚠️ Stav sázky neznámý · Příkaz 8d10c2aa · Tipsport 1 (Home PC) · 14:32 — než to zkusíš znovu, zkontroluj tiket u sázkové kanceláře\n" +
 		"https://sb.example/app/bots/orders?order=8d10c2aa00000000"
 	if got := alertText(a, "https://sb.example", prague); got != want {
 		t.Fatalf("attention:\n%q\nwant\n%q", got, want)
 	}
 	w := botAlert{Kind: alertWindow, Severity: severityProblem, AgentID: 12, WindowID: "tipsport-1", Title: "Logged out",
 		Detail: "Tipsport 1 (Home PC)", CreatedAt: at}
-	if got := alertText(w, "https://sb.example", prague); got != "🔴 Logged out · Tipsport 1 (Home PC) · 14:32\nhttps://sb.example/app/bots/fleet" {
+	if got := alertText(w, "https://sb.example", prague); got != "🔴 Odhlášeno · Tipsport 1 (Home PC) · 14:32\nhttps://sb.example/app/bots/fleet" {
 		t.Fatalf("window: %q", got)
 	}
 	o := botAlert{Kind: alertOrder, Severity: severityInfo, OrderID: "c1c1c1c1deadbeef", Title: "Placed", Detail: "Order c1c1c1c1", CreatedAt: at}
-	if got := alertText(o, "", prague); got != "🟢 Placed · Order c1c1c1c1 · 14:32" {
+	if got := alertText(o, "", prague); got != "🟢 Vsazeno · Příkaz c1c1c1c1 · 14:32" {
 		t.Fatalf("no app address: %q", got)
 	}
 }

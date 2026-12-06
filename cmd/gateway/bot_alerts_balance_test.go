@@ -58,7 +58,7 @@ func TestBotAlerts_BalanceDropRaisesOnceThenRecoveryResolves(t *testing.T) {
 	}
 	raised := got[0]
 	jobs := r.out.take()
-	if len(jobs) != 1 || !strings.HasPrefix(jobs[0].Text, "🔴 Not enough money at Betano (13 207 Kč) · Betano 1 (Home PC) · limit 15 000 Kč · ") ||
+	if len(jobs) != 1 || !strings.HasPrefix(jobs[0].Text, "🔴 Nízký zůstatek: Betano (13 207 Kč) · Betano 1 (Home PC) · limit 15 000 Kč · ") ||
 		!strings.HasSuffix(jobs[0].Text, "\nhttps://sb.example/app/bots/fleet?agent="+strconv.FormatInt(r.code.ID, 10)+"&window=betano-1") {
 		t.Fatalf("telegram: %+v", jobs)
 	}
