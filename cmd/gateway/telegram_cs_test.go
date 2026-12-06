@@ -18,7 +18,7 @@ var updateGolden = flag.Bool("update", false, "rewrite testdata/telegram-cs.gold
 // Every fixed alert title and every login result's detail has its Czech text, so a new English one cannot reach
 // Telegram untranslated without failing here.
 func TestAlertCS_EveryTitleHasCzech(t *testing.T) {
-	titles := []string{titleOutcomeUnknown, titleStuck, titleAgentOffline, titleAgentBack, titleAutoPaused, titleCodeNeeded, titleOneLegPlaced, titleBetLeftOpen}
+	titles := []string{titleOutcomeUnknown, titleStuck, titleAgentOffline, titleAgentBack, titleAutoPaused, titleCodeNeeded, titleOneLegPlaced, titleBetLeftOpen, titleCashoutUnknown}
 	for _, v := range orderResultTitles {
 		titles = append(titles, v)
 	}
@@ -118,6 +118,8 @@ func TestTelegramTexts_Golden(t *testing.T) {
 			Detail: joinDetail("Order c55ebaf6", "Sparta – Slavia", "Fortuna 1, Tipsport 1 (Home PC)", reasonNotPlacedLate, "Tipsport: not in the bet history (3 reads over 6 min, the history reaches past the press)", hintLateCashout)}},
 		{"attention: bet left open (no cashout taken)", botAlert{Severity: severityAttention, OrderID: "c55ebaf600000000", Title: titleBetLeftOpen,
 			Detail: joinDetail("Order c55ebaf6", "Sparta – Slavia", "Fortuna 1, Tipsport 1 (Home PC)", "Fortuna placed alone: no cashout taken in 15 min, the bet stays open")}},
+		{"attention: cashout outcome unknown (pressed, not confirmed)", botAlert{Severity: severityAttention, OrderID: "c55ebaf600000000", Title: titleCashoutUnknown,
+			Detail: joinDetail("Order c55ebaf6", "Sparta – Slavia", "Fortuna 1, Tipsport 1 (Home PC)", "Fortuna cashout pressed: cashout not confirmed · check Fortuna")}},
 		{"attention: stuck order", botAlert{Severity: severityAttention, OrderID: "8d10c2aa00000000", Title: titleStuck,
 			Detail: joinDetail("Order 8d10c2aa", "Tipsport 1, Betano 1 (Home PC)")}},
 		{"attention: auto paused (dry run)", botAlert{Severity: severityAttention, OrderID: "8d10c2aa00000000", Title: titleAutoPaused,

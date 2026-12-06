@@ -317,6 +317,21 @@ func TestBotAlerts_NotPlacedLate(t *testing.T) {
 	if _, alerts, _ = appMessages(r.app); len(alerts) != 1 || alerts[0].Title != titleBetLeftOpen || alerts[0].Severity != severityAttention {
 		t.Fatalf("cashout_open alerts: %+v", alerts)
 	}
+	// Pressed, not confirmed: its own alert, never "Bet left open"; the order stays outcome unknown.
+	unk := botEventIn{OrderID: id, Event: eventCashoutUnknown, Bookmaker: "tipsport", Reason: "Tipsport cashout pressed: cashout not confirmed · check Tipsport"}
+	if err := r.b.lateCashoutEnd(r.uid, r.code.ID, unk); err != nil {
+		t.Fatal(err)
+	}
+	if ev, alerts, _ := appMessages(r.app); len(alerts) != 1 || alerts[0].Title != titleCashoutUnknown || len(ev) != 1 || ev[0].Event != "outcome_unknown" ||
+		!strings.HasSuffix(ev[0].Reason, " · Tipsport cashout pressed: cashout not confirmed · check Tipsport") {
+		t.Fatalf("cashout_unknown: %+v %+v", ev, alerts)
+	}
+	if err := r.b.lateCashoutEnd(r.uid, r.code.ID, unk); err != nil { // posted again: nothing new
+		t.Fatal(err)
+	}
+	if ev, alerts, _ := appMessages(r.app); len(alerts) != 0 || len(ev) != 0 {
+		t.Fatalf("cashout_unknown again: %+v %+v", ev, alerts)
+	}
 
 	if err := r.b.notPlacedLate(r.uid, r.code.ID, botEventIn{OrderID: id2, Event: eventNotPlacedLate, Reason: "Betano: not in the bet history", Legs: one}); err != nil {
 		t.Fatal(err)

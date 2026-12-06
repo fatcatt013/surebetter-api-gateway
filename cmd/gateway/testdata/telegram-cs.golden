@@ -80,6 +80,10 @@ https://sb.example/app/bots/orders?order=c55ebaf600000000
 ⚠️ Sázka zůstala otevřená · Příkaz c55ebaf6 · Sparta – Slavia · Fortuna 1, Tipsport 1 (Home PC) · Fortuna placed alone: no cashout taken in 15 min, the bet stays open · 14:32
 https://sb.example/app/bots/orders?order=c55ebaf600000000
 
+── alert attention: cashout outcome unknown (pressed, not confirmed) ──
+⚠️ Cashout nepotvrzen · Příkaz c55ebaf6 · Sparta – Slavia · Fortuna 1, Tipsport 1 (Home PC) · Fortuna cashout pressed: cashout not confirmed · check Fortuna · 14:32
+https://sb.example/app/bots/orders?order=c55ebaf600000000
+
 ── alert attention: stuck order ──
 ⚠️ Příkaz se zasekl · Příkaz 8d10c2aa · Tipsport 1, Betano 1 (Home PC) · 14:32
 https://sb.example/app/bots/orders?order=8d10c2aa00000000

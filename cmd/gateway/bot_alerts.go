@@ -31,6 +31,8 @@ const (
 	titleOneLegPlaced = "One leg placed"
 	// titleBetLeftOpen: the standalone cashout of that bet took none: it stays open.
 	titleBetLeftOpen = "Bet left open"
+	// titleCashoutUnknown: the standalone cashout was pressed and not confirmed: cashed out or still open, unknown.
+	titleCashoutUnknown = "Cashout outcome unknown"
 	// hintLateCashout ends the "One leg placed" detail: what the agent does next and how the owner stops it.
 	hintLateCashout = "The bot tries to cash out the placed bet within about 15 min; marking the order Checked or setting a leg by hand stops it"
 )

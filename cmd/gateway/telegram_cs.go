@@ -33,6 +33,7 @@ var alertTitlesCS = map[string]string{
 	"Login refused":     "Přihlášení odmítnuto",
 	titleOneLegPlaced:   "Vsazena jen jedna strana",
 	titleBetLeftOpen:    "Sázka zůstala otevřená",
+	titleCashoutUnknown: "Cashout nepotvrzen",
 }
 
 // outcomeUnknownHintCS follows an outcome unknown alert's line.

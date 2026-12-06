@@ -1360,7 +1360,7 @@ func (b *botHub) handleEvent(w http.ResponseWriter, r *http.Request) {
 		b.handleConfirmedLate(w, r, in)
 		return
 	}
-	if in.Event == eventNotPlacedLate || in.Event == eventCashedOutLate || in.Event == eventCashoutOpen {
+	if in.Event == eventNotPlacedLate || in.Event == eventCashedOutLate || in.Event == eventCashoutOpen || in.Event == eventCashoutUnknown {
 		b.handleLateProofEvent(w, r, in)
 		return
 	}

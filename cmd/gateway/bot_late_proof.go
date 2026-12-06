@@ -23,8 +23,11 @@ import (
 // leg's window, asking GET /api/me/bot/orders/{id}/late-cashout?leg=n before it starts and right before the press:
 //   - `cashed_out_late`: cashed out (its amount comes as the leg's result, POST /api/me/bot/results): the order becomes
 //     cashed_out and checked, its open attention alerts resolved, a "Cashed out" alert raised;
-//   - `cashout_open`: none taken (none offered in time, a bookmaker without a cashout, not confirmed): the reason gets
-//     the agent's, a "Bet left open" alert is raised.
+//   - `cashout_open`: none taken (none offered in time, a bookmaker without a cashout, the pause): the reason gets the
+//     agent's, a "Bet left open" alert is raised;
+//   - `cashout_unknown`: the cashout was pressed and not confirmed (or failed after the press): the bet may be cashed out
+//     or still open. The reason gets the agent's, a "Cashout outcome unknown" alert is raised; the order stays
+//     outcome_unknown.
 // Never for a dry run or a prematch order, never while the user's Dry run is on, never once the owner checked the order
 // or set a leg by hand (the "One leg placed" alert says so: hintLateCashout). The bots' pause is left on.
 
@@ -32,6 +35,8 @@ const (
 	eventNotPlacedLate = "not_placed_late"
 	eventCashedOutLate = "cashed_out_late"
 	eventCashoutOpen   = "cashout_open"
+	// eventCashoutUnknown: the standalone cashout was pressed and not confirmed.
+	eventCashoutUnknown = "cashout_unknown"
 	// reasonNotPlacedLate prefixes the reason of an order whose unconfirmed leg was proven not placed.
 	reasonNotPlacedLate = "Not placed late"
 	// lateProofProto is the agent protocol that posts the late proof and the standalone cashout's events.
@@ -253,8 +258,12 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 		b.alertOrderEndLocked(o, "cashed_out", o.reason, false, fx) // the "Cashed out" info alert
 		b.sendRoutineLocked(userID, row.CodeID)                     // checked: the agent clears the windows' needs-check flag
 	} else if b.alerts != nil {
+		title := titleBetLeftOpen
+		if in.Event == eventCashoutUnknown {
+			title = titleCashoutUnknown
+		}
 		b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: row.CodeID, OrderID: row.ID,
-			Title: titleBetLeftOpen, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), capLate(in.Reason))}, nil, fx)
+			Title: title, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), capLate(in.Reason))}, nil, fx)
 	}
 	b.release(fx)
 	if in.Event == eventCashedOutLate {
@@ -273,7 +282,7 @@ func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, 
 		return nil, nil // posted again
 	case why != "":
 		return nil, errUnknownOrder
-	case in.Event == eventCashoutOpen && part != "" && strings.HasSuffix(row.Reason, " · "+part):
+	case (in.Event == eventCashoutOpen || in.Event == eventCashoutUnknown) && part != "" && strings.HasSuffix(row.Reason, " · "+part):
 		return nil, nil // posted again
 	}
 	state := "outcome_unknown"
