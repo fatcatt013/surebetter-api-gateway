@@ -347,3 +347,37 @@ func TestBotSettings_OddsDrop(t *testing.T) {
 	}
 	expectNoMessage(t, app, "app after puts that changed nothing")
 }
+
+// The pause's id (protocol 13): a re-sent pause (a socket's first status while paused) carries the id the agent got
+// with the pause itself, so the agent never takes it as a new one (it would stop a standalone cashout); a pause after a
+// resume carries a new id.
+func TestBotSettings_PauseIDSameWhenResent(t *testing.T) {
+	srv, svc, _ := newBotServer(t)
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	code := newCode(t, srv, token, "bot")
+	app := appSocket(t, srv, token)
+	withBoot := p2Status(bootA, win("tipsport", 1, "idle"), win("betano", 1, "idle"))
+	bot := startAgentWith(t, srv, code, withBoot, app)
+	if s, b := putSettings(t, srv, token, `{"paused":true}`); s != 200 {
+		t.Fatalf("pause: %d %s", s, b)
+	}
+	first := readJSON(t, bot)
+	id, _ := first["id"].(string)
+	if first["type"] != "pause" || len(id) != 16 {
+		t.Fatalf("agent got %v, want pause with an id", first)
+	}
+	bot.Close(websocket.StatusNormalClosure, "")
+	bot = startAgentWith(t, srv, code, withBoot, app)
+	if m := readJSON(t, bot); m["type"] != "pause" || m["id"] != id {
+		t.Fatalf("re-sent pause %v, want id %s", m, id)
+	}
+	if s, b := putSettings(t, srv, token, `{"paused":false}`); s != 200 {
+		t.Fatalf("resume: %d %s", s, b)
+	}
+	if s, b := putSettings(t, srv, token, `{"paused":true}`); s != 200 {
+		t.Fatalf("pause again: %d %s", s, b)
+	}
+	if m := readJSON(t, bot); m["type"] != "pause" || m["id"] == id || m["id"] == "" {
+		t.Fatalf("a new pause %v, want a new id (not %s)", m, id)
+	}
+}

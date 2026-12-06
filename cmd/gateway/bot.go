@@ -88,6 +88,11 @@ type botHub struct {
 	// user is paused in memory only (the stored row is never overwritten with the defaults); the
 	// next successful read applies it to the real settings and stores them.
 	memPause map[int64]string
+	// pauseIDs holds each paused user's pause id (protocol 13, {"type":"pause","id"}): new at each pause
+	// (pauseLocked), the same when the pause is sent again to a socket's first status, dropped on resume. An agent
+	// stops a standalone cashout only on an id it has not seen (a re-sent pause after a reconnect never ends it).
+	// In memory only: after a gateway restart a re-sent pause gets a new id (the agent then counts it as new).
+	pauseIDs map[int64]string
 	commands map[string]*pendingCommand // window command id → the app request waiting for the agent's answer
 	// limits caches each agent's limit index by code id (loadLimitIndex before b.mu is taken; a PUT
 	// replaces it under limitMu, which keeps the stored and the cached index the same).
@@ -132,7 +137,7 @@ type botHub struct {
 
 func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 	return &botHub{reg: reg, acc: acc, now: time.Now, agents: map[int64]map[int64]*botPresence{}, orders: map[string]*botOrder{},
-		settings: map[int64]accounts.BotSettings{}, memPause: map[int64]string{}, commands: map[string]*pendingCommand{},
+		settings: map[int64]accounts.BotSettings{}, memPause: map[int64]string{}, pauseIDs: map[int64]string{}, commands: map[string]*pendingCommand{},
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
 		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},

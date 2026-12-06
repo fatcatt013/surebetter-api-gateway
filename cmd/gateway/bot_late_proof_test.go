@@ -10,9 +10,12 @@ import (
 	"github.com/surebetter/api-gateway/internal/accounts"
 )
 
-// proto12Status is tipBetIdle from a protocol-12 agent (posted after the order ended: from protocol 7 on, an agent's
-// windows need a balance to take an order).
-var proto12Status = strings.Replace(tipBetIdle, `"proto":2`, `"proto":12`, 1)
+// proto13Status is tipBetIdle from a protocol-13 agent (posted after the order ended: from protocol 7 on, an agent's
+// windows need a balance to take an order); proto12Status from the first protocol-12 build (bot a6d7d2c), never armed.
+var (
+	proto13Status = strings.Replace(tipBetIdle, `"proto":2`, `"proto":13`, 1)
+	proto12Status = strings.Replace(tipBetIdle, `"proto":2`, `"proto":12`, 1)
+)
 
 // lateRig: a live agent with one order that ended outcome_unknown with both legs reported placed (the incident of
 // 2026-12-06, order c55ebaf6: Tipsport confirmed, Betano here the leg pressed and not confirmed).
@@ -53,9 +56,14 @@ func (r *lateRig) unknown(arb string, prematch bool) string {
 	return id
 }
 
-func (r *lateRig) proto12() {
+func (r *lateRig) proto13() {
 	r.t.Helper()
-	if s, b := postStatus(r.t, r.srv, r.code, proto12Status); s != 204 {
+	r.status(proto13Status)
+}
+
+func (r *lateRig) status(body string) {
+	r.t.Helper()
+	if s, b := postStatus(r.t, r.srv, r.code, body); s != 204 {
 		r.t.Fatalf("status: %d %s", s, b)
 	}
 }
@@ -80,11 +88,11 @@ func TestBot_NotPlacedLate(t *testing.T) {
 	id := r.unknown("arb-c55e", false)
 	r.clk.advance(7 * time.Minute)
 
-	// An agent older than protocol 12 never posts it: refused (400, the agent drops it).
+	// An agent older than protocol 13 never posts it: refused (400, the agent drops it).
 	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 400 || !strings.Contains(b, "bad_event") {
 		t.Fatalf("a protocol-2 agent: %d %s", s, b)
 	}
-	r.proto12()
+	r.proto13()
 	both := `[{"bookmaker":"tipsport","stake":1000,"odds":2.05,"placed":true},{"bookmaker":"betano","stake":1030,"odds":2,"placed":true}]`
 	none := `[{"bookmaker":"tipsport","stake":1000,"odds":2.05,"placed":false},{"bookmaker":"betano","stake":1030,"odds":2,"placed":false}]`
 	for name, legs := range map[string]string{"both placed": both, "none placed": none} {
@@ -197,7 +205,7 @@ func TestBot_NotPlacedLateNeverOverridesTheOwner(t *testing.T) {
 	manual := r.unknown("arb-manual", false)
 	later := r.unknown("arb-later", false)
 	open := r.unknown("arb-open", false)
-	r.proto12()
+	r.proto13()
 	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(prematch, notPlacedLegs)); s != 400 {
 		t.Fatalf("a prematch order: %d %s", s, b)
 	}
@@ -282,13 +290,13 @@ func TestBotAlerts_NotPlacedLate(t *testing.T) {
 		return id
 	}
 	id := end("arb-1")
-	id2 := end("arb-2") // both sent before the protocol-12 status (from protocol 7 on a window needs its balance)
+	id2 := end("arb-2") // both sent before the protocol-13 status (from protocol 7 on a window needs its balance)
 	r.alerts()
-	// Older than protocol 12: refused.
+	// Older than protocol 13: refused.
 	if err := r.b.notPlacedLate(r.uid, r.code.ID, botEventIn{OrderID: id, Event: eventNotPlacedLate, Legs: one}); err != errOldAgent {
 		t.Fatalf("a protocol-2 agent: %v", err)
 	}
-	if !r.b.setStatus(r.uid, r.code.ID, statusOf(botStatusIn{Proto: 12, Windows: []botWindow{alertWin("tipsport", 1, "idle", "bot", ""), alertWin("betano", 1, "idle", "bot", "")}})) {
+	if !r.b.setStatus(r.uid, r.code.ID, statusOf(botStatusIn{Proto: 13, Windows: []botWindow{alertWin("tipsport", 1, "idle", "bot", ""), alertWin("betano", 1, "idle", "bot", "")}})) {
 		t.Fatal("status")
 	}
 	appMessages(r.app)
@@ -391,5 +399,39 @@ func appMessages(app *Client) ([]botEventMsg, []botAlert, int) {
 		default:
 			return events, alerts, bot
 		}
+	}
+}
+
+// TestBot_LateProof_Proto12Refused: the first protocol-12 build (bot a6d7d2c, holes in its proof) reports the same
+// protocol as later 12s: the gateway takes the late proof, the standalone cashout's ends and the late-cashout check only
+// from protocol 13, so deploying the gateway can never arm it.
+func TestBot_LateProof_Proto12Refused(t *testing.T) {
+	r := newLateRig(t)
+	id := r.unknown("arb-p12", false)
+	r.clk.advance(7 * time.Minute)
+	r.status(proto12Status)
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 400 || !strings.Contains(b, "bad_event") {
+		t.Fatalf("not_placed_late from protocol 12: %d %s", s, b)
+	}
+	for _, ev := range []string{eventCashedOutLate, eventCashoutOpen, eventCashoutUnknown} {
+		if s, b := postEvent(t, r.srv, r.code, `{"order_id":"`+id+`","event":"`+ev+`","bookmaker":"tipsport","reason":"x"}`); s != 400 {
+			t.Fatalf("%s from protocol 12: %d %s", ev, s, b)
+		}
+	}
+	if s, v := r.lateCashout(id, "0"); s != 200 || v.OK {
+		t.Fatalf("late cashout from protocol 12: %d %+v", s, v)
+	}
+	// The same agent at protocol 13: the proof is taken and the cashout allowed.
+	r.proto13()
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 204 {
+		t.Fatalf("not_placed_late from protocol 13: %d %s", s, b)
+	}
+	if s, v := r.lateCashout(id, "0"); s != 200 || !v.OK {
+		t.Fatalf("late cashout from protocol 13: %d %+v", s, v)
+	}
+	// Back to protocol 12 (the old build restarted): the check refuses again, before the press.
+	r.status(proto12Status)
+	if _, v := r.lateCashout(id, "0"); v.OK || v.Why != "the agent is older than protocol 13" {
+		t.Fatalf("late cashout after a downgrade: %+v", v)
 	}
 }

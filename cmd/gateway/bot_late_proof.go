@@ -14,7 +14,7 @@ import (
 )
 
 // The late proof that a leg was NOT placed (protocol 12, bot: src/bankroll/late.ts; owner 2026-12-06 after order
-// c55ebaf6). A live order that ended outcome_unknown because one leg saw no confirmation, every other leg confirmed:
+// c55ebaf6; taken only from protocol 13, lateProofProto). A live order that ended outcome_unknown because one leg saw no confirmation, every other leg confirmed:
 // the agent reads that leg's window history three times over 6 min (each read with its list, logged in, reaching past
 // the press, nothing listed that could be the leg) and posts `not_placed_late` with the final legs (that leg placed
 // false). The order stays outcome_unknown (the other bet stands alone: the bankroll's one-sided pending), its reason
@@ -39,8 +39,12 @@ const (
 	eventCashoutUnknown = "cashout_unknown"
 	// reasonNotPlacedLate prefixes the reason of an order whose unconfirmed leg was proven not placed.
 	reasonNotPlacedLate = "Not placed late"
-	// lateProofProto is the agent protocol that posts the late proof and the standalone cashout's events.
-	lateProofProto = 12
+	// lateProofProto is the lowest agent protocol whose late proof and standalone cashout the gateway takes
+	// (not_placed_late, cashed_out_late, cashout_open, cashout_unknown, the late-cashout check). 13, not 12: the first
+	// protocol-12 build (bot a6d7d2c) has known holes in its proof (combination rows dropped, a 2-min upper bound, the
+	// history's order assumed) and reports the same protocol and version as later 12s, so a gateway taking 12 could arm
+	// it. Protocol 13 is the hardened proof (owner review 2026-12-06).
+	lateProofProto = 13
 	// lateReasonMax caps the agent's part of a late reason (characters).
 	lateReasonMax = 300
 )
@@ -94,14 +98,14 @@ func (b *botHub) manualLegLocked(userID int64, orderID string, n int) (bool, err
 	return false, nil
 }
 
-// lateProofAgentLocked: codeID's agent speaks protocol 12 or later. b.mu must be held.
+// lateProofAgentLocked: codeID's agent speaks lateProofProto or later. b.mu must be held.
 func (b *botHub) lateProofAgentLocked(userID, codeID int64) bool {
 	p := b.presenceLocked(userID, codeID)
 	return p != nil && p.proto >= lateProofProto
 }
 
 // notPlacedLate applies codeID's not_placed_late for in.OrderID (see the top of the file). nil also when applied before
-// (a repeated post). errOldAgent: the agent is older than protocol 12; errNotLive: a prematch order; errNotOneSided:
+// (a repeated post). errOldAgent: the agent is older than lateProofProto (13); errNotLive: a prematch order; errNotOneSided:
 // the legs do not leave exactly one played leg not placed; errUnknownOrder: unknown, another user's or agent's, still
 // running, a dry run, not outcome_unknown, checked, or a leg set by hand.
 func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
@@ -301,9 +305,9 @@ func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, 
 	return o, nil
 }
 
-// handleLateProofEvent is POST /api/me/bot/events with event not_placed_late, cashed_out_late or cashout_open (protocol
-// 12): 204 when applied (or applied before); 400 bad_event for a malformed body, legs that do not leave exactly one leg
-// not placed, a prematch order, or an agent older than protocol 12; 404 unknown_order; 500 when the write failed (the
+// handleLateProofEvent is POST /api/me/bot/events with event not_placed_late, cashed_out_late, cashout_open or
+// cashout_unknown (protocol 13): 204 when applied (or applied before); 400 bad_event for a malformed body, legs that do
+// not leave exactly one leg not placed, a prematch order, or an agent older than protocol 13 (lateProofProto); 404 unknown_order; 500 when the write failed (the
 // agent posts it again). The agent drops the event on 400 and 404.
 func (b *botHub) handleLateProofEvent(w http.ResponseWriter, r *http.Request, in botEventIn) {
 	if strings.TrimSpace(in.OrderID) == "" || runeLen(in.Bookmaker) > 40 ||
@@ -337,9 +341,10 @@ type lateCashoutView struct {
 	Why string `json:"why,omitempty"`
 }
 
-// lateCashoutCheck says whether codeID's agent may cash out leg n of userID's order now: the order proven one-sided
-// (not_placed_late applied), not checked, leg n's ledger row open and never set by hand, every other leg's not_placed
-// by the agent. errUnknownOrder: no such order of that agent, or a dry run.
+// lateCashoutCheck says whether codeID's agent may cash out leg n of userID's order now: the agent speaks protocol 13
+// (lateProofProto) or later, the order proven one-sided (not_placed_late applied), not checked, leg n's ledger row open
+// and never set by hand, every other leg's not_placed by the agent. errUnknownOrder: no such order of that agent, or a
+// dry run.
 func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (lateCashoutView, error) {
 	// The user's Dry run (the app's switch, as for every order): nothing is cashed out while it is on. b.mu before b.dbMu.
 	if err := b.loadSettings(userID); err != nil {
@@ -347,12 +352,17 @@ func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (
 	}
 	b.mu.Lock()
 	dry := b.settingsLocked(userID).DryRun
+	newEnough := b.lateProofAgentLocked(userID, codeID)
 	b.mu.Unlock()
 	b.dbMu.Lock()
 	defer b.dbMu.Unlock()
 	row, why, err := b.lateCashoutRowLocked(userID, codeID, orderID)
 	if err != nil || why != "" {
 		return lateCashoutView{Why: why}, err
+	}
+	if !newEnough {
+		// An older agent (the first protocol-12 build's proof has holes) never cashes out on its own.
+		return lateCashoutView{Why: "the agent is older than protocol " + strconv.Itoa(lateProofProto)}, nil
 	}
 	if dry {
 		return lateCashoutView{Why: "the bots are in dry run"}, nil
@@ -388,8 +398,9 @@ func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (
 	return lateCashoutView{OK: true}, nil
 }
 
-// handleLateCashout is GET /api/me/bot/orders/{id}/late-cashout?leg=n (bot code, protocol 12): asked by the agent before
-// the standalone cashout starts and right before its press. 200 {"ok": true} or {"ok": false, "why": "…"}; 404
+// handleLateCashout is GET /api/me/bot/orders/{id}/late-cashout?leg=n (bot code, protocol 13): asked by the agent before
+// the standalone cashout starts and right before its press. 200 {"ok": true} or {"ok": false, "why": "…"} (also "the
+// agent is older than protocol 13" for an older or offline agent, after the order checks); 404
 // unknown_order (not this agent's order, a dry run, a bad leg).
 func (b *botHub) handleLateCashout(w http.ResponseWriter, r *http.Request) {
 	p := principalOf(r)

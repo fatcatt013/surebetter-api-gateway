@@ -994,13 +994,32 @@ func (b *botHub) endLocked(o *botOrder, state, reason string, relay bool, fx *ef
 	b.autoOrderEndedLocked(o, state, fx)
 }
 
-var pauseMsg = []byte(`{"type":"pause"}`)
+// pauseMsgOf is the {"type":"pause","id"} message (the id: botHub.pauseIDs).
+func pauseMsgOf(id string) []byte {
+	b, _ := json.Marshal(struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+	}{"pause", id})
+	return b
+}
+
+// pauseIDLocked is userID's current pause id, made when there is none (a pause from before a gateway restart, or
+// memPause). b.mu must be held.
+func (b *botHub) pauseIDLocked(userID int64) string {
+	id := b.pauseIDs[userID]
+	if id == "" {
+		id = newOrderID()
+		b.pauseIDs[userID] = id
+	}
+	return id
+}
 
 // pauseLocked pauses userID with reason: the setting is saved, every waiting order ends stopped ·
 // "Paused", and each protocol-2 agent socket gets {"type":"pause"} (the agent stops the pairs that
 // have not committed). New orders are refused while paused. Settings that could not be read are
 // not overwritten: the pause is kept in memory (memPause) until they can. b.mu must be held.
 func (b *botHub) pauseLocked(userID int64, reason string, fx *effects) {
+	b.pauseIDs[userID] = newOrderID() // a new pause: a new id (its re-sends keep it)
 	if st, ok := b.settings[userID]; ok {
 		st.Paused, st.PausedReason = true, reason
 		b.saveSettingsLocked(userID, st, fx)
@@ -1013,18 +1032,18 @@ func (b *botHub) pauseLocked(userID int64, reason string, fx *effects) {
 	}
 	for codeID, p := range b.agents[userID] {
 		if p.proto >= botProto {
-			sendPauseLocked(userID, codeID, p)
+			sendPauseLocked(userID, codeID, p, b.pauseIDs[userID])
 		}
 	}
 	fx.notify(userID)
 	log.Warn().Int64("user", userID).Str("reason", reason).Msg("bots paused")
 }
 
-// sendPauseLocked sends {"type":"pause"} to the agent's socket; a socket that does not take it
+// sendPauseLocked sends {"type":"pause","id"} to the agent's socket; a socket that does not take it
 // (send buffer full) is logged. An agent that misses it still gets it with its next socket's first
-// protocol-2 status (setStatus). b.mu must be held.
-func sendPauseLocked(userID, codeID int64, p *botPresence) {
-	if !p.client.trySend(pauseMsg) {
+// protocol-2 status (setStatus), with the same id. b.mu must be held.
+func sendPauseLocked(userID, codeID int64, p *botPresence, id string) {
+	if !p.client.trySend(pauseMsgOf(id)) {
 		log.Warn().Int64("user", userID).Int64("code", codeID).Msg("bot pause not sent: socket does not take it")
 	}
 }

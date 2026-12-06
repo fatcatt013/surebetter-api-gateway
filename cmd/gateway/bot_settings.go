@@ -170,6 +170,7 @@ func (b *botHub) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	pausing := in.Paused != nil && *in.Paused && !old.Paused
 	if in.Paused != nil && !*in.Paused {
 		st.Paused, st.PausedReason = false, ""
+		delete(b.pauseIDs, userID) // resumed: the next pause is a new one
 	}
 	fx := &effects{}
 	if st != old || pausing {

@@ -204,7 +204,7 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 	// While the user is paused, a socket's first protocol-2 status gets {"type":"pause"}: the agent may
 	// have been disconnected when the pause was sent, with pairs still before their barrier.
 	if p.proto < botProto && st.proto >= botProto && b.settingsLocked(userID).Paused {
-		sendPauseLocked(userID, codeID, p)
+		sendPauseLocked(userID, codeID, p, b.pauseIDLocked(userID)) // the same pause: the same id
 	}
 	// A socket's first protocol-11 status gets its verbose switch ({"type":"verbose","until"}, 0 when off).
 	if p.proto < verboseProto && st.proto >= verboseProto {
