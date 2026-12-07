@@ -530,3 +530,39 @@ func TestStakeAllocation_EvFieldsRelayed(t *testing.T) {
 		t.Fatalf("absent ev fields must stay absent: %s", out)
 	}
 }
+
+// score / score_check (live match stats) reach /ws clients on stakes, alternatives and the arb; absent stays absent.
+func TestScoreFieldsRelayed(t *testing.T) {
+	in := `{"event_id":"e","sport":"football","market_type":"MATCH_WINNER","line":0,"profit_pct":1,"detected_at":1,` +
+		`"stakes":[{"bookmaker":"betano","outcome_id":"HOME","decimal_odds":2.1,"stake_pct":50,"match_url":"","odds_updated_at":1,"fair_odds":null,` +
+		`"score":{"home":1,"away":0,"period":2,"clock_s":600,"read_at":5},` +
+		`"alternatives":[{"bookmaker":"fortuna","decimal_odds":2.2,"label":"h","market_name":"m","match_url":"","odds_updated_at":1,"fair_odds":null,"score":{"home":1,"away":1,"read_at":6}}]}],` +
+		`"score_check":{"disagree":true,"since":7,"provisional":true}}`
+	var o ArbOpportunity
+	if err := json.Unmarshal([]byte(in), &o); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(o)
+	var back map[string]any
+	_ = json.Unmarshal(out, &back)
+	leg := back["stakes"].([]any)[0].(map[string]any)
+	sc := leg["score"].(map[string]any)
+	alt := leg["alternatives"].([]any)[0].(map[string]any)["score"].(map[string]any)
+	chk := back["score_check"].(map[string]any)
+	if sc["home"] != 1.0 || sc["period"] != 2.0 || sc["clock_s"] != 600.0 || sc["read_at"] != 5.0 ||
+		alt["home"] != 1.0 || alt["away"] != 1.0 || alt["read_at"] != 6.0 ||
+		chk["disagree"] != true || chk["since"] != 7.0 || chk["provisional"] != true {
+		t.Fatalf("score fields lost: %s", out)
+	}
+	if _, ok := alt["period"]; ok {
+		t.Fatalf("absent period must stay absent: %s", out)
+	}
+	out, _ = json.Marshal(StakeAllocation{Bookmaker: "x"})
+	if strings.Contains(string(out), `"score"`) {
+		t.Fatalf("absent score must stay absent: %s", out)
+	}
+	out, _ = json.Marshal(ArbOpportunity{EventID: "e"})
+	if strings.Contains(string(out), `"score_check"`) {
+		t.Fatalf("absent score_check must stay absent: %s", out)
+	}
+}

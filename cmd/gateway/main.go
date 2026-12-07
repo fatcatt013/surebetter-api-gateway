@@ -24,6 +24,7 @@ import (
 	"nhooyr.io/websocket/wsjson"
 
 	"github.com/surebetter/api-gateway/internal/accounts"
+	"github.com/surebetter/api-gateway/internal/arbfilter"
 	"github.com/surebetter/api-gateway/internal/telegram"
 )
 
@@ -157,6 +158,8 @@ type ArbOpportunity struct {
 	MatchState      string `json:"match_state,omitempty"`
 	MatchStateText  string `json:"match_state_text,omitempty"`
 	MatchStateSince int64  `json:"match_state_since,omitempty"`
+	// ScoreCheck: do the legs' books agree on the score (only with >= 2 legs carrying a score). Omitted when absent.
+	ScoreCheck *ScoreCheck `json:"score_check,omitempty"`
 }
 
 // oppStateKey returns the composite state key, mirroring the arb-engine's storage
@@ -198,6 +201,9 @@ type StakeAllocation struct {
 	// fair_odds above keeps its >= 2 books meaning for the bots. Omitted when absent.
 	EvFairOdds *float64 `json:"ev_fair_odds,omitempty"`
 	EvBooks    *int     `json:"ev_books,omitempty"`
+	// Score is this book's score for the leg, oriented to the arb's name_home/name_away (the engine's
+	// match-stats read, clock extrapolated). Omitted when absent. Information only.
+	Score *LegScore `json:"score,omitempty"`
 	// Alternatives are the other bookmakers' current prices for this outcome, best first
 	// (never this leg's bookmaker, never ARB_EXCLUDED_BOOKS). Relayed verbatim — omitted when
 	// empty, as the engine sends it — so the app can re-pick each outcome among the books its
@@ -213,20 +219,32 @@ type StakeAllocation struct {
 // AltQuote mirrors the arb-engine's AltQuote: another bookmaker's price for a stake's outcome.
 // Every field means what the StakeAllocation field of the same name means, for that bookmaker.
 type AltQuote struct {
-	Bookmaker       string   `json:"bookmaker"`
-	DecimalOdds     float64  `json:"decimal_odds"`
-	Label           string   `json:"label"`
-	MarketName      string   `json:"market_name"`
-	MatchURL        string   `json:"match_url"`
-	OddsUpdatedAt   int64    `json:"odds_updated_at"`
-	SourceID        string   `json:"source_id,omitempty"`
-	SourceMarketRef string   `json:"source_market_ref,omitempty"`
-	FairOdds        *float64 `json:"fair_odds"`
-	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
-	EvBooks         *int     `json:"ev_books,omitempty"`
-	MatchState      string   `json:"match_state,omitempty"`
-	MatchStateText  string   `json:"match_state_text,omitempty"`
-	MatchStateSince int64    `json:"match_state_since,omitempty"`
+	Bookmaker       string    `json:"bookmaker"`
+	DecimalOdds     float64   `json:"decimal_odds"`
+	Label           string    `json:"label"`
+	MarketName      string    `json:"market_name"`
+	MatchURL        string    `json:"match_url"`
+	OddsUpdatedAt   int64     `json:"odds_updated_at"`
+	SourceID        string    `json:"source_id,omitempty"`
+	SourceMarketRef string    `json:"source_market_ref,omitempty"`
+	FairOdds        *float64  `json:"fair_odds"`
+	EvFairOdds      *float64  `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int      `json:"ev_books,omitempty"`
+	MatchState      string    `json:"match_state,omitempty"`
+	MatchStateText  string    `json:"match_state_text,omitempty"`
+	MatchStateSince int64     `json:"match_state_since,omitempty"`
+	Score           *LegScore `json:"score,omitempty"`
+}
+
+// LegScore mirrors the arb-engine's LegScore (the same type as arbfilter's, so a score copies across unchanged).
+type LegScore = arbfilter.LegScore
+
+// ScoreCheck mirrors the arb-engine's ScoreCheck (provisional thresholds, display only): whether the
+// legs' books disagree on the score; since (ms) is when the disagreeing reads stood side by side.
+type ScoreCheck struct {
+	Disagree    bool   `json:"disagree"`
+	Since       *int64 `json:"since,omitempty"`
+	Provisional bool   `json:"provisional"`
 }
 
 // ── ValueBet (mirrors the arb-engine's value.rs ValueBet) ──────────────────

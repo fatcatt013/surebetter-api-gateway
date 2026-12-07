@@ -216,3 +216,23 @@ func TestComputeStakes_SharedVectors(t *testing.T) {
 }
 
 func iptr(n int) *int { return &n }
+
+// A re-picked leg taken from an alternative keeps that book's score; the leg's own score goes with a kept stake.
+func TestRepick_CarriesTheAlternativesScore(t *testing.T) {
+	a := Arb{ProfitPct: 1, Stakes: []Stake{
+		{Bookmaker: "tipsport", OutcomeID: "OVER", Label: "Over", DecimalOdds: 2.1, StakePct: 48, Score: &LegScore{Home: 1, Away: 0, ReadAt: 1}},
+		{Bookmaker: "kingsbet", OutcomeID: "UNDER", Label: "Under K", DecimalOdds: 2.2, StakePct: 52, Score: &LegScore{Home: 0, Away: 0, ReadAt: 2},
+			Alternatives: []Quote{{Bookmaker: "fortuna", Label: "Under F", DecimalOdds: 2.25, Score: &LegScore{Home: 2, Away: 0, Period: iptr(3), ReadAt: 9}}}},
+	}}
+	r, ok := ForBookList(a, []string{"tipsport", "fortuna"})
+	if !ok {
+		t.Fatal("re-pick failed")
+	}
+	u := r.Stakes[1]
+	if u.Bookmaker != "fortuna" || u.Score == nil || u.Score.Home != 2 || u.Score.Period == nil || *u.Score.Period != 3 || u.Score.ReadAt != 9 {
+		t.Fatalf("re-picked leg score = %+v", u.Score)
+	}
+	if o := r.Stakes[0]; o.Score == nil || o.Score.Home != 1 || o.Score.ReadAt != 1 {
+		t.Fatalf("kept leg score = %+v", o.Score)
+	}
+}

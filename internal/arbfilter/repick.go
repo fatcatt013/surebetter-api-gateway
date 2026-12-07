@@ -28,7 +28,7 @@ func Repick(a Arb, books []string) (Arb, bool) {
 			}
 			best = Stake{Bookmaker: q.Bookmaker, OutcomeID: s.OutcomeID, Label: q.Label, DecimalOdds: q.DecimalOdds,
 				MatchURL: q.MatchURL, MarketName: q.MarketName, SourceID: q.SourceID, SourceMarketRef: q.SourceMarketRef, FairOdds: q.FairOdds, EvFairOdds: q.EvFairOdds, EvBooks: q.EvBooks,
-				MatchState: q.MatchState, MatchStateText: q.MatchStateText, MatchStateSince: q.MatchStateSince}
+				MatchState: q.MatchState, MatchStateText: q.MatchStateText, MatchStateSince: q.MatchStateSince, Score: q.Score}
 			found = true
 		}
 		if !found {

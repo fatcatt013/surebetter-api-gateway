@@ -44,11 +44,12 @@ type Stake struct {
 	// SourceID, SourceMarketRef and FairOdds are what a bot order needs of the leg (the
 	// bookmaker's selection id, its market container id, the consensus fair odds; nil = none).
 	// The Telegram path leaves them empty.
-	SourceID        string   `json:"source_id,omitempty"`
-	SourceMarketRef string   `json:"source_market_ref,omitempty"`
-	FairOdds        *float64 `json:"fair_odds,omitempty"`
-	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
-	EvBooks         *int     `json:"ev_books,omitempty"`
+	SourceID        string    `json:"source_id,omitempty"`
+	SourceMarketRef string    `json:"source_market_ref,omitempty"`
+	FairOdds        *float64  `json:"fair_odds,omitempty"`
+	EvFairOdds      *float64  `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int      `json:"ev_books,omitempty"`
+	Score           *LegScore `json:"score,omitempty"`
 	// Alternatives: the other bookmakers' prices for this outcome, best first (the engine's
 	// stakes[].alternatives). Read only by Repick; a re-picked arb carries none.
 	Alternatives []Quote `json:"alternatives,omitempty"`
@@ -60,19 +61,30 @@ type Stake struct {
 
 // Quote is another bookmaker's price for a stake's outcome; the fields mean what Stake's do.
 type Quote struct {
-	Bookmaker       string   `json:"bookmaker"`
-	Label           string   `json:"label"`
-	DecimalOdds     float64  `json:"decimal_odds"`
-	MatchURL        string   `json:"match_url"`
-	MarketName      string   `json:"market_name"`
-	SourceID        string   `json:"source_id,omitempty"`
-	SourceMarketRef string   `json:"source_market_ref,omitempty"`
-	FairOdds        *float64 `json:"fair_odds,omitempty"`
-	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
-	EvBooks         *int     `json:"ev_books,omitempty"`
-	MatchState      string   `json:"match_state,omitempty"`
-	MatchStateText  string   `json:"match_state_text,omitempty"`
-	MatchStateSince int64    `json:"match_state_since,omitempty"`
+	Bookmaker       string    `json:"bookmaker"`
+	Label           string    `json:"label"`
+	DecimalOdds     float64   `json:"decimal_odds"`
+	MatchURL        string    `json:"match_url"`
+	MarketName      string    `json:"market_name"`
+	SourceID        string    `json:"source_id,omitempty"`
+	SourceMarketRef string    `json:"source_market_ref,omitempty"`
+	FairOdds        *float64  `json:"fair_odds,omitempty"`
+	EvFairOdds      *float64  `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int      `json:"ev_books,omitempty"`
+	MatchState      string    `json:"match_state,omitempty"`
+	MatchStateText  string    `json:"match_state_text,omitempty"`
+	MatchStateSince int64     `json:"match_state_since,omitempty"`
+	Score           *LegScore `json:"score,omitempty"`
+}
+
+// LegScore is the arb engine's LegScore: a book's score for a leg, oriented to the arb's name_home/name_away
+// (period and clock_s omitted when unknown; read_at the ms epoch of the read). The gateway's LegScore is this type.
+type LegScore struct {
+	Home   int   `json:"home"`
+	Away   int   `json:"away"`
+	Period *int  `json:"period,omitempty"`
+	ClockS *int  `json:"clock_s,omitempty"`
+	ReadAt int64 `json:"read_at"`
 }
 
 // FirstSeen is the ms epoch the arb was first detected (first_detected_at, else detected_at, else 0).
