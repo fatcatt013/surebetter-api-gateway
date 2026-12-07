@@ -250,6 +250,8 @@ type botOrder struct {
 	// source is "app" or "auto" (bot_orders.source); eventID its match (bot_orders.event_id, "" = unknown).
 	source  string
 	eventID string
+	// score: the arb's score snapshot when the order was created (bot_orders.score_json; "" = none). Never sent to the agent.
+	score string
 	// forceDry: an auto order in auto mode Dry run goes dry whatever the controller's mode (effectiveDryRun).
 	forceDry  bool
 	stuckSeen bool // its first stuck flow was seen (the auto pause trigger, dry runs too)
@@ -584,6 +586,7 @@ func (b *botHub) submitLocked(userID int64, in botOrderIn, fx *effects) (submitt
 	o := &botOrder{id: newOrderID(), userID: userID, arbKey: in.ArbKey, state: orderWaiting, dryRun: st.DryRun, stake: stake,
 		info: infoOf(in), created: now, dayChecked: dayChecked, source: sourceApp, eventID: orderEventID(in)}
 	o.oddsDrop = oddsDropOf(st, o.info)
+	o.score = b.currentScore(in.ArbKey)
 	for _, l := range in.Legs {
 		l.LimitLevel = nil // set from the chosen agent's limit index when it is sent
 		o.legs = append(o.legs, storedLeg{botLeg: l})
@@ -592,7 +595,7 @@ func (b *botHub) submitLocked(userID int64, in botOrderIn, fx *effects) (submitt
 	if b.acc != nil {
 		row := accounts.BotOrderRow{ID: o.id, UserID: userID, ArbKey: o.arbKey, State: orderWaiting, DryRun: o.dryRun, Stake: stake,
 			InfoJSON: mustJSON(o.info), LegsJSON: o.legsJSON(), CreatedAt: now.UnixMilli(), OddsDrop: o.oddsDrop, MinProfitPct: o.info.MinProfitPct,
-			Source: o.source, EventID: o.eventID}
+			Source: o.source, EventID: o.eventID, ScoreJSON: o.score}
 		fx.write(func() error { return b.acc.InsertBotOrder(row) })
 	}
 	b.autoTrackLocked(o, orderWaiting)

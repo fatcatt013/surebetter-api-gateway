@@ -634,7 +634,7 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		return skip("limit_leg", "Over the leg limit")
 	}
 	o := &botOrder{id: newOrderID(), userID: userID, arbKey: key, state: orderWaiting, dryRun: dry, stake: stake, info: infoOf(in),
-		created: now, source: sourceAuto, eventID: in.EventID, forceDry: mode == autoDry}
+		created: now, source: sourceAuto, eventID: in.EventID, forceDry: mode == autoDry, score: scoreSnapshot(opp)}
 	o.info.FirstDetectedAt = r.FirstSeen()
 	o.oddsDrop = oddsDropOf(st, o.info)
 	for _, l := range in.Legs {
@@ -684,10 +684,29 @@ func (b *botHub) sendAutoLocked(o *botOrder, st accounts.BotSettings, nowMs int6
 		if b.acc != nil {
 			row := accounts.BotOrderRow{ID: o.id, UserID: o.userID, ArbKey: o.arbKey, CodeID: codeID, State: orderRunning, DryRun: o.dryRun,
 				Stake: o.stake, InfoJSON: mustJSON(o.info), LegsJSON: o.legsJSON(), CreatedAt: nowMs, SentAt: o.sent.UnixMilli(),
-				OddsDrop: o.oddsDrop, MinProfitPct: o.info.MinProfitPct, Source: sourceAuto, EventID: o.eventID}
+				OddsDrop: o.oddsDrop, MinProfitPct: o.info.MinProfitPct, Source: sourceAuto, EventID: o.eventID, ScoreJSON: o.score}
 			fx.write(func() error { return b.acc.InsertBotOrder(row) })
 		}
 		b.sentLocked(o, fx)
 		return true
 	}
+}
+
+// scoreSnapshot is opp's score snapshot now ("" without score data).
+func scoreSnapshot(opp ArbOpportunity) string {
+	return arbfilter.ScoreSnapshot(toTelegramArb(opp), time.Now().UnixMilli())
+}
+
+// currentScore is the score snapshot of the arb the hub holds under the app's arbKey ("" = not found or no score data).
+// Only read for the order's row, never sent to the agent.
+func (b *botHub) currentScore(arbKey string) string {
+	if b.auto.src == nil {
+		return ""
+	}
+	for _, opp := range b.auto.src.Items() {
+		if orderArbKey(opp) == arbKey {
+			return scoreSnapshot(opp)
+		}
+	}
+	return ""
 }

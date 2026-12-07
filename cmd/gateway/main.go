@@ -241,11 +241,7 @@ type LegScore = arbfilter.LegScore
 
 // ScoreCheck mirrors the arb-engine's ScoreCheck (provisional thresholds, display only): whether the
 // legs' books disagree on the score; since (ms) is when the disagreeing reads stood side by side.
-type ScoreCheck struct {
-	Disagree    bool   `json:"disagree"`
-	Since       *int64 `json:"since,omitempty"`
-	Provisional bool   `json:"provisional"`
-}
+type ScoreCheck = arbfilter.ScoreCheck
 
 // ── ValueBet (mirrors the arb-engine's value.rs ValueBet) ──────────────────
 // The gateway only needs the routing fields of a value bet (id = state key,
@@ -952,6 +948,9 @@ func main() {
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)
 	hub.listen(bots.autoObserve)
+	liveLog := newLiveArbLog(acc)
+	hub.listen(liveLog.observe)
+	go liveLog.run(ctx)
 	bots.startAuto(ctx, hub)
 
 	// Start NATS→hub bridge

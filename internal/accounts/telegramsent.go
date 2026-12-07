@@ -36,6 +36,7 @@ type TelegramSentRow struct {
 	TotalStake      int64
 	Payout          int64 // guaranteed return: TotalStake + Profit
 	Profit          int64
+	ScoreJSON       string // the arb as sent with its scores (live-match-stats design); "" = none (NULL)
 	EndedAt         int64
 	EndReason       string // removed, evicted, redetected, absent, unknown; "" = open
 	Legs            []TelegramSentLeg
@@ -56,10 +57,10 @@ func (s *Service) InsertTelegramSent(r TelegramSentRow) (int64, error) {
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`INSERT INTO telegram_sent_arbs (sent_at, user_id, message_id, arb_key, first_detected_at, sport, is_live,
-			market_type, line, profit_pct, shown_profit_pct, currency, total_stake, payout, profit)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			market_type, line, profit_pct, shown_profit_pct, currency, total_stake, payout, profit, score_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.SentAt, nullIfZero(r.UserID), r.MessageID, r.ArbKey, nullIfZero(r.FirstDetectedAt), r.Sport, r.IsLive,
-		r.MarketType, r.Line, r.ProfitPct, r.ShownProfitPct, r.Currency, r.TotalStake, r.Payout, r.Profit)
+		r.MarketType, r.Line, r.ProfitPct, r.ShownProfitPct, r.Currency, r.TotalStake, r.Payout, r.Profit, sql.NullString{String: r.ScoreJSON, Valid: r.ScoreJSON != ""})
 	if err != nil {
 		return 0, err
 	}

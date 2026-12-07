@@ -457,6 +457,32 @@ var migrations = []string{
 	`ALTER TABLE telegram_sent_legs ADD COLUMN fair_odds REAL;`,
 	// 23: the books behind that fair price (ev_books); fair_odds now holds the EV fair odds (>= 1 other book). NULL = unknown.
 	`ALTER TABLE telegram_sent_legs ADD COLUMN fair_books INTEGER;`,
+	// 24: score data for the live-match-stats studies (design phase 4): the arb's snapshot (odds, fair odds, scores,
+	// score_check) as sent to Telegram (NULL = no score data) and when a bot order was created ('' = none), and
+	// live_arb_log: one row per live arb with score data, first/last snapshot, max profit, ms the books disagreed.
+	// Pruned after 120 days.
+	`ALTER TABLE telegram_sent_arbs ADD COLUMN score_json TEXT;
+	ALTER TABLE bot_orders ADD COLUMN score_json TEXT NOT NULL DEFAULT '';
+	CREATE TABLE live_arb_log (
+		id          INTEGER PRIMARY KEY,
+		arb_key     TEXT    NOT NULL,
+		event_id    TEXT    NOT NULL,
+		sport       TEXT    NOT NULL,
+		market_type TEXT    NOT NULL,
+		line        REAL    NOT NULL DEFAULT 0,
+		first_seen  INTEGER NOT NULL,
+		last_seen   INTEGER NOT NULL,
+		ended_at    INTEGER,
+		end_reason  TEXT,
+		first_profit REAL   NOT NULL,
+		max_profit  REAL    NOT NULL,
+		first_json  TEXT    NOT NULL,
+		last_json   TEXT    NOT NULL,
+		disagree_ms INTEGER NOT NULL DEFAULT 0,
+		updates     INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE INDEX live_arb_log_event ON live_arb_log (event_id);
+	CREATE INDEX live_arb_log_first ON live_arb_log (first_seen);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

@@ -31,6 +31,8 @@ type BotOrderRow struct {
 	// (the arb's event_id; "" for orders older than migration 13).
 	Source  string
 	EventID string
+	// ScoreJSON: the arb's snapshot with its scores when the order was created (live-match-stats design); "" = none. Write-only.
+	ScoreJSON string
 }
 
 // BotOrderDayStats sums a user's orders created in one day: all orders, the placed ones, and the
@@ -45,10 +47,10 @@ type BotOrderDayStats struct {
 // InsertBotOrder stores a new order (Agent is ignored).
 func (s *Service) InsertBotOrder(r BotOrderRow) error {
 	_, err := s.db.Exec(`INSERT INTO bot_orders (id, user_id, arb_key, code_id, state, reason, dry_run, stake, info_json, legs_json,
-			flow_json, created_at, sent_at, ended_at, odds_drop, min_profit_pct, source, event_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			flow_json, created_at, sent_at, ended_at, odds_drop, min_profit_pct, source, event_id, score_json)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.UserID, r.ArbKey, r.CodeID, r.State, r.Reason, r.DryRun, r.Stake, r.InfoJSON, r.LegsJSON, r.FlowJSON, r.CreatedAt, r.SentAt, r.EndedAt,
-		r.OddsDrop, r.MinProfitPct, orderSource(r.Source), r.EventID)
+		r.OddsDrop, r.MinProfitPct, orderSource(r.Source), r.EventID, r.ScoreJSON)
 	return err
 }
 

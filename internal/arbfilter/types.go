@@ -30,6 +30,16 @@ type Arb struct {
 	MatchState      string `json:"match_state,omitempty"`
 	MatchStateText  string `json:"match_state_text,omitempty"`
 	MatchStateSince int64  `json:"match_state_since,omitempty"`
+	// ScoreCheck: do the legs' books agree on the score (the engine's score_check); nil = absent. Information only.
+	ScoreCheck *ScoreCheck `json:"score_check,omitempty"`
+}
+
+// ScoreCheck is the arb engine's ScoreCheck (provisional thresholds, display only): whether the legs' books disagree
+// on the score; since (ms) is when the disagreeing reads stood side by side. The gateway's ScoreCheck is this type.
+type ScoreCheck struct {
+	Disagree    bool   `json:"disagree"`
+	Since       *int64 `json:"since,omitempty"`
+	Provisional bool   `json:"provisional"`
 }
 
 // Stake is one leg of an arb.

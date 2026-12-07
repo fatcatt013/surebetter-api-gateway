@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 
 	"github.com/rs/zerolog/log"
+
+	"github.com/surebetter/api-gateway/internal/arbfilter"
 )
 
 // Statistics of the posted arbs: one SentArb per message the bot actually posted (edits add
@@ -32,6 +34,7 @@ type SentArb struct {
 	TotalStake      int64
 	Payout          int64 // guaranteed return: TotalStake + Profit
 	Profit          int64
+	ScoreJSON       string // arbfilter.ScoreSnapshot of the arb as sent; "" = no score data (NULL)
 	Legs            []SentLeg
 }
 
@@ -166,6 +169,6 @@ func sentArb(key string, a Arb, b Bankroll, userID, messageID, sentAt int64) Sen
 		MessageID: messageID, SentAt: sentAt, UserID: userID, ArbKey: key, FirstDetectedAt: a.FirstSeen(),
 		Sport: strings.TrimSuffix(a.Sport, liveSuffix), IsLive: IsLive(a.Sport), MarketType: a.MarketType, Line: a.Line,
 		ProfitPct: a.ProfitPct, ShownProfitPct: plan.ROI, Currency: b.Currency,
-		TotalStake: whole(plan.Total), Payout: whole(plan.Total + plan.Profit), Profit: whole(plan.Profit), Legs: legs,
+		TotalStake: whole(plan.Total), Payout: whole(plan.Total + plan.Profit), Profit: whole(plan.Profit), ScoreJSON: arbfilter.ScoreSnapshot(a, sentAt), Legs: legs,
 	}
 }
