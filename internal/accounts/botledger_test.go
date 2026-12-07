@@ -163,8 +163,8 @@ func TestMigrate_21BankrollPeriods(t *testing.T) {
 	}
 	defer db.Close()
 	var version, n int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 21 || version != len(migrations) {
-		t.Fatalf("user_version = %d (err %v), want 21 = %d", version, err, len(migrations))
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version < 21 || version != len(migrations) {
+		t.Fatalf("user_version = %d (err %v), want ≥ 21 = %d", version, err, len(migrations))
 	}
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'bot_bankroll_periods_user'`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("index: %d (err %v)", n, err)
