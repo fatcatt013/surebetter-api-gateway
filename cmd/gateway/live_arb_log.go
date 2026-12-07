@@ -21,6 +21,9 @@ const (
 	liveLogQueue       = 2048
 	liveLogDisagreeGap = 15 * time.Second // longest gap that counts as disagreeing time between two updates
 	liveLogKeepDays    = 120
+	// liveLogRejoin: an arb re-detected within this long after its removal continues its row (odds jitter
+	// removes and re-detects an arb every few seconds; one row per episode, not per flicker).
+	liveLogRejoin = 60 * time.Second
 )
 
 type liveArbTrack struct {
@@ -28,7 +31,8 @@ type liveArbTrack struct {
 	row       accounts.LiveArbRow // the row as of the last update (ID unused here)
 	lastWrite time.Time
 	lastAt    time.Time
-	disagree  bool // the last snapshot's score_check.disagree
+	disagree  bool      // the last snapshot's score_check.disagree
+	goneAt    time.Time // removed at, the end not yet written (zero = live); finalized by sweep after liveLogRejoin
 }
 
 type liveLogOp struct {
@@ -57,12 +61,9 @@ func (l *liveArbLog) observe(key string, opp ArbOpportunity, removed, evicted bo
 	defer l.mu.Unlock()
 	t := l.tracks[key]
 	if removed || opp.Removed {
-		if t == nil {
-			return
+		if t != nil && t.goneAt.IsZero() {
+			t.goneAt = now
 		}
-		delete(l.tracks, key)
-		t.row.EndedAt, t.row.EndReason = now.UnixMilli(), "removed"
-		l.push(t)
 		return
 	}
 	if !arbfilter.IsLive(opp.Sport) {
@@ -73,6 +74,14 @@ func (l *liveArbLog) observe(key string, opp ArbOpportunity, removed, evicted bo
 		return
 	}
 	snap := arbfilter.ScoreSnapshot(a, now.UnixMilli())
+	if t != nil && !t.goneAt.IsZero() {
+		if now.Sub(t.goneAt) > liveLogRejoin {
+			l.end(key, t)
+			t = nil
+		} else {
+			t.goneAt, t.lastAt = time.Time{}, time.Time{} // the gap is not disagreeing time
+		}
+	}
 	if t == nil {
 		l.nextSeq++
 		t = &liveArbTrack{seq: l.nextSeq, lastWrite: now, row: accounts.LiveArbRow{
@@ -87,6 +96,25 @@ func (l *liveArbLog) observe(key string, opp ArbOpportunity, removed, evicted bo
 	if now.Sub(t.lastWrite) >= liveLogWriteEvery {
 		t.lastWrite = now
 		l.push(t)
+	}
+}
+
+// end writes the row's end (at its removal) and forgets the track. l.mu is held.
+func (l *liveArbLog) end(key string, t *liveArbTrack) {
+	delete(l.tracks, key)
+	t.row.EndedAt, t.row.EndReason = t.goneAt.UnixMilli(), "removed"
+	l.push(t)
+}
+
+// sweep ends the rows removed more than liveLogRejoin ago.
+func (l *liveArbLog) sweep() {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, t := range l.tracks {
+		if !t.goneAt.IsZero() && now.Sub(t.goneAt) > liveLogRejoin {
+			l.end(k, t)
+		}
 	}
 }
 
@@ -123,6 +151,8 @@ func (l *liveArbLog) run(ctx context.Context) {
 	defer prune.Stop()
 	report := time.NewTicker(time.Minute)
 	defer report.Stop()
+	sweep := time.NewTicker(10 * time.Second)
+	defer sweep.Stop()
 	l.prune()
 	for {
 		select {
@@ -130,6 +160,8 @@ func (l *liveArbLog) run(ctx context.Context) {
 			return
 		case op := <-l.ops:
 			l.write(ids, op)
+		case <-sweep.C:
+			l.sweep()
 		case <-prune.C:
 			l.prune()
 		case <-report.C:
