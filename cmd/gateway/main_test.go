@@ -509,3 +509,24 @@ func stateKeys(m map[string]arbEntry) []string {
 	}
 	return keys
 }
+
+// ev_fair_odds / ev_books (the app's EV number) reach /ws clients on stakes and alternatives; absent stays absent.
+func TestStakeAllocation_EvFieldsRelayed(t *testing.T) {
+	in := `{"bookmaker":"betano","outcome_id":"OVER","decimal_odds":2.3,"stake_pct":45.9,"fair_odds":null,"ev_fair_odds":2.1,"ev_books":1,` +
+		`"alternatives":[{"bookmaker":"fortuna","decimal_odds":2.2,"label":"o","market_name":"m","match_url":"","odds_updated_at":1,"fair_odds":null,"ev_fair_odds":2.05,"ev_books":2}]}`
+	var s StakeAllocation
+	if err := json.Unmarshal([]byte(in), &s); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(s)
+	var back map[string]any
+	_ = json.Unmarshal(out, &back)
+	alt := back["alternatives"].([]any)[0].(map[string]any)
+	if back["ev_fair_odds"] != 2.1 || back["ev_books"] != 1.0 || alt["ev_fair_odds"] != 2.05 || alt["ev_books"] != 2.0 {
+		t.Fatalf("ev fields lost: %s", out)
+	}
+	out, _ = json.Marshal(StakeAllocation{Bookmaker: "x"})
+	if strings.Contains(string(out), "ev_") {
+		t.Fatalf("absent ev fields must stay absent: %s", out)
+	}
+}

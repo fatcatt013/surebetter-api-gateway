@@ -455,6 +455,8 @@ var migrations = []string{
 	// 22: the consensus fair odds of each Telegram-sent leg (the arb engine's leave-one-out fair_odds, live-match-stats
 	// design phase 1), for the Betano void analysis; NULL = none known (every row sent before this migration).
 	`ALTER TABLE telegram_sent_legs ADD COLUMN fair_odds REAL;`,
+	// 23: the books behind that fair price (ev_books); fair_odds now holds the EV fair odds (>= 1 other book). NULL = unknown.
+	`ALTER TABLE telegram_sent_legs ADD COLUMN fair_books INTEGER;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

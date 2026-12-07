@@ -54,10 +54,10 @@ func setupTelegram(ctx context.Context, cfg Config, hub *Hub, rdb *redis.Client,
 func toTelegramArb(o ArbOpportunity) telegram.Arb {
 	stakes := make([]telegram.Stake, len(o.Stakes))
 	for i, s := range o.Stakes {
-		stakes[i] = telegram.Stake{Bookmaker: s.Bookmaker, OutcomeID: s.OutcomeID, Label: s.Label, DecimalOdds: s.DecimalOdds, StakePct: s.StakePct, MatchURL: s.MatchURL, MarketName: s.MarketName, FairOdds: s.FairOdds,
+		stakes[i] = telegram.Stake{Bookmaker: s.Bookmaker, OutcomeID: s.OutcomeID, Label: s.Label, DecimalOdds: s.DecimalOdds, StakePct: s.StakePct, MatchURL: s.MatchURL, MarketName: s.MarketName, FairOdds: s.FairOdds, EvFairOdds: s.EvFairOdds, EvBooks: s.EvBooks,
 			MatchState: s.MatchState, MatchStateText: s.MatchStateText, MatchStateSince: s.MatchStateSince}
 		for _, q := range s.Alternatives {
-			stakes[i].Alternatives = append(stakes[i].Alternatives, telegram.Quote{Bookmaker: q.Bookmaker, Label: q.Label, DecimalOdds: q.DecimalOdds, MatchURL: q.MatchURL, MarketName: q.MarketName, FairOdds: q.FairOdds,
+			stakes[i].Alternatives = append(stakes[i].Alternatives, telegram.Quote{Bookmaker: q.Bookmaker, Label: q.Label, DecimalOdds: q.DecimalOdds, MatchURL: q.MatchURL, MarketName: q.MarketName, FairOdds: q.FairOdds, EvFairOdds: q.EvFairOdds, EvBooks: q.EvBooks,
 				MatchState: q.MatchState, MatchStateText: q.MatchStateText, MatchStateSince: q.MatchStateSince})
 		}
 	}
@@ -83,7 +83,7 @@ type telegramStatsSink struct{ acc *accounts.Service }
 func (s telegramStatsSink) InsertSent(a telegram.SentArb) error {
 	legs := make([]accounts.TelegramSentLeg, len(a.Legs))
 	for i, l := range a.Legs {
-		legs[i] = accounts.TelegramSentLeg{Bookmaker: l.Bookmaker, OutcomeID: l.OutcomeID, Odds: l.Odds, Stake: l.Stake, FairOdds: l.FairOdds}
+		legs[i] = accounts.TelegramSentLeg{Bookmaker: l.Bookmaker, OutcomeID: l.OutcomeID, Odds: l.Odds, Stake: l.Stake, FairOdds: l.FairOdds, FairBooks: l.FairBooks}
 	}
 	_, err := s.acc.InsertTelegramSent(accounts.TelegramSentRow{
 		MessageID: a.MessageID, SentAt: a.SentAt, UserID: a.UserID, ArbKey: a.ArbKey, FirstDetectedAt: a.FirstDetectedAt,

@@ -12,7 +12,8 @@ type TelegramSentLeg struct {
 	OutcomeID string
 	Odds      float64
 	Stake     int64
-	FairOdds  *float64 // the leg's consensus fair odds when sent; nil = none (NULL)
+	FairOdds  *float64 // the leg's EV fair odds when sent (ev_fair_odds, >= 1 other book); nil = none (NULL)
+	FairBooks *int     // books behind FairOdds; nil = unknown (NULL)
 }
 
 // TelegramSentRow is one arb message the Telegram bot posted (telegram_sent_arbs + its legs).
@@ -67,8 +68,8 @@ func (s *Service) InsertTelegramSent(r TelegramSentRow) (int64, error) {
 		return 0, err
 	}
 	for i, l := range r.Legs {
-		if _, err := tx.Exec(`INSERT INTO telegram_sent_legs (sent_id, idx, bookmaker, outcome_id, odds, stake, fair_odds) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, i, l.Bookmaker, l.OutcomeID, l.Odds, l.Stake, l.FairOdds); err != nil {
+		if _, err := tx.Exec(`INSERT INTO telegram_sent_legs (sent_id, idx, bookmaker, outcome_id, odds, stake, fair_odds, fair_books) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, i, l.Bookmaker, l.OutcomeID, l.Odds, l.Stake, l.FairOdds, l.FairBooks); err != nil {
 			return 0, err
 		}
 	}

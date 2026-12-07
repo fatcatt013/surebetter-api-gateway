@@ -194,6 +194,10 @@ type StakeAllocation struct {
 	// (the value-bet consensus, leave-one-out); nil = no consensus. Relayed verbatim —
 	// always present, null when unknown — for bots rule 2 ("outlier first").
 	FairOdds *float64 `json:"fair_odds"`
+	// EvFairOdds / EvBooks: the app's EV number (consensus from >= 1 other book, number of books used);
+	// fair_odds above keeps its >= 2 books meaning for the bots. Omitted when absent.
+	EvFairOdds *float64 `json:"ev_fair_odds,omitempty"`
+	EvBooks    *int     `json:"ev_books,omitempty"`
 	// Alternatives are the other bookmakers' current prices for this outcome, best first
 	// (never this leg's bookmaker, never ARB_EXCLUDED_BOOKS). Relayed verbatim — omitted when
 	// empty, as the engine sends it — so the app can re-pick each outcome among the books its
@@ -218,6 +222,8 @@ type AltQuote struct {
 	SourceID        string   `json:"source_id,omitempty"`
 	SourceMarketRef string   `json:"source_market_ref,omitempty"`
 	FairOdds        *float64 `json:"fair_odds"`
+	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int     `json:"ev_books,omitempty"`
 	MatchState      string   `json:"match_state,omitempty"`
 	MatchStateText  string   `json:"match_state_text,omitempty"`
 	MatchStateSince int64    `json:"match_state_since,omitempty"`

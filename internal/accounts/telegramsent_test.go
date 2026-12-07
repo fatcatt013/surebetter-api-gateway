@@ -240,9 +240,9 @@ func TestTelegramSent_ResumeReopensTheRowUnderItsNewMessage(t *testing.T) {
 func TestTelegramSent_LegFairOdds(t *testing.T) {
 	s, _, _ := newTestService(t)
 	r := sentRow(50, 1000)
-	fair := 2.1
+	fair, books := 2.1, 1
 	r.Legs = []TelegramSentLeg{
-		{Bookmaker: "betano", OutcomeID: "HOME", Odds: 2.2, Stake: 100, FairOdds: &fair},
+		{Bookmaker: "betano", OutcomeID: "HOME", Odds: 2.2, Stake: 100, FairOdds: &fair, FairBooks: &books},
 		{Bookmaker: "tipsport", OutcomeID: "AWAY", Odds: 2.0, Stake: 100},
 	}
 	if _, err := s.InsertTelegramSent(r); err != nil {
@@ -252,5 +252,10 @@ func TestTelegramSent_LegFairOdds(t *testing.T) {
 	var null1 int
 	if err := s.db.QueryRow(`SELECT (SELECT fair_odds FROM telegram_sent_legs WHERE idx = 0), (SELECT fair_odds IS NULL FROM telegram_sent_legs WHERE idx = 1)`).Scan(&f0, &null1); err != nil || f0 != 2.1 || null1 != 1 {
 		t.Fatalf("fair odds %v, null %d, err %v", f0, null1, err)
+	}
+	var b0 int
+	var bnull1 int
+	if err := s.db.QueryRow(`SELECT (SELECT fair_books FROM telegram_sent_legs WHERE idx = 0), (SELECT fair_books IS NULL FROM telegram_sent_legs WHERE idx = 1)`).Scan(&b0, &bnull1); err != nil || b0 != 1 || bnull1 != 1 {
+		t.Fatalf("fair books %v, null %d, err %v", b0, bnull1, err)
 	}
 }

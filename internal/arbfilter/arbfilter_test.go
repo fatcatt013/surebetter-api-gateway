@@ -110,7 +110,7 @@ func TestRepick_KeepsTheQuotesSourceIDsAndFairOdds(t *testing.T) {
 	a := Arb{ProfitPct: 1, Stakes: []Stake{
 		{Bookmaker: "tipsport", OutcomeID: "OVER", Label: "Over", DecimalOdds: 2.1, StakePct: 48, MatchURL: "t/m", SourceID: "t-1", SourceMarketRef: "tm", FairOdds: f64(2.0)},
 		{Bookmaker: "kingsbet", OutcomeID: "UNDER", Label: "Under K", DecimalOdds: 2.2, StakePct: 52, MatchURL: "k/m", SourceID: "k-1",
-			Alternatives: []Quote{{Bookmaker: "fortuna", Label: "Under F", DecimalOdds: 2.05, MatchURL: "f/m", MarketName: "Počet", SourceID: "f-9", SourceMarketRef: "fm", FairOdds: f64(1.98)}}},
+			Alternatives: []Quote{{Bookmaker: "fortuna", Label: "Under F", DecimalOdds: 2.05, MatchURL: "f/m", MarketName: "Počet", SourceID: "f-9", SourceMarketRef: "fm", FairOdds: f64(1.98), EvFairOdds: f64(1.97), EvBooks: iptr(1)}}},
 	}}
 	r, ok := ForBookList(a, []string{"tipsport", "fortuna"})
 	if !ok {
@@ -118,7 +118,8 @@ func TestRepick_KeepsTheQuotesSourceIDsAndFairOdds(t *testing.T) {
 	}
 	u := r.Stakes[1]
 	if u.Bookmaker != "fortuna" || u.SourceID != "f-9" || u.SourceMarketRef != "fm" || u.MatchURL != "f/m" || u.Label != "Under F" ||
-		u.MarketName != "Počet" || u.OutcomeID != "UNDER" || u.FairOdds == nil || *u.FairOdds != 1.98 {
+		u.MarketName != "Počet" || u.OutcomeID != "UNDER" || u.FairOdds == nil || *u.FairOdds != 1.98 ||
+		u.EvFairOdds == nil || *u.EvFairOdds != 1.97 || u.EvBooks == nil || *u.EvBooks != 1 {
 		t.Fatalf("re-picked leg = %+v", u)
 	}
 	if o := r.Stakes[0]; o.SourceID != "t-1" || o.SourceMarketRef != "tm" || o.FairOdds == nil || *o.FairOdds != 2.0 {
@@ -213,3 +214,5 @@ func TestComputeStakes_SharedVectors(t *testing.T) {
 		}
 	}
 }
+
+func iptr(n int) *int { return &n }

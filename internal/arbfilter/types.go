@@ -47,6 +47,8 @@ type Stake struct {
 	SourceID        string   `json:"source_id,omitempty"`
 	SourceMarketRef string   `json:"source_market_ref,omitempty"`
 	FairOdds        *float64 `json:"fair_odds,omitempty"`
+	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int     `json:"ev_books,omitempty"`
 	// Alternatives: the other bookmakers' prices for this outcome, best first (the engine's
 	// stakes[].alternatives). Read only by Repick; a re-picked arb carries none.
 	Alternatives []Quote `json:"alternatives,omitempty"`
@@ -66,6 +68,8 @@ type Quote struct {
 	SourceID        string   `json:"source_id,omitempty"`
 	SourceMarketRef string   `json:"source_market_ref,omitempty"`
 	FairOdds        *float64 `json:"fair_odds,omitempty"`
+	EvFairOdds      *float64 `json:"ev_fair_odds,omitempty"`
+	EvBooks         *int     `json:"ev_books,omitempty"`
 	MatchState      string   `json:"match_state,omitempty"`
 	MatchStateText  string   `json:"match_state_text,omitempty"`
 	MatchStateSince int64    `json:"match_state_since,omitempty"`
