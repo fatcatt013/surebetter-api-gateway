@@ -41,6 +41,7 @@ type SentLeg struct {
 	OutcomeID string
 	Odds      float64
 	Stake     int64
+	FairOdds  *float64 // the leg's consensus fair odds (arb engine), nil = none
 }
 
 // SentEnd closes a posted arb's row. EndedAt 0 = the end time is unknown.
@@ -158,7 +159,7 @@ func sentArb(key string, a Arb, b Bankroll, userID, messageID, sentAt int64) Sen
 	whole := func(x float64) int64 { return int64(math.Round(x)) }
 	legs := make([]SentLeg, len(a.Stakes))
 	for i, s := range a.Stakes {
-		legs[i] = SentLeg{Bookmaker: s.Bookmaker, OutcomeID: s.OutcomeID, Odds: s.DecimalOdds, Stake: whole(plan.Stakes[i])}
+		legs[i] = SentLeg{Bookmaker: s.Bookmaker, OutcomeID: s.OutcomeID, Odds: s.DecimalOdds, Stake: whole(plan.Stakes[i]), FairOdds: s.FairOdds}
 	}
 	return SentArb{
 		MessageID: messageID, SentAt: sentAt, UserID: userID, ArbKey: key, FirstDetectedAt: a.FirstSeen(),

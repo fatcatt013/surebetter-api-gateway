@@ -452,6 +452,9 @@ var migrations = []string{
 		created_at INTEGER NOT NULL
 	);
 	CREATE INDEX bot_bankroll_periods_user ON bot_bankroll_periods (user_id, created_at);`,
+	// 22: the consensus fair odds of each Telegram-sent leg (the arb engine's leave-one-out fair_odds, live-match-stats
+	// design phase 1), for the Betano void analysis; NULL = none known (every row sent before this migration).
+	`ALTER TABLE telegram_sent_legs ADD COLUMN fair_odds REAL;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
