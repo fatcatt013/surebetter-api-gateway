@@ -261,7 +261,7 @@ func toFilterArb(o ArbOpportunity) arbfilter.Arb {
 	return arbfilter.Arb{EventID: o.EventID, Sport: o.Sport, MarketType: o.MarketType, Line: o.Line, ProfitPct: o.ProfitPct, Stakes: stakes,
 		DetectedAt: o.DetectedAt, FirstDetectedAt: o.FirstDetectedAt, LastChangedAt: o.LastChangedAt, NameHome: o.NameHome, NameAway: o.NameAway,
 		League: o.League, MarketName: o.MarketName, StartTime: o.StartTime,
-		MatchState: o.MatchState, MatchStateText: o.MatchStateText, MatchStateSince: o.MatchStateSince}
+		MatchState: o.MatchState, MatchStateText: o.MatchStateText, MatchStateSince: o.MatchStateSince, GoalRecent: o.GoalRecent}
 }
 
 // orderArbKey is the app's arbKey: "<event_id>:<market_type>:<line>", the line written as JavaScript writes a number.
@@ -446,6 +446,19 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 
 	if hidden.arbs[key] || hidden.events[ev] {
 		return skip("hidden", "Hidden")
+	}
+	if cfg.SkipAfterGoal && arbfilter.AfterGoal(r, nowMs) {
+		text := "After a goal"
+		if behind := arbfilter.GoalBehind(r); len(behind) > 0 {
+			labels := make([]string, len(behind))
+			for i, bk := range behind {
+				labels[i] = bookLabel(bk)
+			}
+			text += " · " + strings.Join(labels, ", ") + " behind"
+		} else if r.GoalRecent.Since > 0 {
+			text += fmt.Sprintf(" · %d s", max(0, (nowMs-r.GoalRecent.Since)/1000))
+		}
+		return skip("after_goal", text)
 	}
 	for _, s := range r.Stakes {
 		if s.SourceID == "" || s.MatchURL == "" {

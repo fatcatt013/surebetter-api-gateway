@@ -16,12 +16,13 @@ type snap struct {
 	At         int64       `json:"at"`
 	Profit     float64     `json:"profit"`
 	ScoreCheck *ScoreCheck `json:"score_check"`
+	GoalRecent *GoalRecent `json:"goal_recent,omitempty"`
 	Legs       []snapLeg   `json:"legs"`
 }
 
-// HasScore: the arb carries a score_check or at least one leg score.
+// HasScore: the arb carries a score_check, a goal_recent or at least one leg score.
 func HasScore(a Arb) bool {
-	if a.ScoreCheck != nil {
+	if a.ScoreCheck != nil || a.GoalRecent != nil {
 		return true
 	}
 	for _, s := range a.Stakes {
@@ -38,7 +39,7 @@ func ScoreSnapshot(a Arb, at int64) string {
 	if !HasScore(a) {
 		return ""
 	}
-	s := snap{At: at, Profit: a.ProfitPct, ScoreCheck: a.ScoreCheck, Legs: make([]snapLeg, len(a.Stakes))}
+	s := snap{At: at, Profit: a.ProfitPct, ScoreCheck: a.ScoreCheck, GoalRecent: a.GoalRecent, Legs: make([]snapLeg, len(a.Stakes))}
 	for i, k := range a.Stakes {
 		s.Legs[i] = snapLeg{k.Bookmaker, k.OutcomeID, k.DecimalOdds, k.FairOdds, k.EvFairOdds, k.EvBooks, k.Score}
 	}

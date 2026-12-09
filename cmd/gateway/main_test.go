@@ -562,7 +562,35 @@ func TestScoreFieldsRelayed(t *testing.T) {
 		t.Fatalf("absent score must stay absent: %s", out)
 	}
 	out, _ = json.Marshal(ArbOpportunity{EventID: "e"})
-	if strings.Contains(string(out), `"score_check"`) {
-		t.Fatalf("absent score_check must stay absent: %s", out)
+	if strings.Contains(string(out), `"score_check"`) || strings.Contains(string(out), `"goal_recent"`) {
+		t.Fatalf("absent score_check / goal_recent must stay absent: %s", out)
+	}
+}
+
+// goal_recent (after a goal) reaches /ws clients verbatim, survives the re-pick and goes into the score snapshot.
+func TestGoalRecentRelayed(t *testing.T) {
+	in := `{"event_id":"e","sport":"football-live","market_type":"TOTAL_GOALS","line":2.5,"profit_pct":1,"detected_at":1,` +
+		`"stakes":[{"bookmaker":"betano","outcome_id":"OVER","decimal_odds":2.1,"stake_pct":50,"match_url":"","odds_updated_at":1,"fair_odds":null,` +
+		`"alternatives":[{"bookmaker":"fortuna","decimal_odds":2.2,"label":"o","market_name":"m","match_url":"","odds_updated_at":1,"fair_odds":null}]},` +
+		`{"bookmaker":"tipsport","outcome_id":"UNDER","decimal_odds":2.1,"stake_pct":50,"match_url":"","odds_updated_at":1,"fair_odds":null}],` +
+		`"goal_recent":{"since":1000,"until":31000,"behind":["fortuna"]}}`
+	var o ArbOpportunity
+	if err := json.Unmarshal([]byte(in), &o); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := json.Marshal(o)
+	if !strings.Contains(string(out), `"goal_recent":{"since":1000,"until":31000,"behind":["fortuna"]}`) {
+		t.Fatalf("goal_recent lost: %s", out)
+	}
+	a := toFilterArb(o)
+	r, ok := arbfilter.Repick(a, []string{"fortuna", "tipsport"})
+	if !ok || r.Stakes[0].Bookmaker != "fortuna" || r.GoalRecent == nil || r.GoalRecent.Since != 1000 {
+		t.Fatalf("re-pick: %+v", r)
+	}
+	if !arbfilter.AfterGoal(r, 50_000) || arbfilter.AfterGoal(a, 50_000) || !arbfilter.AfterGoal(a, 31_000) {
+		t.Fatal("after a goal: the re-picked arb has the behind book, the engine's does not past until")
+	}
+	if snap := scoreSnapshot(o); !strings.Contains(snap, `"goal_recent":{"since":1000,"until":31000,"behind":["fortuna"]}`) {
+		t.Fatalf("snapshot: %s", snap)
 	}
 }

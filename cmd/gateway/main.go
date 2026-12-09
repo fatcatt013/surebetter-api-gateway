@@ -160,6 +160,9 @@ type ArbOpportunity struct {
 	MatchStateSince int64  `json:"match_state_since,omitempty"`
 	// ScoreCheck: do the legs' books agree on the score (only with >= 2 legs carrying a score). Omitted when absent.
 	ScoreCheck *ScoreCheck `json:"score_check,omitempty"`
+	// GoalRecent: the engine's "after a goal" ({since, until, behind}); omitted when not. Relayed verbatim (snapshot,
+	// patches, re-pick); the auto mode's skipAfterGoal option skips such an arb (arbfilter.AfterGoal).
+	GoalRecent *GoalRecent `json:"goal_recent,omitempty"`
 }
 
 // oppStateKey returns the composite state key, mirroring the arb-engine's storage
@@ -242,6 +245,9 @@ type LegScore = arbfilter.LegScore
 // ScoreCheck mirrors the arb-engine's ScoreCheck (provisional thresholds, display only): whether the
 // legs' books disagree on the score; since (ms) is when the disagreeing reads stood side by side.
 type ScoreCheck = arbfilter.ScoreCheck
+
+// GoalRecent mirrors the arb-engine's GoalRecent ("after a goal", display and the auto option only).
+type GoalRecent = arbfilter.GoalRecent
 
 // ── ValueBet (mirrors the arb-engine's value.rs ValueBet) ──────────────────
 // The gateway only needs the routing fields of a value bet (id = state key,

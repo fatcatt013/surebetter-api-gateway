@@ -69,12 +69,15 @@ func defaultAutoLimits() autoLimits {
 
 // autoSettings is bot_settings.auto_json: the mode, the preset copy (preset + filter), the auto bankroll and limits.
 type autoSettings struct {
-	Mode      string            `json:"mode"`
-	Preset    *autoPreset       `json:"preset"`
-	Filter    *arbfilter.Filter `json:"filter"`
-	Bankroll  *botBankroll      `json:"bankroll"`
-	Limits    autoLimits        `json:"limits"`
-	UpdatedAt int64             `json:"updatedAt"`
+	Mode     string            `json:"mode"`
+	Preset   *autoPreset       `json:"preset"`
+	Filter   *arbfilter.Filter `json:"filter"`
+	Bankroll *botBankroll      `json:"bankroll"`
+	Limits   autoLimits        `json:"limits"`
+	// SkipAfterGoal: skip an arb right after a goal (the engine's goal_recent, arbfilter.AfterGoal), reason
+	// after_goal. Off by default (absent in an older auto_json = off).
+	SkipAfterGoal bool  `json:"skipAfterGoal"`
+	UpdatedAt     int64 `json:"updatedAt"`
 }
 
 func defaultAutoSettings() autoSettings {
@@ -261,6 +264,8 @@ type autoPutIn struct {
 	Filter   json.RawMessage `json:"filter"`
 	Bankroll json.RawMessage `json:"bankroll"`
 	Limits   json.RawMessage `json:"limits"`
+	// SkipAfterGoal: absent or null = unchanged.
+	SkipAfterGoal *bool `json:"skipAfterGoal"`
 }
 
 var errBadAuto = errors.New("bad_auto")
@@ -307,6 +312,9 @@ func (in autoPutIn) apply(cfg autoSettings) (autoSettings, error) {
 			return cfg, errBadAuto
 		}
 		cfg.Limits = l
+	}
+	if in.SkipAfterGoal != nil {
+		cfg.SkipAfterGoal = *in.SkipAfterGoal
 	}
 	return cfg, nil
 }

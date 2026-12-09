@@ -698,6 +698,49 @@ func TestAuto_FirstChecks(t *testing.T) {
 	}
 }
 
+// skipAfterGoal (off by default): an arb after a goal is skipped as after_goal (logged, counted) while its base
+// window runs or one of its own stake books is behind; a behind book the re-pick left out does not count.
+func TestAuto_SkipAfterGoal(t *testing.T) {
+	e := newAutoEnv(t, "A")
+	e.agent(tipFortIdle...)
+	e.setAuto("log", "", "", "")
+	now := e.clk.now().UnixMilli()
+	goal := func(event string, sinceAgo int64, behind ...string) ArbOpportunity {
+		a := e.arb2(event, "TOTAL_GOALS", 2.5)
+		if behind == nil {
+			behind = []string{}
+		}
+		a.GoalRecent = &GoalRecent{Since: now - sinceAgo, Until: now - sinceAgo + 30_000, Behind: behind}
+		return a
+	}
+	if e.eval(goal("football-live:g1", 5_000)); e.last().Kind != "would_send" {
+		t.Fatalf("option off: %+v", e.last())
+	}
+	if s, b := e.put(`{"skipAfterGoal":true}`); s != 200 || !strings.Contains(b, `"skipAfterGoal":true`) {
+		t.Fatalf("PUT skipAfterGoal: %d %s", s, b)
+	}
+	e.expect(goal("football-live:g2", 5_000), "after_goal", "After a goal · 5 s")
+	e.expect(goal("football-live:g3", 50_000, "fortuna", "betano"), "after_goal", "After a goal · Fortuna behind")
+	if e.eval(goal("football-live:g4", 50_000, "betano")); e.last().Kind != "would_send" {
+		t.Fatalf("behind book not among the stakes, window over: %+v", e.last())
+	}
+	if e.eval(e.arb2("football-live:g5", "TOTAL_GOALS", 2.5)); e.last().Kind != "would_send" {
+		t.Fatalf("no goal_recent: %+v", e.last())
+	}
+	if c := e.counts()["after_goal"]; c != 2 {
+		t.Fatalf("after_goal count %d (all %v)", c, e.counts())
+	}
+	if s, b := e.put(`{"mode":"log"}`); s != 200 || !strings.Contains(b, `"skipAfterGoal":true`) {
+		t.Fatalf("a PUT without the field keeps it: %d %s", s, b)
+	}
+	if s, b := e.put(`{"skipAfterGoal":false}`); s != 200 || !strings.Contains(b, `"skipAfterGoal":false`) {
+		t.Fatalf("off again: %d %s", s, b)
+	}
+	if got := autoSettingsOf(`{"mode":"log"}`); got.SkipAfterGoal {
+		t.Fatal("an older auto_json without the field must read as off")
+	}
+}
+
 // App orders: event_id from the body, else from an arb key of four parts; at most 128 characters.
 func TestAuto_AppOrderEventID(t *testing.T) {
 	e := newAutoEnv(t, "A")
@@ -724,7 +767,7 @@ func TestAuto_PutChecks(t *testing.T) {
 	e := newAutoEnv(t, "A")
 	s, b := request(t, e.srv, "GET", "/api/me/bot/auto", e.token, "", nil)
 	if s != 200 || !strings.HasPrefix(b, `{"settings":{"mode":"off","preset":null,"filter":null,"bankroll":null,"limits":{"atOnce":1,"perDay":20,`+
-		`"placedPerDay":0,"stakePerDay":0,"gapSec":10,"books":[],"perBook":{}},"updatedAt":0},"effectiveDryRun":true,"paused":false,"pausedReason":"","pausedOrders":[],`+
+		`"placedPerDay":0,"stakePerDay":0,"gapSec":10,"books":[],"perBook":{}},"skipAfterGoal":false,"updatedAt":0},"effectiveDryRun":true,"paused":false,"pausedReason":"","pausedOrders":[],`+
 		`"today":{"orders":0,"placed":0,"stake":0},"counts":{},"botBooks":[]}`) {
 		t.Fatalf("defaults: %d %s", s, b)
 	}

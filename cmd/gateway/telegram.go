@@ -65,7 +65,7 @@ func toTelegramArb(o ArbOpportunity) telegram.Arb {
 		EventID: o.EventID, Sport: o.Sport, MarketType: o.MarketType, Line: o.Line, ProfitPct: o.ProfitPct, Stakes: stakes,
 		DetectedAt: o.DetectedAt, FirstDetectedAt: o.FirstDetectedAt, LastChangedAt: o.LastChangedAt,
 		NameHome: o.NameHome, NameAway: o.NameAway, League: o.League, MarketName: o.MarketName, StartTime: o.StartTime,
-		MatchState: o.MatchState, MatchStateText: o.MatchStateText, MatchStateSince: o.MatchStateSince, ScoreCheck: o.ScoreCheck,
+		MatchState: o.MatchState, MatchStateText: o.MatchStateText, MatchStateSince: o.MatchStateSince, ScoreCheck: o.ScoreCheck, GoalRecent: o.GoalRecent,
 	}
 }
 

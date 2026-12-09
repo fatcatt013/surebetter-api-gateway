@@ -32,6 +32,9 @@ type Arb struct {
 	MatchStateSince int64  `json:"match_state_since,omitempty"`
 	// ScoreCheck: do the legs' books agree on the score (the engine's score_check); nil = absent. Information only.
 	ScoreCheck *ScoreCheck `json:"score_check,omitempty"`
+	// GoalRecent: the engine's "after a goal" (goal.go); nil = not after a goal. A re-pick keeps it (its Behind
+	// covers every book of the group). Read by the auto mode's skipAfterGoal option only.
+	GoalRecent *GoalRecent `json:"goal_recent,omitempty"`
 }
 
 // ScoreCheck is the arb engine's ScoreCheck (provisional thresholds, display only): whether the legs' books disagree
