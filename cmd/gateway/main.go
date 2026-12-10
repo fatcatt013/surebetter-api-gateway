@@ -823,6 +823,10 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		mux.Handle("/api/me/", accountsAPI)
 		mux.Handle("/api/admin/", accountsAPI)
 		mux.Handle("/api/stats/", newStatsAPI(gate.acc))
+		if gate.rdb != nil {
+			// More specific than /api/me/: Check score (matchstats.go).
+			mux.Handle("/api/me/matchstats/", newMatchStatsAPI(gate.acc, gate.rdb))
+		}
 		// More specific than /api/me/, so these win over the accounts API.
 		botAPI := newBotAPI(gate.acc, gate.bots)
 		mux.Handle("/api/me/bot", botAPI)
@@ -946,6 +950,7 @@ func main() {
 		log.Fatal().Err(err).Msg("Failed to connect to Redis")
 	}
 	log.Info().Str("url", cfg.RedisURL).Msg("Connected to Redis")
+	gate.rdb = rdb
 
 	// Bot log lines and screenshots: 7 days, pruned at start and hourly
 	go bots.runPrune(ctx)

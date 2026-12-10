@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/surebetter/api-gateway/internal/accounts"
+)
+
+// GET /api/me/matchstats/{eventId}?books=a,b (Check score, spec surebetter-common/docs/superpowers/specs/
+// 2026-12-10-check-score-design.md): the arb engine's timeline matchstats:tl:{eventId} folded per book. Read only.
+
+var (
+	msEventIDRe = regexp.MustCompile(`^[a-z0-9-]{1,48}:[A-Za-z0-9_-]{1,64}$`)
+	msBookRe    = regexp.MustCompile(`^[a-z0-9_-]{1,32}$`)
+)
+
+const (
+	msMaxBooks   = 4
+	msMaxHistory = 200
+	msTimeout    = 2 * time.Second
+)
+
+type msPair struct {
+	Home int64 `json:"home"`
+	Away int64 `json:"away"`
+}
+
+type matchStatsLatest struct {
+	Home      *int64   `json:"home"`
+	Away      *int64   `json:"away"`
+	Periods   []msPair `json:"periods"`
+	Period    *int64   `json:"period,omitempty"`
+	ClockS    *int64   `json:"clock_s,omitempty"`
+	ClockText string   `json:"clock_text"`
+	State     string   `json:"state"`
+	StateText string   `json:"state_text"`
+	Red       *msPair  `json:"red"`
+	Yellow    *msPair  `json:"yellow"`
+	Corners   *msPair  `json:"corners"`
+	ChangedAt int64    `json:"changed_at"` // ts of the newest non-clock entry
+	ReadAt    int64    `json:"read_at"`    // ts of the newest entry
+}
+
+type matchStatsEntry struct {
+	TS        int64   `json:"ts"`
+	Kind      string  `json:"kind"`
+	Home      *int64  `json:"home,omitempty"`
+	Away      *int64  `json:"away,omitempty"`
+	Period    *int64  `json:"period,omitempty"`
+	ClockText string  `json:"clock_text,omitempty"`
+	State     string  `json:"state,omitempty"`
+	StateText string  `json:"state_text,omitempty"`
+	Red       *msPair `json:"red,omitempty"`
+	Yellow    *msPair `json:"yellow,omitempty"`
+	Corners   *msPair `json:"corners,omitempty"`
+}
+
+type matchStatsBook struct {
+	Latest  *matchStatsLatest `json:"latest"`
+	History []matchStatsEntry `json:"history"`
+}
+
+type matchStatsAnswer struct {
+	EventID string                     `json:"event_id"`
+	Books   map[string]*matchStatsBook `json:"books"`
+}
+
+func newMatchStatsAPI(acc *accounts.Service, rdb *redis.Client) http.Handler {
+	mux := http.NewServeMux()
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handleMatchStats(rdb, w, r) })
+	if acc != nil {
+		mux.Handle("GET /api/me/matchstats/{eventId}", acc.RequireSession(h))
+		return accounts.CSRF(mux)
+	}
+	return mux
+}
+
+func handleMatchStats(rdb *redis.Client, w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("eventId")
+	if !msEventIDRe.MatchString(id) {
+		accounts.WriteError(w, http.StatusBadRequest, "bad_event")
+		return
+	}
+	books := strings.Split(r.URL.Query().Get("books"), ",")
+	if len(books) == 0 || len(books) > msMaxBooks {
+		accounts.WriteError(w, http.StatusBadRequest, "bad_books")
+		return
+	}
+	ans := matchStatsAnswer{EventID: id, Books: map[string]*matchStatsBook{}}
+	for _, b := range books {
+		if !msBookRe.MatchString(b) {
+			accounts.WriteError(w, http.StatusBadRequest, "bad_books")
+			return
+		}
+		ans.Books[b] = &matchStatsBook{History: []matchStatsEntry{}}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), msTimeout)
+	defer cancel()
+	msgs, err := rdb.XRange(ctx, "matchstats:tl:"+id, "-", "+").Result()
+	if err != nil {
+		accounts.WriteError(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	for _, m := range msgs {
+		v := m.Values
+		book := msStr(v, "book")
+		bk := ans.Books[book]
+		if bk == nil {
+			continue
+		}
+		e := matchStatsEntry{
+			TS: msInt(v, "ts"), Kind: msStr(v, "kind"), Home: msIntP(v, "home"), Away: msIntP(v, "away"),
+			Period: msIntP(v, "period"), State: msStr(v, "state"), StateText: msStr(v, "state_text"),
+			Red: msPairOf(msStr(v, "red")), Yellow: msPairOf(msStr(v, "yellow")), Corners: msPairOf(msStr(v, "corners")),
+		}
+		if e.Home != nil {
+			e.ClockText = msStr(v, "text")
+		} else if e.StateText == "" {
+			e.StateText = msStr(v, "text") // a state entry without a score carries the state text in `text`
+		}
+		msFold(bk, e, msStr(v, "periods"), msIntP(v, "clock_s"))
+		if e.Kind != "clock" {
+			bk.History = append(bk.History, e)
+		}
+	}
+	for _, bk := range ans.Books {
+		h := bk.History
+		for i, j := 0, len(h)-1; i < j; i, j = i+1, j-1 {
+			h[i], h[j] = h[j], h[i]
+		}
+		if len(h) > msMaxHistory {
+			h = h[:msMaxHistory]
+		}
+		bk.History = h
+	}
+	accounts.WriteJSON(w, http.StatusOK, ans)
+}
+
+// msFold applies one entry (oldest first) to the book's latest values: each field it carries replaces the old one.
+func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64) {
+	if bk.Latest == nil {
+		bk.Latest = &matchStatsLatest{Periods: []msPair{}}
+	}
+	l := bk.Latest
+	if e.Home != nil && e.Away != nil {
+		l.Home, l.Away = e.Home, e.Away
+		if e.ClockText != "" {
+			l.ClockText = e.ClockText
+		}
+		l.ClockS = clockS
+	}
+	if periods != "" {
+		l.Periods = msPeriods(periods)
+	}
+	if e.Period != nil {
+		l.Period = e.Period
+	}
+	if e.State != "" {
+		l.State = e.State
+	}
+	if e.StateText != "" {
+		l.StateText = e.StateText
+	}
+	if e.Red != nil {
+		l.Red = e.Red
+	}
+	if e.Yellow != nil {
+		l.Yellow = e.Yellow
+	}
+	if e.Corners != nil {
+		l.Corners = e.Corners
+	}
+	if e.Kind != "clock" && e.TS > l.ChangedAt {
+		l.ChangedAt = e.TS
+	}
+	if e.TS > l.ReadAt {
+		l.ReadAt = e.TS
+	}
+}
+
+func msStr(v map[string]any, k string) string {
+	s, _ := v[k].(string)
+	return s
+}
+
+func msInt(v map[string]any, k string) int64 {
+	n, _ := strconv.ParseInt(msStr(v, k), 10, 64)
+	return n
+}
+
+func msIntP(v map[string]any, k string) *int64 {
+	s := msStr(v, k)
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+func msPairOf(s string) *msPair {
+	h, a, ok := strings.Cut(s, ":")
+	if !ok {
+		return nil
+	}
+	hn, err1 := strconv.ParseInt(h, 10, 64)
+	an, err2 := strconv.ParseInt(a, 10, 64)
+	if err1 != nil || err2 != nil {
+		return nil
+	}
+	return &msPair{Home: hn, Away: an}
+}
+
+func msPeriods(s string) []msPair {
+	out := []msPair{}
+	for _, part := range strings.Split(s, ",") {
+		if p := msPairOf(part); p != nil {
+			out = append(out, *p)
+		}
+	}
+	return out
+}

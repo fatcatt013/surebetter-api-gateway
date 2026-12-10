@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 
 	"github.com/surebetter/api-gateway/internal/accounts"
@@ -13,8 +14,9 @@ import (
 type wsGate struct {
 	acc      *accounts.Service
 	reg      *connRegistry
-	required bool    // AUTH_REQUIRED
-	bots     *botHub // bot presence and orders; newMux creates one when nil
+	required bool          // AUTH_REQUIRED
+	bots     *botHub       // bot presence and orders; newMux creates one when nil
+	rdb      *redis.Client // match stats timelines (Check score); nil = route not mounted
 }
 
 // admit returns the connecting principal: a ?ticket= (extension), else the session cookie of a
