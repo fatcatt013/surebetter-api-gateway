@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -121,7 +122,11 @@ func handleMatchStats(rdb *redis.Client, w http.ResponseWriter, r *http.Request)
 			Red: msPairOf(msStr(v, "red")), Yellow: msPairOf(msStr(v, "yellow")), Corners: msPairOf(msStr(v, "corners")),
 		}
 		if e.Home != nil {
-			e.ClockText = msStr(v, "text")
+			if _, has := v["clock_text"]; has {
+				e.ClockText = msStr(v, "clock_text")
+			} else if t := msStr(v, "text"); t != msStr(v, "state_text") {
+				e.ClockText = t // written before the engine's clock_text field
+			}
 		} else if e.StateText == "" {
 			e.StateText = msStr(v, "text") // a state entry without a score carries the state text in `text`
 		}
@@ -132,9 +137,7 @@ func handleMatchStats(rdb *redis.Client, w http.ResponseWriter, r *http.Request)
 	}
 	for _, bk := range ans.Books {
 		h := bk.History
-		for i, j := 0, len(h)-1; i < j; i, j = i+1, j-1 {
-			h[i], h[j] = h[j], h[i]
-		}
+		sort.SliceStable(h, func(i, j int) bool { return h[i].TS > h[j].TS })
 		if len(h) > msMaxHistory {
 			h = h[:msMaxHistory]
 		}
@@ -151,9 +154,7 @@ func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64
 	l := bk.Latest
 	if e.Home != nil && e.Away != nil {
 		l.Home, l.Away = e.Home, e.Away
-		if e.ClockText != "" {
-			l.ClockText = e.ClockText
-		}
+		l.ClockText = e.ClockText
 		l.ClockS = clockS
 	}
 	if periods != "" {

@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+
+	"github.com/surebetter/api-gateway/internal/accounts"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -114,5 +117,61 @@ func TestMatchStats_NeedsASession(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("code %d", resp.StatusCode)
+	}
+}
+
+func TestMatchStats_ClockTextFromClockTextField(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:football-live:ct1"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "1", "kind": "score", "home": "0", "away": "0", "text": "Přestávka", "state_text": "Přestávka"})
+	msAdd(t, rdb, k, map[string]any{"book": "fortuna", "ts": "1", "kind": "score", "home": "0", "away": "0", "text": "Přestávka", "state_text": "Přestávka", "clock_text": "45'"})
+	_, a := msGet(t, rdb, "football-live:ct1", "tipsport,fortuna")
+	if got := a.Books["tipsport"].Latest.ClockText; got != "" {
+		t.Fatalf("no clock_text, text == state_text: %q", got)
+	}
+	if got := a.Books["fortuna"].Latest.ClockText; got != "45'" {
+		t.Fatalf("clock_text: %q", got)
+	}
+}
+
+func TestMatchStats_ScoreEntryClearsClockAndPeriodInHistory(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:football-live:ct2"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "200", "kind": "score", "home": "0", "away": "0", "clock_s": "60", "clock_text": "1'"})
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "100", "kind": "period", "period": "2"})
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "300", "kind": "score", "home": "1", "away": "0"})
+	_, a := msGet(t, rdb, "football-live:ct2", "tipsport")
+	tp := a.Books["tipsport"]
+	if tp.Latest.ClockS != nil || tp.Latest.ClockText != "" {
+		t.Fatalf("score entry is a full snapshot: %+v", tp.Latest)
+	}
+	if len(tp.History) != 3 || tp.History[0].TS != 300 || tp.History[1].TS != 200 || tp.History[2].Kind != "period" {
+		t.Fatalf("history newest ts first: %+v", tp.History)
+	}
+}
+
+func TestMatchStats_ThroughMux(t *testing.T) {
+	db, err := accounts.OpenDB(filepath.Join(t.TempDir(), "accounts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	svc := accounts.NewService(db, nil)
+	reg := newConnRegistry()
+	svc.SetConnections(reg)
+	rdb, _ := msRig(t)
+	cfg := Config{SnapshotCacheMs: 500, MaxClients: 10}
+	srv := httptest.NewServer(newMux(NewHub(cfg), NewValueHub(cfg), nil, &wsGate{acc: svc, reg: reg, required: true, rdb: rdb}))
+	t.Cleanup(srv.Close)
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+
+	code, body := request(t, srv, "GET", "/api/me/matchstats/football-live%3Aabc?books=fortuna", token, "", nil)
+	var a matchStatsAnswer
+	_ = json.Unmarshal([]byte(body), &a)
+	if code != http.StatusOK || a.EventID != "football-live:abc" {
+		t.Fatalf("code %d body %s", code, body)
+	}
+	if code, body := request(t, srv, "GET", "/api/me/extension-codes", token, "", nil); code != http.StatusOK {
+		t.Fatalf("/api/me/extension-codes: %d %s", code, body)
 	}
 }
