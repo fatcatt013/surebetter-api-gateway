@@ -48,8 +48,9 @@ type matchStatsLatest struct {
 	Corners   *msPair  `json:"corners"`
 	Game      string   `json:"game,omitempty"`   // tennis: points of the current game, home first ("40:AD")
 	Server    string   `json:"server,omitempty"` // tennis: "home" | "away"
-	ChangedAt int64    `json:"changed_at"`       // ts of the newest non-clock entry
-	ReadAt    int64    `json:"read_at"`          // ts of the newest entry
+	periods   string   // the periods string last folded (a periods-only change is a real change)
+	ChangedAt int64    `json:"changed_at"` // ts of the newest non-clock entry
+	ReadAt    int64    `json:"read_at"`    // ts of the newest entry
 }
 
 type matchStatsEntry struct {
@@ -136,8 +137,12 @@ func handleMatchStats(rdb *redis.Client, w http.ResponseWriter, r *http.Request)
 		} else if e.StateText == "" {
 			e.StateText = msStr(v, "text") // a state entry without a score carries the state text in `text`
 		}
+		gameOnly := e.Kind == "stats" && (e.Game != nil || e.Server != nil) && bk.Latest != nil &&
+			msPairEq(e.Red, bk.Latest.Red) && msPairEq(e.Yellow, bk.Latest.Yellow) && msPairEq(e.Corners, bk.Latest.Corners)
 		msFold(bk, e, msStr(v, "periods"), msIntP(v, "clock_s"))
-		if e.Kind != "clock" {
+		// a clock entry is no history line; neither is a change of the tennis game or server alone (it would push
+		// the set lines past the cap); both still fold into latest
+		if e.Kind != "clock" && !gameOnly {
 			bk.History = append(bk.History, e)
 		}
 	}
@@ -163,7 +168,10 @@ func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64
 		l.ClockText = e.ClockText
 		l.ClockS = clockS
 	}
+	periodsChanged := false
 	if periods != "" {
+		periodsChanged = periods != l.periods
+		l.periods = periods
 		l.Periods = msPeriods(periods)
 	}
 	if e.Period != nil {
@@ -190,7 +198,7 @@ func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64
 	if e.Server != nil && (*e.Server == "" || *e.Server == "home" || *e.Server == "away") {
 		l.Server = *e.Server
 	}
-	if e.Kind != "clock" && e.TS > l.ChangedAt {
+	if (e.Kind != "clock" || periodsChanged) && e.TS > l.ChangedAt {
 		l.ChangedAt = e.TS
 	}
 	if e.TS > l.ReadAt {
@@ -204,6 +212,14 @@ func msStr(v map[string]any, k string) string {
 }
 
 // msStrP is the string a stream field holds, nil when the entry does not carry the key ("" is a value: it clears).
+// msPairEq: both nil or the same counts. An entry that carries no count (nil) is "unchanged" for the caller.
+func msPairEq(a, b *msPair) bool {
+	if a == nil {
+		return true
+	}
+	return b != nil && *a == *b
+}
+
 func msStrP(v map[string]any, k string) *string {
 	s, ok := v[k].(string)
 	if !ok {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -191,8 +192,8 @@ func TestMatchStats_TennisGameAndServerPassThrough(t *testing.T) {
 	if tp.Latest.Game != "40:15" || tp.Latest.Server != "away" || *tp.Latest.Home != 1 || len(tp.Latest.Periods) != 2 {
 		t.Fatalf("latest: %+v", tp.Latest)
 	}
-	if len(tp.History) != 2 || tp.History[0].Game == nil || *tp.History[0].Game != "40:15" || *tp.History[1].Game != "30:15" || *tp.History[1].Server != "home" {
-		t.Fatalf("history carries game/server: %+v", tp.History)
+	if len(tp.History) != 1 || tp.History[0].Game == nil || *tp.History[0].Game != "30:15" || *tp.History[0].Server != "home" {
+		t.Fatalf("history carries game/server of the score entry; the game-only entry has no line: %+v", tp.History)
 	}
 	fo := a.Books["fortuna"]
 	if fo.Latest.Game != "" || fo.Latest.Server != "" || fo.History[0].Game != nil {
@@ -209,5 +210,40 @@ func TestMatchStats_EmptyGameClearsAndBadServerIsIgnored(t *testing.T) {
 	l := a.Books["tipsport"].Latest
 	if l.Game != "" || l.Server != "home" {
 		t.Fatalf("empty game clears, a server other than home/away/empty keeps the old one: %+v", l)
+	}
+}
+
+func TestMatchStats_GameOnlyEntryFoldsButHasNoHistoryLine(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:tennis-live:t3"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "1000", "kind": "score", "home": "0", "away": "0", "yellow": "0:0"})
+	for i := 0; i < 5; i++ {
+		msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": fmt.Sprint(2000 + i), "kind": "stats", "game": "15:0", "server": "home", "yellow": "0:0"})
+	}
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "3000", "kind": "stats", "yellow": "1:0"})
+	_, a := msGet(t, rdb, "tennis-live:t3", "tipsport")
+	b := a.Books["tipsport"]
+	if len(b.History) != 2 || b.History[0].TS != 3000 {
+		t.Fatalf("only the score and the count change are lines: %+v", b.History)
+	}
+	if b.Latest.Game != "15:0" || b.Latest.ChangedAt != 3000 {
+		t.Fatalf("latest: %+v", b.Latest)
+	}
+}
+
+func TestMatchStats_PeriodsOnlyClockEntryUpdatesLatestAndChangedAt(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:tennis-live:t4"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "1000", "kind": "score", "home": "0", "away": "0", "periods": "2:1"})
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "2000", "kind": "clock", "periods": "2:1"}) // same: no change
+	_, a := msGet(t, rdb, "tennis-live:t4", "tipsport")
+	if a.Books["tipsport"].Latest.ChangedAt != 1000 {
+		t.Fatalf("an unchanged clock sample is no change: %+v", a.Books["tipsport"].Latest)
+	}
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "3000", "kind": "clock", "periods": "3:1"})
+	_, a = msGet(t, rdb, "tennis-live:t4", "tipsport")
+	b := a.Books["tipsport"]
+	if len(b.Latest.Periods) != 1 || b.Latest.Periods[0].Home != 3 || b.Latest.ChangedAt != 3000 || len(b.History) != 1 {
+		t.Fatalf("periods-only clock entry updates latest, no history line: %+v hist %+v", b.Latest, b.History)
 	}
 }
