@@ -175,3 +175,39 @@ func TestMatchStats_ThroughMux(t *testing.T) {
 		t.Fatalf("/api/me/extension-codes: %d %s", code, body)
 	}
 }
+
+func TestMatchStats_TennisGameAndServerPassThrough(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:tennis-live:t1"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "1000", "kind": "score", "home": "1", "away": "0", "periods": "6:4,2:1", "game": "30:15", "server": "home"})
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "2000", "kind": "stats", "game": "40:15", "server": "away"})
+	msAdd(t, rdb, k, map[string]any{"book": "fortuna", "ts": "2100", "kind": "score", "home": "1", "away": "0"})
+
+	w, a := msGet(t, rdb, "tennis-live:t1", "tipsport,fortuna")
+	if w.Code != http.StatusOK {
+		t.Fatalf("code %d body %s", w.Code, w.Body.String())
+	}
+	tp := a.Books["tipsport"]
+	if tp.Latest.Game != "40:15" || tp.Latest.Server != "away" || *tp.Latest.Home != 1 || len(tp.Latest.Periods) != 2 {
+		t.Fatalf("latest: %+v", tp.Latest)
+	}
+	if len(tp.History) != 2 || tp.History[0].Game == nil || *tp.History[0].Game != "40:15" || *tp.History[1].Game != "30:15" || *tp.History[1].Server != "home" {
+		t.Fatalf("history carries game/server: %+v", tp.History)
+	}
+	fo := a.Books["fortuna"]
+	if fo.Latest.Game != "" || fo.Latest.Server != "" || fo.History[0].Game != nil {
+		t.Fatalf("an entry without the keys leaves them off: %+v", fo)
+	}
+}
+
+func TestMatchStats_EmptyGameClearsAndBadServerIsIgnored(t *testing.T) {
+	rdb, _ := msRig(t)
+	k := "matchstats:tl:tennis-live:t2"
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "1000", "kind": "score", "home": "0", "away": "0", "game": "15:0", "server": "home"})
+	msAdd(t, rdb, k, map[string]any{"book": "tipsport", "ts": "2000", "kind": "score", "home": "1", "away": "0", "game": "", "server": "banana"})
+	_, a := msGet(t, rdb, "tennis-live:t2", "tipsport")
+	l := a.Books["tipsport"].Latest
+	if l.Game != "" || l.Server != "home" {
+		t.Fatalf("empty game clears, a server other than home/away/empty keeps the old one: %+v", l)
+	}
+}

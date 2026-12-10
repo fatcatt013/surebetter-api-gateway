@@ -14,8 +14,9 @@ import (
 	"github.com/surebetter/api-gateway/internal/accounts"
 )
 
-// GET /api/me/matchstats/{eventId}?books=a,b (Check score, spec surebetter-common/docs/superpowers/specs/
-// 2026-12-10-check-score-design.md): the arb engine's timeline matchstats:tl:{eventId} folded per book. Read only.
+// GET /api/me/matchstats/{eventId}?books=a,b (Check score, specs surebetter-common/docs/superpowers/specs/
+// 2026-12-10-check-score-design.md and 2026-12-10-check-score-all-sports-design.md): the matchstats service's
+// timeline matchstats:tl:{eventId} folded per book. Read only.
 
 var (
 	msEventIDRe = regexp.MustCompile(`^[a-z0-9-]{1,48}:[A-Za-z0-9_-]{1,64}$`)
@@ -45,8 +46,10 @@ type matchStatsLatest struct {
 	Red       *msPair  `json:"red"`
 	Yellow    *msPair  `json:"yellow"`
 	Corners   *msPair  `json:"corners"`
-	ChangedAt int64    `json:"changed_at"` // ts of the newest non-clock entry
-	ReadAt    int64    `json:"read_at"`    // ts of the newest entry
+	Game      string   `json:"game,omitempty"`   // tennis: points of the current game, home first ("40:AD")
+	Server    string   `json:"server,omitempty"` // tennis: "home" | "away"
+	ChangedAt int64    `json:"changed_at"`       // ts of the newest non-clock entry
+	ReadAt    int64    `json:"read_at"`          // ts of the newest entry
 }
 
 type matchStatsEntry struct {
@@ -61,6 +64,8 @@ type matchStatsEntry struct {
 	Red       *msPair `json:"red,omitempty"`
 	Yellow    *msPair `json:"yellow,omitempty"`
 	Corners   *msPair `json:"corners,omitempty"`
+	Game      *string `json:"game,omitempty"`
+	Server    *string `json:"server,omitempty"`
 }
 
 type matchStatsBook struct {
@@ -120,6 +125,7 @@ func handleMatchStats(rdb *redis.Client, w http.ResponseWriter, r *http.Request)
 			TS: msInt(v, "ts"), Kind: msStr(v, "kind"), Home: msIntP(v, "home"), Away: msIntP(v, "away"),
 			Period: msIntP(v, "period"), State: msStr(v, "state"), StateText: msStr(v, "state_text"),
 			Red: msPairOf(msStr(v, "red")), Yellow: msPairOf(msStr(v, "yellow")), Corners: msPairOf(msStr(v, "corners")),
+			Game: msStrP(v, "game"), Server: msStrP(v, "server"),
 		}
 		if e.Home != nil {
 			if _, has := v["clock_text"]; has {
@@ -178,6 +184,12 @@ func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64
 	if e.Corners != nil {
 		l.Corners = e.Corners
 	}
+	if e.Game != nil {
+		l.Game = *e.Game
+	}
+	if e.Server != nil && (*e.Server == "" || *e.Server == "home" || *e.Server == "away") {
+		l.Server = *e.Server
+	}
 	if e.Kind != "clock" && e.TS > l.ChangedAt {
 		l.ChangedAt = e.TS
 	}
@@ -189,6 +201,15 @@ func msFold(bk *matchStatsBook, e matchStatsEntry, periods string, clockS *int64
 func msStr(v map[string]any, k string) string {
 	s, _ := v[k].(string)
 	return s
+}
+
+// msStrP is the string a stream field holds, nil when the entry does not carry the key ("" is a value: it clears).
+func msStrP(v map[string]any, k string) *string {
+	s, ok := v[k].(string)
+	if !ok {
+		return nil
+	}
+	return &s
 }
 
 func msInt(v map[string]any, k string) int64 {
