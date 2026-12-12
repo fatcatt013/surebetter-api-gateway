@@ -207,11 +207,9 @@ func (b *botHub) trackLateLocked(row accounts.BotOrderRow, o *botOrder, state st
 	if d == nil {
 		return
 	}
-	if recs := d.recsOf(row.CreatedAt); recs != nil {
-		r := row
-		r.State, r.Reason, r.LegsJSON, r.Stake = state, o.reason, o.legsJSON(), o.countedStake(state)
-		recs[row.ID] = recOfRow(r)
-	}
+	r := row
+	r.State, r.Reason, r.LegsJSON, r.Stake = state, o.reason, o.legsJSON(), o.countedStake(state)
+	d.replaceRec(row.CreatedAt, recOfRow(r)) // not_placed_late's leg is stored placed:false as well
 }
 
 // lateCashoutRowLocked reads userID's order for the standalone cashout of codeID's agent: its row and why it may not be

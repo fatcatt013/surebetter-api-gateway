@@ -21,10 +21,11 @@ type autoRec struct {
 	state                       string // waiting, running, placed, stopped, outcome_unknown or cashed_out
 	stake                       int64  // as bot_orders.stake: the ordered stakes while open, then the counted stake
 	legs                        []storedLeg
-	accepted                    bool  // the agent accepted it (read back from a row: it has a flow or a leg step)
-	stuck                       bool  // its flow went stuck
-	firstSeen                   int64 // the arb's first_detected_at (auto orders); 0 = unknown
-	created, sent, ended        int64 // Unix ms; 0 = not yet
+	accepted                    bool           // the agent accepted it (read back from a row: it has a flow or a leg step)
+	stuck                       bool           // its flow went stuck
+	firstSeen                   int64          // the arb's first_detected_at (auto orders); 0 = unknown
+	created, sent, ended        int64          // Unix ms; 0 = not yet
+	ledger                      map[int]string // the legs' ledger results (bot_ledger_legs.result) by leg; nil = none
 }
 
 func (r *autoRec) open() bool { return r.state == orderWaiting || r.state == orderRunning }
@@ -32,6 +33,25 @@ func (r *autoRec) open() bool { return r.state == orderWaiting || r.state == ord
 // oneSided: an ended order with exactly one leg reported placed, or cashed out (contract §1).
 func (r *autoRec) oneSided() bool {
 	return r.state == "cashed_out" || (!r.open() && placedLegs(r.legs) == 1)
+}
+
+// mayHavePlaced: a leg of the order may be on a bookmaker. A leg's ledger result decides when it has one (not_placed:
+// it never reached the bookmaker, set by the owner or proven by the agent); else the agent's report (not reported
+// counts as may). An order without legs may.
+func (r *autoRec) mayHavePlaced() bool {
+	if len(r.legs) == 0 {
+		return true
+	}
+	for i, l := range r.legs {
+		if res, ok := r.ledger[i]; ok {
+			if res != notPlaced {
+				return true
+			}
+		} else if l.Placed == nil || *l.Placed {
+			return true
+		}
+	}
+	return false
 }
 
 func placedLegs(legs []storedLeg) int {
@@ -91,12 +111,18 @@ func (b *botHub) autoDayLocked(userID int64, fx *effects) (*autoDay, error) {
 		}
 		fx.writes = nil
 		rows, err := b.acc.BotOrdersOfDay(userID, d.from-autoCarry.Milliseconds(), d.to)
+		var ledger map[string]map[int]string
+		if err == nil {
+			ledger, err = b.acc.BotLedgerResultsOfDay(userID, d.from-autoCarry.Milliseconds(), d.to)
+		}
 		b.dbMu.Unlock()
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			d.recsOf(row.CreatedAt)[row.ID] = recOfRow(row)
+			r := recOfRow(row)
+			r.ledger = ledger[row.ID]
+			d.recsOf(row.CreatedAt)[row.ID] = r
 		}
 	}
 	b.auto.days[userID] = d
@@ -106,6 +132,24 @@ func (b *botHub) autoDayLocked(userID int64, fx *effects) (*autoDay, error) {
 		}
 	}
 	return d, nil
+}
+
+// forgetAutoDayLocked drops userID's loaded day: the next pass rebuilds it from bot_orders and the ledger (after a
+// leg's result was set). b.mu must be held.
+func (b *botHub) forgetAutoDayLocked(userID int64) {
+	delete(b.auto.days, userID)
+}
+
+// replaceRec puts an order's record (r, read again after a late change) in d, keeping the ledger results it had.
+func (d *autoDay) replaceRec(createdAt int64, r *autoRec) {
+	recs := d.recsOf(createdAt)
+	if recs == nil {
+		return
+	}
+	if old := recs[r.id]; old != nil {
+		r.ledger = old.ledger
+	}
+	recs[r.id] = r
 }
 
 // recsOf is the map an order created at created (Unix ms) belongs in: recs (the day), prev (the hour before) or nil.

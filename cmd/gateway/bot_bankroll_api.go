@@ -706,6 +706,9 @@ func (b *botHub) handleBankrollResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Info().Int64("user", userID).Str("order_id", orderID).Int("leg", leg).Str("result", in.Result).Msg("bot ledger result set")
+	b.mu.Lock()
+	b.forgetAutoDayLocked(userID) // auto mode's match block reads the legs' results (not_placed lifts it)
+	b.mu.Unlock()
 	b.changed(userID)
 	w.WriteHeader(http.StatusNoContent)
 }

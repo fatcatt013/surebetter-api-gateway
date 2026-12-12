@@ -477,8 +477,8 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		}
 	}
 	if rec := day.lastRec(func(rec *autoRec) bool {
-		return onMatch(rec) && !rec.dry && (rec.state == "outcome_unknown" || rec.oneSided() || rec.stuck)
-	}); rec != nil {
+		return onMatch(rec) && !rec.dry && (rec.state == "outcome_unknown" || rec.oneSided() || rec.stuck) && rec.mayHavePlaced()
+	}); rec != nil { // an order whose every leg is known not placed (the ledger's not_placed) blocks nothing
 		return skip("match_blocked", "Match blocked today · order "+shortID(rec.id))
 	}
 	running, autoRunning := 0, 0

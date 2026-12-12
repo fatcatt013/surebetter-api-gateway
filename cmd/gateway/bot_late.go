@@ -75,11 +75,9 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 	b.alertOrderEndLocked(o, "placed", reason, false, fx) // the "Placed" info alert
 	b.sendRoutineLocked(userID, row.CodeID)               // checked: the agent clears the windows' needs-check flag
 	if d := b.auto.days[userID]; d != nil {
-		if recs := d.recsOf(row.CreatedAt); recs != nil {
-			r := row
-			r.State, r.Reason, r.LegsJSON, r.Stake = "placed", reason, o.legsJSON(), o.countedStake("placed")
-			recs[row.ID] = recOfRow(r)
-		}
+		r := row
+		r.State, r.Reason, r.LegsJSON, r.Stake = "placed", reason, o.legsJSON(), o.countedStake("placed")
+		d.replaceRec(row.CreatedAt, recOfRow(r))
 	}
 	b.release(fx)
 	b.resolveOrderAlerts(userID, row.ID)

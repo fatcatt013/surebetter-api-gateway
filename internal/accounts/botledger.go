@@ -163,6 +163,30 @@ func (s *Service) BotLedgerLegs(userID int64) ([]BotLedgerLeg, error) {
 	return scanLedger(s.db.Query(`SELECT `+ledgerColumns+` FROM bot_ledger_legs WHERE user_id = ? ORDER BY order_id, leg`, userID))
 }
 
+// BotLedgerResultsOfDay returns the ledger results of userID's orders created in [from, to): order id → leg → result
+// (auto mode's day: a leg whose result is not_placed never reached the bookmaker).
+func (s *Service) BotLedgerResultsOfDay(userID, from, to int64) (map[string]map[int]string, error) {
+	rows, err := s.db.Query(`SELECT l.order_id, l.leg, l.result FROM bot_ledger_legs l JOIN bot_orders o ON o.id = l.order_id
+		WHERE l.user_id = ? AND o.user_id = ? AND o.created_at >= ? AND o.created_at < ?`, userID, userID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]map[int]string{}
+	for rows.Next() {
+		var id, result string
+		var leg int
+		if err := rows.Scan(&id, &leg, &result); err != nil {
+			return nil, err
+		}
+		if out[id] == nil {
+			out[id] = map[int]string{}
+		}
+		out[id][leg] = result
+	}
+	return out, rows.Err()
+}
+
 // BotLedgerLegOf returns userID's ledger leg (orderID, leg); found false when there is none.
 func (s *Service) BotLedgerLegOf(userID int64, orderID string, leg int) (BotLedgerLeg, bool, error) {
 	legs, err := scanLedger(s.db.Query(`SELECT `+ledgerColumns+` FROM bot_ledger_legs WHERE user_id = ? AND order_id = ? AND leg = ?`,

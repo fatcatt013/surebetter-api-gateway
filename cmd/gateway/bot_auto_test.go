@@ -563,6 +563,94 @@ func TestAuto_MatchBlocked(t *testing.T) {
 	}
 }
 
+// The block is lifted when every leg is known not placed: a leg's ledger result wins over the agent's report
+// (owner 2026-12-12, orders 97ce2a74 and 4dbdcda2: outcome unknown, both legs set not placed, the match still blocked).
+func TestAuto_MatchBlockedOnlyWhileALegMayBePlaced(t *testing.T) {
+	e := newAutoEnv(t, "A")
+	e.agent(tipFortIdle...)
+	e.setAuto("log", "", "", "")
+	legs := func(a, b *bool) []storedLeg {
+		return []storedLeg{{botLeg: botLeg{Bookmaker: "tipsport"}, Placed: a}, {botLeg: botLeg{Bookmaker: "fortuna"}, Placed: b}}
+	}
+	sent := func(ev string) {
+		t.Helper()
+		if l := e.expect(e.arb2(ev, "T", 1), "", ""); l.Kind != "would_send" {
+			t.Fatalf("%s: not blocked expected: %+v", ev, l)
+		}
+	}
+	// outcome unknown, the unconfirmed leg set not placed and the other reported not placed: nothing on a bookmaker
+	e.injectRec(autoRec{id: "1a000000", eventID: "tennis-live:aa", state: "outcome_unknown", legs: legs(placed(true), placed(false)),
+		ledger: map[int]string{0: notPlaced}})
+	sent("tennis-live:aa")
+	// both legs set not placed (as the owner did)
+	e.injectRec(autoRec{id: "1b000000", eventID: "tennis-live:bb", state: "outcome_unknown", legs: legs(placed(true), placed(true)),
+		ledger: map[int]string{0: notPlaced, 1: notPlaced}})
+	sent("tennis-live:bb")
+	// only one of two maybe-placed legs set not placed: still blocked
+	e.injectRec(autoRec{id: "1c000000", eventID: "tennis-live:cc", state: "outcome_unknown", legs: legs(placed(true), placed(true)),
+		ledger: map[int]string{0: notPlaced}})
+	e.expect(e.arb2("tennis-live:cc", "T", 1), "match_blocked", "Match blocked today · order 1c000000")
+	// a leg with no report and no ledger row may be placed
+	e.injectRec(autoRec{id: "1d000000", eventID: "tennis-live:dd", state: "outcome_unknown", legs: legs(nil, placed(false))})
+	e.expect(e.arb2("tennis-live:dd", "T", 1), "match_blocked", "Match blocked today · order 1d000000")
+	// a ledger result other than not_placed (open, won, cashed_out …) is a placed bet, whatever the agent reported
+	e.injectRec(autoRec{id: "1e000000", eventID: "tennis-live:ee", state: "cashed_out", legs: legs(placed(false), placed(false)),
+		ledger: map[int]string{0: "cashed_out", 1: notPlaced}})
+	e.expect(e.arb2("tennis-live:ee", "T", 1), "match_blocked", "Match blocked today · order 1e000000")
+	// one-sided by the agent's report, the placed leg proven not placed late by the ledger: lifted
+	e.injectRec(autoRec{id: "1f000000", eventID: "tennis-live:ff", state: "stopped", legs: legs(placed(true), placed(false)),
+		ledger: map[int]string{0: notPlaced}})
+	sent("tennis-live:ff")
+	// a stuck flow whose legs are all not placed
+	e.injectRec(autoRec{id: "20000000", eventID: "tennis-live:gg", state: "stopped", stuck: true, legs: legs(placed(false), placed(false))})
+	sent("tennis-live:gg")
+	// without legs: blocked (nothing known)
+	e.injectRec(autoRec{id: "21000000", eventID: "tennis-live:hh", state: "outcome_unknown"})
+	e.expect(e.arb2("tennis-live:hh", "T", 1), "match_blocked", "Match blocked today · order 21000000")
+	// a newer order on the match that is not placed does not hide an older one that may be
+	e.injectRec(autoRec{id: "22000000", eventID: "tennis-live:ii", state: "outcome_unknown", legs: legs(placed(true), placed(false)),
+		created: e.clk.now().Add(-2 * time.Hour).UnixMilli()})
+	e.injectRec(autoRec{id: "23000000", eventID: "tennis-live:ii", state: "outcome_unknown", legs: legs(placed(true), placed(false)),
+		ledger: map[int]string{0: notPlaced}})
+	e.expect(e.arb2("tennis-live:ii", "T", 1), "match_blocked", "Match blocked today · order 22000000")
+}
+
+// End to end: the stored order and its ledger after a gateway restart (the day rebuilt), and the owner's leg result
+// in the app (PUT …/legs/{leg}) lifts the block at the next pass, an "open" puts it back.
+func TestAuto_MatchBlockLiftedByTheOwnersNotPlaced(t *testing.T) {
+	e := newAutoEnv(t, "A")
+	e.agent(tipFortIdle...)
+	e.setAuto("log", "", "", "")
+	at := e.clk.now().Add(-time.Hour).UnixMilli()
+	if err := e.svc.InsertBotOrder(accounts.BotOrderRow{ID: "4dbdcda286b2a804", UserID: e.userID, ArbKey: "tennis-live:aa:T:1", CodeID: e.codeID,
+		State: "outcome_unknown", Reason: "Fortuna outcome unknown", Stake: 3090, InfoJSON: `{"match":"A vs B","market":"T 1"}`,
+		LegsJSON: `[{"bookmaker":"fortuna","stake":2000,"odds":2.05,"placed":true},{"bookmaker":"tipsport","stake":1090,"odds":2.1,"placed":false}]`,
+		CreatedAt: at, SentAt: at, EndedAt: at + 60_000, OddsDrop: "strict", Source: "app", EventID: "tennis-live:aa"}); err != nil {
+		t.Fatal(err)
+	}
+	forget := func() { // as after a restart: the day rebuilt from the rows and the ledger
+		e.bots.mu.Lock()
+		e.bots.forgetAutoDayLocked(e.userID)
+		e.bots.mu.Unlock()
+	}
+	forget()
+	e.expect(e.arb2("tennis-live:aa", "T", 1), "match_blocked", "Match blocked today · order 4dbdcda2")
+	if s, b := putResult(t, e.srv, e.token, "4dbdcda286b2a804", 0, `{"result":"not_placed"}`); s != 204 {
+		t.Fatalf("not_placed: %d %s", s, b)
+	}
+	if l := e.expect(e.arb2("tennis-live:aa", "T", 1), "", ""); l.Kind != "would_send" {
+		t.Fatalf("lifted expected: %+v", l)
+	}
+	forget()
+	if l := e.expect(e.arb2("tennis-live:aa", "T", 1.5), "", ""); l.Kind != "would_send" {
+		t.Fatalf("lifted after the rebuild: %+v", l)
+	}
+	if s, b := putResult(t, e.srv, e.token, "4dbdcda286b2a804", 0, `{"result":"open"}`); s != 204 {
+		t.Fatalf("open: %d %s", s, b)
+	}
+	e.expect(e.arb2("tennis-live:aa", "T", 2), "match_blocked", "Match blocked today · order 4dbdcda2")
+}
+
 // The stop rules: cool-down, same prices, 3 tries; new prices or a new detection pass.
 func TestAuto_StopRules(t *testing.T) {
 	e := newAutoEnv(t, "B")
