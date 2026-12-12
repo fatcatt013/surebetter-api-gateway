@@ -28,7 +28,7 @@ type enqueuer interface{ Enqueue(Job) }
 
 // Options tune the notifier; zero values get defaults.
 type Options struct {
-	EditInterval   time.Duration // TELEGRAM_EDIT_INTERVAL_S (default 10s)
+	EditInterval   time.Duration // TELEGRAM_EDIT_INTERVAL_S (default 1s)
 	ReconcileEvery time.Duration // default 30s
 	StartupGrace   time.Duration // no reconcile before this; EVICTION_TTL_S + 5s (default 125s)
 	SendPause      time.Duration // pause new sends after a permanent send failure (default 60s)
@@ -173,7 +173,7 @@ func NewNotifier(store Store, out enqueuer, render *Renderer, opts Options) *Not
 		opts.Now = time.Now
 	}
 	if opts.EditInterval <= 0 {
-		opts.EditInterval = 10 * time.Second
+		opts.EditInterval = time.Second
 	}
 	if opts.ReconcileEvery <= 0 {
 		opts.ReconcileEvery = 30 * time.Second

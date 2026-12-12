@@ -178,6 +178,29 @@ func (o *Outbox) dropEdit(key string) {
 func (o *Outbox) next() (Job, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.popLocked()
+}
+
+// peekLocked is the kind of the job popLocked would return.
+func (o *Outbox) peekLocked() (JobKind, bool) {
+	switch {
+	case len(o.gone) > 0:
+		return o.gone[0].Kind, true
+	case len(o.tests) > 0:
+		return JobTest, true
+	case len(o.alerts) > 0:
+		return JobAlert, true
+	case len(o.sends) > 0:
+		return JobSend, true
+	case len(o.editOrder) > 0:
+		return JobEdit, true
+	case len(o.replies) > 0:
+		return JobReply, true
+	}
+	return 0, false
+}
+
+func (o *Outbox) popLocked() (Job, bool) {
 	pop := func(q *[]Job) Job { j := (*q)[0]; *q = (*q)[1:]; return j }
 	switch {
 	case len(o.gone) > 0:
@@ -200,19 +223,44 @@ func (o *Outbox) next() (Job, bool) {
 	return Job{}, false
 }
 
-// Run processes jobs until ctx ends.
+// reserveFor is how many tokens a job of kind k must leave in the bucket. A live edit (and a reply to a stranger)
+// leaves one, so a GONE edit, a delete, a new post or an alert that arrives while edits use up the budget is
+// sent at once instead of after the next refill.
+func reserveFor(k JobKind) float64 {
+	if k == JobEdit || k == JobReply {
+		return 1
+	}
+	return 0
+}
+
+// take pops the first job in priority order once the bucket can pay for its first try, taking the token. Not ok:
+// the queue is empty (wait 0), or the first job needs wait more of refill.
+func (o *Outbox) take() (Job, time.Duration, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	k, ok := o.peekLocked()
+	if !ok {
+		return Job{}, 0, false
+	}
+	if d := o.bucket.takeLeaving(o.now(), reserveFor(k)); d > 0 {
+		return Job{}, d, false
+	}
+	j, _ := o.popLocked()
+	return j, 0, true
+}
+
+// Run processes jobs until ctx ends. It picks a job only once the bucket can pay for it, so a job of higher
+// priority enqueued meanwhile (a GONE edit while an edit waits for its token) goes first.
 func (o *Outbox) Run(ctx context.Context) {
 	for {
-		j, ok := o.next()
+		j, wait, ok := o.take()
 		if !ok {
-			select {
-			case <-o.wake:
-				continue
-			case <-ctx.Done():
+			if !o.idle(ctx, wait) {
 				return
 			}
+			continue
 		}
-		r := o.do(ctx, j)
+		r := o.attempt(ctx, j, true)
 		if ctx.Err() != nil {
 			return
 		}
@@ -236,12 +284,35 @@ func (o *Outbox) Run(ctx context.Context) {
 	}
 }
 
-func (o *Outbox) do(ctx context.Context, j Job) Result {
+// idle waits for a new job, or wait (> 0) for the refill the first job needs. false: ctx ended.
+func (o *Outbox) idle(ctx context.Context, wait time.Duration) bool {
+	var refill <-chan time.Time
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		refill = t.C
+	}
+	select {
+	case <-o.wake:
+	case <-refill:
+	case <-ctx.Done():
+		return false
+	}
+	return true
+}
+
+func (o *Outbox) do(ctx context.Context, j Job) Result { return o.attempt(ctx, j, false) }
+
+// attempt runs j; haveToken: its first try's token is already taken (Run's take).
+func (o *Outbox) attempt(ctx context.Context, j Job, haveToken bool) Result {
 	retries, waits429 := 0, 0
 	for {
-		if err := o.waitToken(ctx); err != nil {
-			return Result{Job: j, Err: err}
+		if !haveToken {
+			if err := o.waitToken(ctx); err != nil {
+				return Result{Job: j, Err: err}
+			}
 		}
+		haveToken = false
 		id, err := o.call(ctx, j)
 		if err == nil {
 			return Result{Job: j, MessageID: id}
@@ -332,14 +403,18 @@ func newBucket(perMin, burst int, now time.Time) *bucket {
 }
 
 // take consumes a token and returns 0, or returns how long until one is available.
-func (b *bucket) take(now time.Time) time.Duration {
+func (b *bucket) take(now time.Time) time.Duration { return b.takeLeaving(now, 0) }
+
+// takeLeaving consumes a token when reserve more stay in the bucket and returns 0, or returns how long until then.
+func (b *bucket) takeLeaving(now time.Time, reserve float64) time.Duration {
 	b.tokens = math.Min(b.capacity, b.tokens+now.Sub(b.last).Seconds()*b.perSec)
 	b.last = now
-	if b.tokens >= 1 {
+	if b.tokens >= 1+reserve {
 		b.tokens--
 		return 0
 	}
-	return time.Duration((1 - b.tokens) / b.perSec * float64(time.Second))
+	// at least 1 ms: a wait that rounds to 0 would read as a token taken
+	return max(time.Millisecond, time.Duration((1+reserve-b.tokens)/b.perSec*float64(time.Second)))
 }
 
 // finishAlert hands an alert's result to its Done, or queues another try when the alert was surely not sent (a 429, a

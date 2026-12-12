@@ -174,3 +174,47 @@ func TestOutbox_OrphanProbeEditsInGoneQueue(t *testing.T) {
 		t.Fatalf("calls %v, want an edit", c.calls)
 	}
 }
+
+// A live edit leaves one token in the bucket: a GONE edit, a delete or a new post arriving while edits use up the
+// budget goes out without waiting for the next refill.
+func TestOutbox_EditLeavesATokenForGoneAndSends(t *testing.T) {
+	clk := newFakeClock()
+	o := newTestOutbox(&scriptedClient{}, clk)
+	o.bucket = newBucket(60, 3, clk.now())
+	o.bucket.tokens = 1
+	o.Enqueue(Job{Kind: JobEdit, Key: "a", Text: "e"})
+	if _, wait, ok := o.take(); ok || wait <= 0 {
+		t.Fatalf("edit took the last token (ok=%v wait=%v), want it to wait", ok, wait)
+	}
+	o.Enqueue(Job{Kind: JobSend, Key: "b", Text: "s"})
+	if j, _, ok := o.take(); !ok || j.Kind != JobSend {
+		t.Fatalf("got %+v ok=%v, want the send at once on the reserved token", j, ok)
+	}
+}
+
+// The worker picks a job only once the bucket can pay for it, so a GONE job enqueued while an edit waits for its
+// token goes first (it used to wait behind the edit already picked).
+func TestOutbox_RunGoneOvertakesAnEditWaitingForItsToken(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &scriptedClient{}
+	got := make(chan Result, 4)
+	o := NewOutbox(c, 600, func(r Result) { got <- r }) // a token every 100 ms
+	o.bucket.tokens = 0
+	go o.Run(ctx)
+	o.Enqueue(Job{Kind: JobEdit, Key: "a", MessageID: 1, Text: "edit"})
+	time.Sleep(20 * time.Millisecond)
+	o.Enqueue(Job{Kind: JobGone, Key: "b", MessageID: 2, Text: "gone"})
+	for i := 0; i < 2; i++ {
+		select {
+		case <-got:
+		case <-time.After(3 * time.Second):
+			t.Fatal("jobs not delivered")
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if want := []string{"edit:gone", "edit:edit"}; !reflect.DeepEqual(c.calls, want) {
+		t.Fatalf("calls %v, want %v", c.calls, want)
+	}
+}
