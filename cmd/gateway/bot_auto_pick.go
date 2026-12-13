@@ -549,16 +549,20 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		Rounding: cfg.Bankroll.Rounding}
 	plan := arbfilter.ComputeStakes(r, br)
 	// The stake room per selection (roadmap 1b): a stake over the best room of its bookmaker's windows scales both down.
-	if len(plan.Stakes) == len(r.Stakes) {
+	// Without a cap or a revealed maximum at either bookmaker (the defaults) nothing is built or walked here.
+	roomSized := false
+	if len(plan.Stakes) == len(r.Stakes) && len(r.Stakes) == 2 && b.roomMayLimitLocked(userID, r.Stakes[0].Bookmaker, r.Stakes[1].Bookmaker) {
 		sized := autoOrderIn(opp, r, plan.Stakes, cfg)
-		tmp := &botOrder{userID: userID, eventID: sized.EventID, info: infoOf(sized)}
+		tmp := &botOrder{userID: userID, eventID: sized.EventID, info: infoOf(sized), clockZones: zones}
 		for _, l := range sized.Legs {
 			tmp.legs = append(tmp.legs, storedLeg{botLeg: l})
 		}
 		want := slices.Clone(plan.Stakes)
-		if ok, leg, room := b.fitRoomLocked(tmp, plan.Stakes, cfg.Bankroll.Rounding); !ok {
+		ok, leg, room := b.fitRoomLocked(tmp, plan.Stakes, cfg.Bankroll.Rounding)
+		if !ok {
 			return skip("stake_room", "No stake room at "+bookLabel(r.Stakes[leg].Bookmaker)+": "+fmtKc(floorKc(room))+" < "+fmtKc(floorKc(want[leg]))+" Kč")
 		}
+		roomSized = leg >= 0
 	}
 	worst, total := math.Inf(1), 0.0
 	for i, s := range r.Stakes {
@@ -678,7 +682,8 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		created: now, source: sourceAuto, eventID: in.EventID, forceDry: mode == autoDry, score: scoreSnapshot(opp)}
 	o.info.FirstDetectedAt = r.FirstSeen()
 	o.clockZones, o.clocks = zones, readings
-	o.oddsDrop = oddsDropOf(st, o.info)
+	o.roomSized = roomSized
+	o.oddsDrop = o.oddsDropUnder(st)
 	for _, l := range in.Legs {
 		o.legs = append(o.legs, storedLeg{botLeg: l})
 	}

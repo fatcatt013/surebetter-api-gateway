@@ -215,6 +215,15 @@ func oddsDropOf(st accounts.BotSettings, info orderInfo) string {
 	return oddsDropStrict
 }
 
+// oddsDropUnder is the odds-drop mode o goes with under st: oddsDropOf, but strict for an order whose stakes auto mode
+// scaled down to the stake room (roomSized): keep mode would size it again from the order's full bankroll, over the room.
+func (o *botOrder) oddsDropUnder(st accounts.BotSettings) string {
+	if o.roomSized {
+		return oddsDropStrict
+	}
+	return oddsDropOf(st, o.info)
+}
+
 // storedLeg is a leg as bot_orders.legs_json keeps it: the app's leg, its window and its last step.
 // A final event that reports the legs replaces Stake and Odds with what was really staked (odds 0
 // in the report keeps the ordered odds) and sets Placed.
@@ -268,6 +277,9 @@ type botOrder struct {
 	// forceDry: an auto order in auto mode Dry run goes dry whatever the controller's mode (effectiveDryRun).
 	forceDry  bool
 	stuckSeen bool // its first stuck flow was seen (the auto pause trigger, dry runs too)
+	// roomSized: auto mode scaled its stakes down to the stake room (roadmap 1b): it goes strict (oddsDropUnder), so keep
+	// mode never re-sizes it from the full bankroll back over the room.
+	roomSized bool
 	// clockZones and clocks: the no-bet zones it carries to the agent and the readings it was found outside them with
 	// (clock_zones.go); nil = none. With zones it goes only to a protocol-14 agent (agentTakes).
 	clockZones []clockZone
@@ -288,7 +300,7 @@ func (o *botOrder) message(st accounts.BotSettings, windows [2]string, levels [2
 	}
 	msg := botOrderMsg{OrderID: o.id, ArbKey: o.arbKey, DryRun: st.DryRun || o.forceDry, MarketType: o.info.MarketType, Line: o.info.Line,
 		IsLive: o.info.IsLive, Sport: o.info.Sport, Match: o.info.Match, Rounding: o.info.Rounding, MaxLeg: st.MaxLeg,
-		RulesOn: rules, OddsDrop: oddsDropOf(st, o.info), Bankroll: o.info.Bankroll, MaxOrder: st.MaxOrder, Source: o.sourceOrApp(),
+		RulesOn: rules, OddsDrop: o.oddsDropUnder(st), Bankroll: o.info.Bankroll, MaxOrder: st.MaxOrder, Source: o.sourceOrApp(),
 		MatchState: o.info.MatchState, StartTime: o.info.StartTime, ClockZones: o.clockZones}
 	if len(o.clockZones) > 0 {
 		msg.Clocks = o.clocks // ages set by trySendLocked
@@ -864,7 +876,7 @@ func (b *botHub) trySendLocked(o *botOrder, codeID int64, p *botPresence, wins [
 	}
 	now := b.now()
 	o.state, o.codeID, o.boot, o.sent, o.dryRun, o.reason = orderRunning, codeID, p.boot, now, st.DryRun || o.forceDry, ""
-	o.oddsDrop = oddsDropOf(st, o.info)
+	o.oddsDrop = o.oddsDropUnder(st)
 	o.deadline = now.Add(orderMemory)
 	for i := range o.legs {
 		o.legs[i].WindowID, o.legs[i].LimitLevel = wins[i], &levels[i]
@@ -1228,8 +1240,9 @@ type finalLeg struct {
 	Placed    bool    `json:"placed"`
 	// TicketID is the leg's ticket number (protocol 8); kept only when ticketIDOf accepts it.
 	TicketID string `json:"ticket_id"`
-	// Place is how its live Place press was answered (roadmap 1b, optional); kept only when placeObsOf accepts it.
-	Place *placeObs `json:"place"`
+	// Place is how its live Place press was answered (roadmap 1b, optional); kept only when placeObsOfRaw accepts it. Raw,
+	// so a malformed place is dropped alone and never makes the final event (and its legs) a bad_event.
+	Place json.RawMessage `json:"place"`
 }
 
 // maxTicketID is the longest ticket id kept (characters).
@@ -1299,7 +1312,7 @@ func (o *botOrder) applyFinalLegs(legs []finalLeg) {
 			if id := ticketIDOf(fl.TicketID); id != "" {
 				l.TicketID = id
 			}
-			if p := placeObsOf(fl.Place); p != nil {
+			if p := placeObsOfRaw(fl.Place); p != nil {
 				l.Place = p
 			}
 			if fl.Odds > 0 {

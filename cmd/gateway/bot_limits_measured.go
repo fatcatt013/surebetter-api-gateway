@@ -182,11 +182,15 @@ func measuredCellsOf(legs []histLeg, codeID int64, nowMs int64) []measuredCell {
 }
 
 // legLevelLocked is the limit_level of a leg at book in o for agent codeID: the hand-set limit index entry when one
-// matches (always wins, also at Normal), else the measured level when the user's Measured limits switch is on and a
+// matches (always wins, also at Normal), 0 while the index is not cached, else the measured level when the user's Measured limits switch is on and a
 // scope has enough samples, else 0. b.mu must be held.
 func (b *botHub) legLevelLocked(codeID int64, o *botOrder, book string) int {
-	if lv, ok := limitLevelOf(b.limits[codeID], book, o.info.Sport, o.info.MarketType); ok {
+	idx, cached := b.limits[codeID]
+	if lv, ok := limitLevelOf(idx, book, o.info.Sport, o.info.MarketType); ok {
 		return lv
+	}
+	if !cached {
+		return 0 // the hand-set index could not be read: as before 1b, never a measured level that one of its entries might override
 	}
 	if !bookLimitsFrom(b.settingsLocked(o.userID).LimitsJSON).Measured {
 		return 0

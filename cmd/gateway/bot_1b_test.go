@@ -200,6 +200,10 @@ func TestLegLevel_IndexWinsAndSwitch(t *testing.T) {
 		t.Fatalf("switch off: %v", got)
 	}
 	b.settings[1] = accounts.BotSettings{LimitsJSON: `{"measured":true}`}
+	if got := b.limitLevelsLocked(7, o); got != [2]int{0, 0} {
+		t.Fatalf("switch on, the limit index not cached (unreadable): %v, want the levels as before 1b", got)
+	}
+	b.limits[7] = []limitEntry{}
 	if got := b.limitLevelsLocked(7, o); got != [2]int{2, 0} {
 		t.Fatalf("switch on: %v", got)
 	}
@@ -457,7 +461,7 @@ func TestAuto_StakeRoom(t *testing.T) {
 	e.agent(tipFortIdle...)
 	e.setAuto("dry", "", "", `{"atOnce":2,"perDay":20,"stakePerDay":0,"gapSec":0,"books":[],"perBook":{}}`)
 	e.controller(func(st *accounts.BotSettings) {
-		st.OrdersAtOnce, st.LimitsJSON = 2, `{"selectionCaps":{"fortuna":300}}`
+		st.OrdersAtOnce, st.LimitsJSON, st.OddsDrop = 2, `{"selectionCaps":{"fortuna":300}}`, "rearb"
 	})
 	e.bots.loadHistory(e.userID)
 	e.bots.mu.Lock()
@@ -468,6 +472,10 @@ func TestAuto_StakeRoom(t *testing.T) {
 	legs := o["legs"].([]any)
 	if legs[0].(map[string]any)["stake"] != 200.0 || legs[1].(map[string]any)["stake"] != 200.0 {
 		t.Fatalf("stakes %v / %v, want 200 each", legs[0].(map[string]any)["stake"], legs[1].(map[string]any)["stake"])
+	}
+	// Sized to the room, it goes strict even in keep mode: keep mode would size it again from the full bankroll.
+	if o["odds_drop"] != "strict" {
+		t.Fatalf("odds_drop %v, want strict for an order sized to the room", o["odds_drop"])
 	}
 	// The running order took the rest of the room on the same selection.
 	e.expect(e.arb2("tennis-live:bb", "T", 1), "stake_room", "No stake room at Fortuna: 0 < 500 Kč")
@@ -495,5 +503,52 @@ func TestMeasured_GetRoute(t *testing.T) {
 	s, b := limitIndexRequest(t, srv, "GET", path(id), token, "")
 	if s != 200 || !strings.HasPrefix(b, `{"measured":true,"cells":[{"bookmaker":"fortuna","sport":"ice-hockey","marketType":"TOTAL_GOALS","live":true,"n":1,"limited":1,`) {
 		t.Fatalf("one cell: %d %s", s, b)
+	}
+}
+
+// With the defaults (no cap, no reveal) the stake room never limits and never walks the history or the running orders;
+// an auto order within its room keeps keep mode.
+func TestStakeRoom_DefaultsNoLimit(t *testing.T) {
+	b, now := roomEnv(t, "")
+	b.mu.Lock()
+	o := roomOrder("o1", "ih:1", 500)
+	b.orders[o.id] = o
+	b.hist[1] = []histLeg{staked("fortuna-1", "ih:1", "f-under", 5000, now)}
+	if b.roomMayLimitLocked(1, "fortuna", "tipsport") {
+		t.Fatal("defaults: the room may limit")
+	}
+	if _, lim := b.roomLocked(1, 7, "fortuna-1", selOf(o, 1), ""); lim {
+		t.Fatal("defaults: limited")
+	}
+	b.mu.Unlock()
+
+	e := newAutoEnv(t, "B")
+	e.agent(tipFortIdle...)
+	e.setAuto("dry", "", "", `{"atOnce":2,"perDay":20,"stakePerDay":0,"gapSec":0,"books":[],"perBook":{}}`)
+	e.controller(func(st *accounts.BotSettings) {
+		st.OrdersAtOnce, st.LimitsJSON, st.OddsDrop = 2, `{"selectionCaps":{"fortuna":100000}}`, "rearb"
+	})
+	if got := e.sendNext(e.arb2("tennis-live:aa", "T", 1)); got["odds_drop"] != "rearb" {
+		t.Fatalf("odds_drop %v, want rearb for an order within its room", got["odds_drop"])
+	}
+}
+
+// A malformed place is dropped alone: the final event and its legs still count.
+func TestHistory_MalformedPlaceKeepsEvent(t *testing.T) {
+	e := newAutoEnv(t, "C")
+	e.agent(tipFortIdle...)
+	e.controller(func(st *accounts.BotSettings) { st.DryRun = false })
+	e.setAuto("live", "", "", `{"atOnce":1,"perDay":20,"stakePerDay":0,"gapSec":0,"books":[],"perBook":{}}`)
+	o := e.sendNext(e.arb2("tennis-live:aa", "T", 1))
+	id := o["order_id"].(string)
+	e.event(`{"order_id":"` + id + `","event":"placed","legs":[` +
+		`{"bookmaker":"tipsport","stake":480,"odds":2.1,"placed":true,"place":{"result":"confirmed","ms":"soon"}},` +
+		`{"bookmaker":"fortuna","stake":500,"odds":2.1,"placed":true,"place":[1]}]}`)
+	var legsJSON string
+	if err := e.db.QueryRow(`SELECT legs_json FROM bot_orders WHERE id = ?`, id).Scan(&legsJSON); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(legsJSON, `"place"`) || !strings.Contains(legsJSON, `"stake":480`) {
+		t.Fatalf("legs_json %s", legsJSON)
 	}
 }

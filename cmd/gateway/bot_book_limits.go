@@ -114,3 +114,15 @@ func placeObsOf(p *placeObs) *placeObs {
 	}
 	return out
 }
+
+// placeObsOfRaw is a final leg's raw place as it is kept (placeObsOf): nil when absent, null or not that shape.
+func placeObsOfRaw(raw json.RawMessage) *placeObs {
+	if len(raw) == 0 {
+		return nil
+	}
+	var p placeObs
+	if json.Unmarshal(raw, &p) != nil {
+		return nil
+	}
+	return placeObsOf(&p)
+}

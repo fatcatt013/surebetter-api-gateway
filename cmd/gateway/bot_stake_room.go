@@ -60,6 +60,9 @@ func (b *botHub) roomLocked(userID, codeID int64, windowID string, sel selection
 		}
 		return 0, false
 	}
+	if capKc <= 0 && !anyReveal(hist, sel.book) {
+		return 0, false // no cap and no reveal: no limit, without walking the running orders (the defaults' hot path)
+	}
 	from := b.now().Add(-roomWindow).UnixMilli()
 	type stakeAt struct {
 		stake float64
@@ -117,6 +120,29 @@ func (b *botHub) roomLocked(userID, codeID int64, windowID string, sel selection
 		return 0, false
 	}
 	return math.Max(0, room), true
+}
+
+// anyReveal: one of hist's legs at book carries a revealed maximum stake (none until an adapter reads one, spec §4).
+func anyReveal(hist []histLeg, book string) bool {
+	for i := range hist {
+		if p := hist[i].place; p != nil && p.MaxStake > 0 && hist[i].book == book {
+			return true
+		}
+	}
+	return false
+}
+
+// roomMayLimitLocked: userID's stake room may limit a leg at one of books (a cap for it, a revealed maximum there, or
+// the history not loaded with a cap). false: the room is no limit for any of them, as before roadmap 1b. b.mu must be held.
+func (b *botHub) roomMayLimitLocked(userID int64, books ...string) bool {
+	caps := bookLimitsFrom(b.settingsLocked(userID).LimitsJSON).SelectionCaps
+	hist := b.hist[userID]
+	for _, book := range books {
+		if caps[book] > 0 || anyReveal(hist, book) {
+			return true
+		}
+	}
+	return false
 }
 
 // roomOK: agent codeID's window windowID has room for o's leg i (no limit, or a room ≥ its stake). b.mu must be held.
