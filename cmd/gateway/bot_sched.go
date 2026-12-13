@@ -158,7 +158,8 @@ type botOrderMsg struct {
 	StartTime int64 `json:"start_time,omitempty"`
 	// ClockZones and Clocks (protocol 14, roadmap 1d): the no-bet zones of the order's sport and the clock readings
 	// the gateway found it outside them with (each reading's age_ms set at the send); omitted when the order carries
-	// no zones. The agent checks them again at its commit.
+	// no zones. The agent checks them again at its commit. A live order of a sport with a late part (lateClockSports)
+	// carries Clocks also without zones (the agent's late-game rules; an older agent ignores them).
 	ClockZones []clockZone    `json:"clock_zones,omitempty"`
 	Clocks     []clockReading `json:"clocks,omitempty"`
 }
@@ -285,7 +286,8 @@ type botOrder struct {
 	// mode never re-sizes it from the full bankroll back over the room.
 	roomSized bool
 	// clockZones and clocks: the no-bet zones it carries to the agent and the readings it was found outside them with
-	// (clock_zones.go); nil = none. With zones it goes only to a protocol-14 agent (agentTakes).
+	// (clock_zones.go), or for a sport with a late part the readings without zones; nil = none. With zones it goes only
+	// to a protocol-14 agent (agentTakes); readings alone go to any.
 	clockZones []clockZone
 	clocks     []clockReading
 }
@@ -305,10 +307,7 @@ func (o *botOrder) message(st accounts.BotSettings, windows [2]string, levels [2
 	msg := botOrderMsg{OrderID: o.id, ArbKey: o.arbKey, DryRun: st.DryRun || o.forceDry, MarketType: o.info.MarketType, Line: o.info.Line,
 		IsLive: o.info.IsLive, Sport: o.info.Sport, Match: o.info.Match, Rounding: o.info.Rounding, MaxLeg: st.MaxLeg,
 		RulesOn: rules, OddsDrop: o.oddsDropUnder(st), Bankroll: o.info.Bankroll, MaxOrder: st.MaxOrder, Source: o.sourceOrApp(),
-		MatchState: o.info.MatchState, StartTime: o.info.StartTime, ClockZones: o.clockZones}
-	if len(o.clockZones) > 0 {
-		msg.Clocks = o.clocks // ages set by trySendLocked
-	}
+		MatchState: o.info.MatchState, StartTime: o.info.StartTime, ClockZones: o.clockZones, Clocks: o.clocks} // clock ages set by trySendLocked
 	if o.info.MinProfitPct > 0 {
 		min := o.info.MinProfitPct
 		msg.MinProfitPct = &min
@@ -571,9 +570,9 @@ func (b *botHub) submit(userID int64, in botOrderIn) (submitted, error) {
 	}
 	if b.clocks != nil && in.IsLive {
 		b.mu.Lock()
-		zoned := len(zonesFor(b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport))) > 0
+		clocked := clocksFor(b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport))
 		b.mu.Unlock()
-		if zoned { // read its clock now when the cache has never read it (outside b.mu, at most 1 s)
+		if clocked { // read its clock now when the cache has never read it (outside b.mu, at most 1 s)
 			b.clocks.Prefetch(context.Background(), orderEventID(in))
 		}
 	}
@@ -635,14 +634,20 @@ func (b *botHub) submitLocked(userID int64, in botOrderIn, fx *effects) (submitt
 		info: infoOf(in), created: now, dayChecked: dayChecked, source: sourceApp, eventID: orderEventID(in)}
 	o.oddsDrop = oddsDropOf(st, o.info)
 	o.score = b.currentScore(in.ArbKey)
-	if in.IsLive { // the no-bet zones (clock_zones.go): inside or unknown is shown, outside goes with the zones
-		if zones := zonesFor(b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport)); len(zones) > 0 {
-			readings := b.peekClocks(o.eventID, now.UnixMilli())
+	// The no-bet zones (clock_zones.go): inside or unknown is shown, outside goes with the zones. A sport with a late part
+	// sends the readings with or without zones (the agent's late-game rules).
+	if cfg, sport := b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport); in.IsLive && clocksFor(cfg, sport) {
+		readings := b.peekClocks(o.eventID, now.UnixMilli())
+		inZone := false
+		if zones := zonesFor(cfg, sport); len(zones) > 0 {
 			if res, text := zoneCheck(zones, readings, now.UnixMilli()); res != zoneOut {
-				o.info.ClockZone = text
+				o.info.ClockZone, inZone = text, true
 			} else {
-				o.clockZones, o.clocks = zones, readingsWithAge(readings, now.UnixMilli())
+				o.clockZones = zones
 			}
+		}
+		if !inZone || lateClockSports[sport] {
+			o.clocks = readingsWithAge(readings, now.UnixMilli())
 		}
 	}
 	for _, l := range in.Legs {

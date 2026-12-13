@@ -149,7 +149,8 @@ func TestClockZones_HandOrders(t *testing.T) {
 		return a.Zone, o
 	}
 	zone, o := post(body("football-live:in", true))
-	if zone != "No-bet zone · Tipsport 86′ · from 85′" || o["clock_zones"] != nil || o["clocks"] != nil {
+	// football has a late part: the readings go along without the zones (the agent's late-game rules)
+	if zone != "No-bet zone · Tipsport 86′ · from 85′" || o["clock_zones"] != nil || len(o["clocks"].([]any)) != 1 {
 		t.Fatalf("inside: zone %q, order %v", zone, o)
 	}
 	var info string
@@ -168,5 +169,58 @@ func TestClockZones_HandOrders(t *testing.T) {
 	zone, o = post(body("football:pre", false))
 	if zone != "" || o["clock_zones"] != nil {
 		t.Fatalf("prematch: zone %q, order %v", zone, o)
+	}
+}
+
+// The late-game rules (owner 2026-12-13): a live order of a sport with a late part carries the clock readings without
+// any zones, to any agent (no protocol gate: an older agent ignores them), by hand and in auto mode. Ice hockey,
+// tennis and prematch orders carry none.
+func TestLateClocks_WithoutZones(t *testing.T) {
+	e := newAutoEnv(t, "B")
+	now := e.clk.now().UnixMilli()
+	nfl := []clockReading{{Book: "synottip", Period: 4, ClockS: 50 * 60, At: now - 4_000}}
+	e.bots.clocks = &fakeClocks{by: map[string][]clockReading{
+		"american-football-live:nfl": nfl,
+		"football-live:f1":           {{Book: "tipsport", Period: 2, ClockS: 86 * 60, At: now + 3_600_000 - 1_000}}, // read after the hour below
+		"ice-hockey-live:h1":         {{Book: "tipsport", Period: 3, ClockS: 55 * 60, At: now - 1_000}},
+		"football:pre":               {{Book: "tipsport", Period: 2, ClockS: 86 * 60, At: now + 3_600_000 - 1_000}},
+	}}
+	e.agent(tipFortIdle...) // protocol 2
+	e.controller(func(st *accounts.BotSettings) { st.OrdersAtOnce = 5 })
+	e.setAuto("dry", "", "", "")
+	o := e.sendNext(e.arb2("american-football-live:nfl", "TOTAL_POINTS", 55.5))
+	js, _ := json.Marshal(o["clocks"])
+	if want := `[{"age_ms":4000,"at":` + fmt.Sprint(now-4_000) + `,"book":"synottip","clock_s":3000,"period":4}]`; string(js) != want || o["clock_zones"] != nil {
+		t.Fatalf("auto NFL order clocks\n got  %s\n want %s (zones %v)", js, want, o["clock_zones"])
+	}
+	e.event(fmt.Sprintf(`{"order_id":%q,"event":"stopped","reason":"x"}`, o["order_id"]))
+	e.clk.t = e.clk.t.Add(time.Hour)
+	e.agent(tipFortIdle...)
+	o = e.sendNext(e.arb2("ice-hockey-live:h1", "TOTAL_GOALS", 5.5))
+	if _, ok := o["clocks"]; ok {
+		t.Fatalf("ice hockey is never late: no clocks, got %v", o)
+	}
+	e.event(fmt.Sprintf(`{"order_id":%q,"event":"stopped","reason":"x"}`, o["order_id"]))
+	e.setAuto("off", "", "", "")
+
+	post := func(ev, sport string, live bool) map[string]any {
+		t.Helper()
+		b := fmt.Sprintf(`{"arb_key":"%s:TOTAL_GOALS:2.5","event_id":%q,"is_live":%v,"sport":%q,"legs":[%s,%s]}`, ev, ev, live, sport,
+			legJSON("tipsport", "s1", 2.1, 100), legJSON("fortuna", "s2", 2.05, 102))
+		if s, r := postOrder(t, e.srv, e.token, b); s != 202 || strings.Contains(r, `"zone"`) {
+			t.Fatalf("order: %d %s", s, r)
+		}
+		o := nextOrder(t, e.bot)
+		e.event(fmt.Sprintf(`{"order_id":%q,"event":"stopped","reason":"x"}`, o["order_id"]))
+		return o
+	}
+	if o := post("football-live:f1", "football", true); o["clock_zones"] != nil || o["clocks"] == nil || len(o["clocks"].([]any)) != 1 {
+		t.Fatalf("hand football order: %v", o)
+	}
+	if o := post("football:pre", "football", false); o["clocks"] != nil {
+		t.Fatalf("prematch: %v", o)
+	}
+	if o := post("ice-hockey-live:h1", "ice-hockey", true); o["clocks"] != nil {
+		t.Fatalf("hand hockey order: %v", o)
 	}
 }

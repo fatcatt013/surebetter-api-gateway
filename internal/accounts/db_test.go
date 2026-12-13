@@ -737,3 +737,52 @@ func TestMigrate_17BotAlertsKindBalance(t *testing.T) {
 		t.Fatalf("copy left: %d (err %v)", n, err)
 	}
 }
+
+// Migration 26 switches the late-game rule on for every user with rule 1 or rule 6 on, once.
+func TestMigrate_LateGameRuleOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qs := append([]string{}, migrations[:25]...)
+	qs = append(qs, `PRAGMA user_version = 25`)
+	rules := map[int]string{
+		1: `["outlier-first","totals-over-first","likely-first","strict-first"]`, // the owner's, 2026-12-13
+		2: `["btts-yes-first"]`,
+		3: `["likely-first"]`,
+		4: `[]`,
+		5: `["totals-over-first","late-likely-first"]`,
+		6: `not json`,
+	}
+	for id, r := range rules {
+		qs = append(qs, fmt.Sprintf(`INSERT INTO users (id, email, password_hash, role, created_at) VALUES (%d, 'u%d@example.com', 'x', 'user', 0)`, id, id),
+			fmt.Sprintf(`INSERT INTO bot_settings (user_id, rules_on, updated_at) VALUES (%d, '%s', 0)`, id, r))
+	}
+	for _, q := range qs {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%.60s: %v", q, err)
+		}
+	}
+	db.Close()
+
+	db, err = OpenDB(path)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defer db.Close()
+	want := map[int]string{
+		1: `["outlier-first","totals-over-first","likely-first","strict-first","late-likely-first"]`,
+		2: `["btts-yes-first","late-likely-first"]`,
+		3: `["likely-first"]`,
+		4: `[]`,
+		5: `["totals-over-first","late-likely-first"]`,
+		6: `not json`,
+	}
+	for id, w := range want {
+		var got string
+		if err := db.QueryRow(`SELECT rules_on FROM bot_settings WHERE user_id = ?`, id).Scan(&got); err != nil || got != w {
+			t.Errorf("user %d: rules_on %s (err %v), want %s", id, got, err, w)
+		}
+	}
+}

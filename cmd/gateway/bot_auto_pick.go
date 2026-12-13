@@ -461,17 +461,19 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		return skip("after_goal", text)
 	}
 	// The no-bet zones of the sport (clock_zones.go): inside, or the clock unknown, is a skip; outside, the order
-	// carries them and the readings to the agent.
+	// carries them and the readings to the agent. A sport with a late part carries the readings without zones too (the
+	// agent's late-game rules).
 	var zones []clockZone
 	var readings []clockReading
-	if line.Live {
+	if line.Live && clocksFor(cfg, line.Sport) {
+		readings = b.peekClocks(opp.EventID, nowMs)
 		if zs := zonesFor(cfg, line.Sport); len(zs) > 0 {
-			readings = b.peekClocks(opp.EventID, nowMs)
 			if res, text := zoneCheck(zs, readings, nowMs); res != zoneOut {
 				return skip(res, text)
 			}
-			zones, readings = zs, readingsWithAge(readings, nowMs)
+			zones = zs
 		}
+		readings = readingsWithAge(readings, nowMs)
 	}
 	for _, s := range r.Stakes {
 		if s.SourceID == "" || s.MatchURL == "" {

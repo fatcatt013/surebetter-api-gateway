@@ -486,6 +486,13 @@ var migrations = []string{
 	// 25: the bookmaker limits of the bot settings (roadmap 1b, spec 2026-12-13-bot-1b-measured-limits-stake-room-design.md):
 	// a JSON object {"measured": bool, "selectionCaps": {"<book>": Kč}}; '' = the defaults (measured off, no caps).
 	`ALTER TABLE bot_settings ADD COLUMN limits_json TEXT NOT NULL DEFAULT '';`,
+	// 26: the late-game rule (owner 2026-12-13, order fed80c78; surebettor-bot src/flows/lateGame.ts) switched on for
+	// every user who has rule 1 (totals-over-first) or rule 6 (btts-yes-first) on, the rules it takes over from late in
+	// a match: its switch id appended to rules_on (never twice, never past the 20 ids a user may switch on).
+	`UPDATE bot_settings SET rules_on = json_insert(rules_on, '$[#]', 'late-likely-first')
+	WHERE json_valid(rules_on) AND json_type(rules_on) = 'array' AND json_array_length(rules_on) < 20
+		AND EXISTS (SELECT 1 FROM json_each(bot_settings.rules_on) WHERE value IN ('totals-over-first', 'btts-yes-first'))
+		AND NOT EXISTS (SELECT 1 FROM json_each(bot_settings.rules_on) WHERE value = 'late-likely-first');`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

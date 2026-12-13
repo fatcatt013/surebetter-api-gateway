@@ -329,6 +329,15 @@ func readingsWithAge(rs []clockReading, nowMs int64) []clockReading {
 	return out
 }
 
+// lateClockSports are the base sports whose live orders carry the clock readings even without zones: the bot's
+// late-game rules (surebettor-bot src/flows/lateGame.ts, owner 2026-12-13) read them. Ice hockey is not one (never late).
+var lateClockSports = map[string]bool{"football": true, "futsal": true, "handball": true, "basketball": true, "american-football": true}
+
+// clocksFor: a live order or arb of sport (the base sport) reads the match clock: the sport has zones or a late part.
+func clocksFor(cfg autoSettings, sport string) bool {
+	return len(zonesFor(cfg, sport)) > 0 || lateClockSports[sport]
+}
+
 // zonesFor is the user's zones for an order or arb of sport (the base sport), nil = none.
 func zonesFor(cfg autoSettings, sport string) []clockZone {
 	return cfg.ClockZones[sport]
