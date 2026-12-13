@@ -165,7 +165,7 @@ func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*bo
 		return nil, row, errNotLive
 	}
 	stored := append([]storedLeg(nil), o.legs...)
-	o.applyFinalLegs(in.Legs)
+	o.applyFinalLegs(in.Event, in.Legs)
 	notLeg, played := -1, 0
 	for i, l := range o.legs {
 		if l.Released {

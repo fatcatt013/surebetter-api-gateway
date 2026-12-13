@@ -103,13 +103,57 @@ func placedLedgerLegs(orderID string, userID, codeID int64, source string, info 
 	return out
 }
 
-// ledgerOnEndLocked queues the ledger rows of a live order that ended with legs reported placed (placed_at = now, the
+// endLedgerLegs are the ledger rows of an order that ended in state, all placed at placedAt: its legs reported placed
+// (open), and on a cashed_out end (an in-pair cashout the agent confirmed: stuck mode's or the giant error's) each
+// placed leg with its confirmed amount (storedLeg.Cashout) settled cashed_out with that payout, and each leg reported
+// not placed (never rule 5's released leg) not_placed, both result source bot at placedAt. The results checks then no
+// longer list them (open legs only); a later bot read of the same ticket replaces the result in place (one row, never
+// counted twice) and a leg the owner set by hand is never changed.
+func endLedgerLegs(orderID string, userID, codeID int64, source string, info orderInfo, state string, legs []storedLeg,
+	placedAt int64) []accounts.BotLedgerLeg {
+	out := placedLedgerLegs(orderID, userID, codeID, source, info, legs, placedAt)
+	if state != "cashed_out" {
+		return out
+	}
+	at := placedAt
+	for j := range out {
+		if c := legs[out[j].Leg].Cashout; c != nil {
+			out[j].Result, out[j].Payout, out[j].SettledAt, out[j].ResultSource = "cashed_out", roundPtr(*c, 2), &at, "bot"
+		}
+	}
+	for i, l := range legs {
+		if l.Placed != nil && !*l.Placed && !l.Released {
+			nl := ledgerLeg(orderID, userID, codeID, source, info, i, l, placedAt)
+			nl.Result, nl.SettledAt, nl.ResultSource = notPlaced, &at, "bot"
+			out = append(out, nl)
+		}
+	}
+	slices.SortFunc(out, func(x, y accounts.BotLedgerLeg) int { return x.Leg - y.Leg })
+	return out
+}
+
+// cashoutSettled: o, ended cashed_out, is wholly known: one leg reported placed with the amount the agent confirmed
+// cashing it out for (storedLeg.Cashout) and every other leg reported not placed. Its ledger is settled at the end
+// (endLedgerLegs): nothing is left to check.
+func (o *botOrder) cashoutSettled(state string) bool {
+	if state != "cashed_out" || o.dryRun || placedLegs(o.legs) != 1 {
+		return false
+	}
+	for _, l := range o.legs {
+		if l.Placed == nil || (*l.Placed && l.Cashout == nil) {
+			return false
+		}
+	}
+	return true
+}
+
+// ledgerOnEndLocked queues the ledger rows of a live order that ended in state (endLedgerLegs, placed_at = now, the
 // final event's time), after its row's end. A dry run adds none. b.mu must be held.
-func (b *botHub) ledgerOnEndLocked(o *botOrder, now int64, fx *effects) {
+func (b *botHub) ledgerOnEndLocked(o *botOrder, state string, now int64, fx *effects) {
 	if o.dryRun || b.acc == nil {
 		return
 	}
-	legs := placedLedgerLegs(o.id, o.userID, o.codeID, o.sourceOrApp(), o.info, o.legs, now)
+	legs := endLedgerLegs(o.id, o.userID, o.codeID, o.sourceOrApp(), o.info, state, o.legs, now)
 	if len(legs) > 0 {
 		fx.write(func() error { return b.acc.InsertBotLedgerLegs(legs) })
 	}
@@ -147,7 +191,7 @@ func (b *botHub) backfillLedger() {
 	var legs []accounts.BotLedgerLeg
 	for _, r := range rows {
 		info, stored := orderInfoOf(r)
-		legs = append(legs, placedLedgerLegs(r.ID, r.UserID, r.CodeID, r.Source, info, stored, orderPlacedAt(r))...)
+		legs = append(legs, endLedgerLegs(r.ID, r.UserID, r.CodeID, r.Source, info, r.State, stored, orderPlacedAt(r))...)
 	}
 	b.dbMu.Lock()
 	err = b.acc.InsertBotLedgerLegs(legs)

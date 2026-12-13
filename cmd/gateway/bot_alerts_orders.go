@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -93,12 +95,72 @@ func (b *botHub) alertOrderEndLocked(o *botOrder, state, reason string, pausing 
 			Detail: joinDetail("Order "+shortID(o.id), o.info.Match, where, reason)}, nil, fx)
 	case state == "placed" || state == "cashed_out" || (state == "stopped" && o.accepted):
 		d := joinDetail("Order "+shortID(o.id), o.info.Match, where)
-		if state != "placed" {
+		switch {
+		case o.cashoutSettled(state):
+			d = joinDetail(d, cashoutSummary(o.legs), cashoutWhy(reason))
+		case state != "placed":
 			d = joinDetail(d, reason)
 		}
 		b.raiseLocked(o.userID, botAlert{Kind: alertOrder, Severity: severityInfo, AgentID: o.codeID, OrderID: o.id,
 			Title: orderResultTitles[state], Detail: d}, nil, fx)
 	}
+}
+
+// kcAmount is an amount in Kč as the alerts write it: whole Kč grouped by thousands ("1 150"), else 2 decimals
+// ("384.50").
+func kcAmount(v float64) string {
+	c := int64(math.Round(math.Abs(v) * 100))
+	s := fmtKc(c / 100)
+	if c%100 != 0 {
+		s += fmt.Sprintf(".%02d", c%100)
+	}
+	return s
+}
+
+// cashoutResultText is an order's result after a cashout: "loss −16 Kč", "profit +20 Kč" or "result 0 Kč".
+func cashoutResultText(r float64) string {
+	switch c := math.Round(r * 100); {
+	case c < 0:
+		return "loss −" + kcAmount(r) + " Kč"
+	case c > 0:
+		return "profit +" + kcAmount(r) + " Kč"
+	}
+	return "result 0 Kč"
+}
+
+// cashoutSummary is the detail of an order ended in a confirmed cashout with its amount (cashoutSettled): "Tipsport
+// cashed out 400 → 384 Kč · Fortuna not placed · loss −16 Kč" (rule 5's released leg is not named).
+func cashoutSummary(legs []storedLeg) string {
+	var parts []string
+	var result float64
+	for _, l := range legs {
+		switch {
+		case l.Placed != nil && *l.Placed && l.Cashout != nil:
+			parts = append(parts, bookLabel(l.Bookmaker)+" cashed out "+kcAmount(l.Stake)+" → "+kcAmount(*l.Cashout)+" Kč")
+			result += *l.Cashout - l.Stake
+		case !l.Released:
+			parts = append(parts, bookLabel(l.Bookmaker)+" not placed")
+		}
+	}
+	return joinDetail(append(parts, cashoutResultText(result))...)
+}
+
+// cashoutWhy is the agent's reason of a confirmed cashout without its own cashout parts (cashoutSummary says them):
+// the parts before "<first leg> cashed out" / "cashed out <amount>" (why the other leg was not placed: "Fortuna
+// rejected the ticket: odds changed 2.26 → 2.19"; "Giant error"), and a stake mismatch after them.
+func cashoutWhy(reason string) string {
+	var kept []string
+	cut := false
+	for _, p := range strings.Split(reason, " · ") {
+		if !cut && (strings.HasSuffix(p, " cashed out") || strings.HasPrefix(p, "cashed out ")) {
+			cut = true
+			continue
+		}
+		if !cut || strings.Contains(p, botStakeMismatchText) {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, " · ")
 }
 
 // alertStuckLocked raises the attention alert of a real order that entered stuck mode. b.mu must be held.

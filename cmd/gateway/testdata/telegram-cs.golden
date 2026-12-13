@@ -144,6 +144,10 @@ https://sb.example/app/bots/orders?order=c1c1c1c1deadbeef
 🟢 Cashout · Příkaz c1c1c1c1 · Sparta Praha – Slavia Praha · Tipsport 1, Betano 1 (Home PC) · Odds dropped on Betano · 14:32
 https://sb.example/app/bots/orders?order=c1c1c1c1deadbeef
 
+── alert order: cashed out confirmed (stuck mode) ──
+🟢 Cashout · Příkaz 196aa0a6 · Sparta Praha – Slavia Praha · Tipsport 1, Fortuna 1 (Home PC) · Tipsport vyplaceno 400 → 384 Kč · Fortuna nevsazeno · ztráta −16 Kč · Fortuna: tiket odmítnut, kurz se změnil 2.26 → 2.19 · 14:32
+https://sb.example/app/bots/orders?order=196aa0a605716a3f
+
 ── alert order: stopped ──
 🟢 Zastaveno · Příkaz c1c1c1c1 · Sparta Praha – Slavia Praha · Tipsport 1, Betano 1 (Home PC) · zrušeno · 14:32
 https://sb.example/app/bots/orders?order=c1c1c1c1deadbeef

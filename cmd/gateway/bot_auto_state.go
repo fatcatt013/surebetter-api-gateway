@@ -224,12 +224,18 @@ func (d *autoDay) lastRec(keep func(*autoRec) bool) *autoRec {
 const autoStreakStops = 5
 
 // autoOrderEndedLocked applies the auto pause triggers of o ending in state: outcome_unknown, a one-sided result, and
-// the stop streak of auto orders (a placed auto order resets it). b.mu must be held.
+// the stop streak of auto orders (a placed auto order resets it). A confirmed cashout (cashed_out: the agent ends it so
+// only once the site confirmed the cashout) leaves no bet open, so it never pauses; with its amount known
+// (cashoutSettled) it also lifts the "Stuck order" pause this order raised (autoUnpauseStuckLocked). b.mu must be held.
 func (b *botHub) autoOrderEndedLocked(o *botOrder, state string, fx *effects) {
 	rec := autoRec{state: state, legs: o.legs}
 	switch {
 	case state == "outcome_unknown":
 		b.autoPauseLocked(o.userID, "Outcome unknown · order "+shortID(o.id), o.id, o.codeID, o.dryRun, fx)
+	case state == "cashed_out":
+		if o.cashoutSettled(state) {
+			b.autoUnpauseStuckLocked(o, fx)
+		}
 	case rec.oneSided():
 		b.autoPauseLocked(o.userID, "One leg placed · order "+shortID(o.id), o.id, o.codeID, o.dryRun, fx)
 	}
@@ -250,7 +256,41 @@ func (b *botHub) autoOrderEndedLocked(o *botOrder, state string, fx *effects) {
 
 // autoStuckLocked applies the stuck trigger: o's first flow with stuck not null. b.mu must be held.
 func (b *botHub) autoStuckLocked(o *botOrder, fx *effects) {
-	b.autoPauseLocked(o.userID, "Stuck order · order "+shortID(o.id), o.id, o.codeID, o.dryRun, fx)
+	b.autoPauseLocked(o.userID, stuckPauseReason(o.id), o.id, o.codeID, o.dryRun, fx)
+}
+
+// stuckPauseReason is the auto pause reason of order id's stuck trigger.
+func stuckPauseReason(id string) string { return "Stuck order · order " + shortID(id) }
+
+// autoUnpauseStuckLocked ends the auto pause that o's own stuck mode raised, now that o ended in a confirmed cashout
+// with its amount (owner 2026-12-13, order 196aa0a6): only when the pause's reason is o's stuck trigger and o is the
+// only order that paused it. Another order's pause, or one another order joined since, stays for the owner's Resume.
+// As Resume: the reason and ids are cleared, the open "Auto paused" alerts resolved, {"type":"bot"} sent. b.mu must be
+// held.
+func (b *botHub) autoUnpauseStuckLocked(o *botOrder, fx *effects) {
+	st, ok := b.settings[o.userID]
+	if !ok || st.AutoPausedReason != stuckPauseReason(o.id) || !slices.Equal(pausedOrdersOf(st.AutoPausedOrders), []string{o.id}) {
+		return
+	}
+	st.AutoPausedReason, st.AutoPausedOrders = "", "[]"
+	b.saveSettingsLocked(o.userID, st, fx)
+	fx.notify(o.userID)
+	log.Info().Int64("user", o.userID).Str("order_id", o.id).Msg("bot auto resumed: the stuck order's cashout is confirmed")
+	if b.acc == nil {
+		return
+	}
+	userID, at := o.userID, b.now().UnixMilli()
+	var rows []accounts.BotAlertRow
+	fx.write(func() error {
+		var err error
+		rows, err = b.acc.ResolveBotAlertsTitled(userID, titleAutoPaused, at)
+		return err
+	})
+	fx.later = append(fx.later, func() {
+		for _, row := range rows {
+			b.reg.sendUser(userID, alertMessage(alertOfRow(row)))
+		}
+	})
 }
 
 // autoPauseLocked pauses userID's auto mode with reason, for orderID ("" = the streak) of agent codeID, unless the

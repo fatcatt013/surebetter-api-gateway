@@ -242,6 +242,10 @@ type storedLeg struct {
 	// Place is how the leg's live Place press was answered (a final event's legs[].place, roadmap 1b; placeObsOf):
 	// the measured limits' sample and a revealed maximum stake. nil = none reported. Never sent to an agent.
 	Place *placeObs `json:"place,omitempty"`
+	// Cashout is the confirmed cashout amount of this placed leg (Kč), from a cashed_out final event's legs[].cashout
+	// (stuck mode's or the giant error's in-pair cashout, bot 2026-12-13); nil = none reported. The ledger stores it as
+	// the leg's result (cashed_out, payout = Cashout) when the order ends. Never sent to an agent.
+	Cashout *float64 `json:"cashout,omitempty"`
 }
 
 // botOrder is a waiting or running order, in memory until its final state.
@@ -1049,7 +1053,7 @@ func (b *botHub) endLocked(o *botOrder, state, reason string, relay bool, fx *ef
 		id, legs, stake := o.id, o.legsJSON(), o.countedStake(state)
 		fx.write(func() error { return b.acc.EndBotOrder(id, state, reason, legs, stake, now.UnixMilli()) })
 	}
-	b.ledgerOnEndLocked(o, now.UnixMilli(), fx)
+	b.ledgerOnEndLocked(o, state, now.UnixMilli(), fx)
 	b.histOnEndLocked(o, state, now.UnixMilli())
 	if relay {
 		b.relayLocked(fx, o, botEventMsg{Event: state, Reason: reason})
@@ -1064,6 +1068,29 @@ func (b *botHub) endLocked(o *botOrder, state, reason string, relay bool, fx *ef
 	}
 	b.autoTrackLocked(o, state)
 	b.autoOrderEndedLocked(o, state, fx)
+	b.cashoutCheckedLocked(o, state, now.UnixMilli(), fx)
+}
+
+// cashoutCheckedLocked marks a stuck order that ended in a confirmed cashout with its amount (cashoutSettled) checked:
+// its ledger is settled at the end, so nothing is left to check on the bookmaker (as the standalone cashout,
+// cashed_out_late). After the writes the agent is told ({"type":"routine"}: it clears the windows' needs-check flag)
+// and the order's open attention alerts ("Stuck order") are resolved. b.mu must be held.
+func (b *botHub) cashoutCheckedLocked(o *botOrder, state string, now int64, fx *effects) {
+	if b.acc == nil || !o.cashoutSettled(state) || !checkableOf(state, o.dryRun, o.flow) {
+		return
+	}
+	userID, codeID, id := o.userID, o.codeID, o.id
+	fx.write(func() error {
+		_, err := b.acc.MarkBotOrderChecked(userID, id, now)
+		return err
+	})
+	fx.later = append(fx.later, func() {
+		b.mu.Lock()
+		b.sendRoutineLocked(userID, codeID)
+		b.mu.Unlock()
+		b.resolveOrderAlerts(userID, id)
+	})
+	log.Info().Int64("user", userID).Str("order_id", id).Msg("bot order: cashout confirmed, checked")
 }
 
 // pauseMsgOf is the {"type":"pause","id"} message (the id: botHub.pauseIDs).
@@ -1243,6 +1270,9 @@ type finalLeg struct {
 	// Place is how its live Place press was answered (roadmap 1b, optional); kept only when placeObsOfRaw accepts it. Raw,
 	// so a malformed place is dropped alone and never makes the final event (and its legs) a bad_event.
 	Place json.RawMessage `json:"place"`
+	// Cashout is the confirmed cashout amount of a placed leg on a cashed_out final event (optional); kept only when
+	// cashoutOf accepts it.
+	Cashout *float64 `json:"cashout"`
 }
 
 // maxTicketID is the longest ticket id kept (characters).
@@ -1297,10 +1327,23 @@ func validFinalLegs(legs []finalLeg) bool {
 	return true
 }
 
-// applyFinalLegs records what the agent really staked on o's legs: stake, odds (0 keeps the ordered
-// odds) and placed. A reported bookmaker that is not one of o's legs is ignored; a leg not reported
-// keeps its ordered stake and placed nil. countedStake then reads them.
-func (o *botOrder) applyFinalLegs(legs []finalLeg) {
+// cashoutOf is a final leg's cashout amount when it may be kept: on a cashed_out event, a placed leg, a finite amount
+// from 0 to the leg's win (stake · odds, the sites round: payoutSlack). nil otherwise.
+func cashoutOf(event string, fl finalLeg, stake, odds float64) *float64 {
+	if event != "cashed_out" || !fl.Placed || fl.Cashout == nil {
+		return nil
+	}
+	v := *fl.Cashout
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxKc || v > stake*odds+payoutSlack {
+		return nil
+	}
+	return roundPtr(v, 2)
+}
+
+// applyFinalLegs records what the agent really staked on o's legs (final event `event`): stake, odds (0 keeps the
+// ordered odds), placed, and a cashed_out event's confirmed cashout amount (cashoutOf). A reported bookmaker that is not
+// one of o's legs is ignored; a leg not reported keeps its ordered stake and placed nil. countedStake then reads them.
+func (o *botOrder) applyFinalLegs(event string, legs []finalLeg) {
 	for _, fl := range legs {
 		for i := range o.legs {
 			l := &o.legs[i]
@@ -1318,6 +1361,7 @@ func (o *botOrder) applyFinalLegs(legs []finalLeg) {
 			if fl.Odds > 0 {
 				l.Odds = fl.Odds
 			}
+			l.Cashout = cashoutOf(event, fl, l.Stake, l.Odds)
 		}
 	}
 }
@@ -1439,7 +1483,7 @@ func (b *botHub) event(userID, codeID int64, in botEventIn, flow string) error {
 		b.dispatchLocked(userID, fx)
 	}
 	if botEvents[in.Event] {
-		o.applyFinalLegs(in.Legs)
+		o.applyFinalLegs(in.Event, in.Legs)
 		b.endLocked(o, in.Event, in.Reason, false, fx)
 		b.dispatchLocked(userID, fx)
 	}

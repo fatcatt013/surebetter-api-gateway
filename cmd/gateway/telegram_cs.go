@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -108,7 +109,27 @@ var (
 	reLimitPart     = regexp.MustCompile(`^limit ([0-9  ]+ Kč)$`)
 	// the agent's stake mismatch (botStakeMismatchText): "Fortuna stake on the ticket 250 Kč, typed 25 Kč"
 	reStakeMismatch = regexp.MustCompile(`^(.+)` + regexp.QuoteMeta(botStakeMismatchText) + `([0-9  ]+ Kč), typed ([0-9  ]+ Kč)$`)
+	// a confirmed cashout's summary (cashoutSummary): "Tipsport cashed out 400 → 384 Kč", "Fortuna not placed",
+	// "loss −16 Kč", "profit +20 Kč"
+	reCashedOutPart = regexp.MustCompile(`^` + bookAlternation() + ` cashed out ([0-9  .]+) → ([0-9  .]+ Kč)$`)
+	reNotPlacedPart = regexp.MustCompile(`^` + bookAlternation() + ` not placed$`)
+	reLossPart      = regexp.MustCompile(`^loss (−[0-9  .]+ Kč)$`)
+	reProfitPart    = regexp.MustCompile(`^profit (\+[0-9  .]+ Kč)$`)
+	// the agent's refusals at Place (bot legReason): "Fortuna rejected the ticket: odds changed 2.26 → 2.19",
+	// "Fortuna refused the bet: Tiket nebyl vsazen"
+	reOddsChanged = regexp.MustCompile(`^` + bookAlternation() + ` rejected the ticket: odds changed ([0-9.]+ → [0-9.]+)$`)
+	reRefusedBet  = regexp.MustCompile(`^` + bookAlternation() + ` refused the bet: (.+)$`)
 )
+
+// bookAlternation is a regexp group of the bookmakers' display names (bookLabels): the parts above name only a book.
+func bookAlternation() string {
+	names := make([]string, 0, len(bookLabels))
+	for _, l := range bookLabels {
+		names = append(names, regexp.QuoteMeta(l))
+	}
+	slices.Sort(names)
+	return `(` + strings.Join(names, "|") + `)`
+}
 
 // alertDetailCS is an alert detail in Czech, part by part; a part it does not know stays as it is.
 func alertDetailCS(detail string) string {
@@ -147,6 +168,27 @@ func detailPartCS(p string) string {
 	}
 	if m := reStakeMismatch.FindStringSubmatch(p); m != nil {
 		return m[1] + ": na tiketu " + m[2] + ", zadáno " + m[3]
+	}
+	if m := reCashedOutPart.FindStringSubmatch(p); m != nil { // "Tipsport cashed out 400 → 384 Kč"
+		return m[1] + " vyplaceno " + m[2] + " → " + m[3]
+	}
+	if m := reNotPlacedPart.FindStringSubmatch(p); m != nil { // "Fortuna not placed"
+		return m[1] + " nevsazeno"
+	}
+	if m := reLossPart.FindStringSubmatch(p); m != nil { // "loss −16 Kč"
+		return "ztráta " + m[1]
+	}
+	if m := reProfitPart.FindStringSubmatch(p); m != nil { // "profit +20 Kč"
+		return "zisk " + m[1]
+	}
+	if p == "result 0 Kč" {
+		return "výsledek 0 Kč"
+	}
+	if m := reOddsChanged.FindStringSubmatch(p); m != nil { // "Fortuna rejected the ticket: odds changed 2.26 → 2.19"
+		return m[1] + ": tiket odmítnut, kurz se změnil " + m[2]
+	}
+	if m := reRefusedBet.FindStringSubmatch(p); m != nil { // "Fortuna refused the bet: Tiket nebyl vsazen"
+		return m[1] + ": sázka odmítnuta: " + m[2]
 	}
 	return p
 }

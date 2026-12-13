@@ -103,7 +103,7 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 	o := &botOrder{id: row.ID, userID: userID, codeID: row.CodeID, arbKey: row.ArbKey, state: "placed", stake: row.Stake, info: info,
 		legs: legs, flow: row.FlowJSON, source: rowSource(row.Source), eventID: row.EventID, accepted: true,
 		created: time.UnixMilli(row.CreatedAt), sent: time.UnixMilli(row.SentAt)}
-	o.applyFinalLegs(in.Legs)
+	o.applyFinalLegs(in.Event, in.Legs)
 	for i, l := range o.legs {
 		if l.Released {
 			continue
