@@ -56,7 +56,7 @@ func TestMatches(t *testing.T) {
 }
 
 func TestMatches_DropsArbsThatLoseAfterRounding(t *testing.T) {
-	a := Arb{Sport: "tennis", ProfitPct: 0, Stakes: legs(3, 33.34, 1.5, 66.66)}
+	a := Arb{Sport: "tennis", ProfitPct: 0, Stakes: legs(3, 33.19, 1.49, 66.81)}
 	if Matches(a, openFilter(), split(10000, 10), nowMs) {
 		t.Fatal("an arb losing money after rounding must not match")
 	}

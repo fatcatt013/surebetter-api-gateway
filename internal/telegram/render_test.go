@@ -99,10 +99,10 @@ func TestRender_NegativeProfitAndEUR(t *testing.T) {
 	now := sampleNow(t)
 	a := SampleArb(now)
 	a.ProfitPct = 0
-	a.Stakes = []Stake{{Bookmaker: "betano", Label: "A", DecimalOdds: 3, StakePct: 33.34}, {Bookmaker: "fortuna", Label: "B", DecimalOdds: 1.5, StakePct: 66.66}}
+	a.Stakes = []Stake{{Bookmaker: "betano", Label: "A", DecimalOdds: 3, StakePct: 33.19}, {Bookmaker: "fortuna", Label: "B", DecimalOdds: 1.49, StakePct: 66.81}}
 	bk := Bankroll{Mode: "split", Total: 10000, Currency: "EUR", Rounding: 10}
 	got := newTestRenderer(t).Render(View{Arb: a, Bankroll: bk, Now: now})
-	for _, want := range []string{"🟠 <b>-10 EUR</b> · <i>-0.10%</i>", "💰 10 000 EUR → 9 990 EUR (<b>-10 EUR</b>)", "🟨 <b>Fortuna</b> · <i>Game handicap ±3.5</i>", "<b><u>B</u></b>"} {
+	for _, want := range []string{"🟠 <b>-47 EUR</b> · <i>-0.47%</i>", "💰 10 000 EUR → 9 953 EUR (<b>-47 EUR</b>)", "🟨 <b>Fortuna</b> · <i>Game handicap ±3.5</i>", "<b><u>B</u></b>"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
