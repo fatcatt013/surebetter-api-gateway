@@ -76,6 +76,8 @@ type orderView struct {
 	EventID string `json:"eventId"`
 	// MatchState: the arb's match state the order was posted with (omitted when not sent = unknown).
 	MatchState string `json:"matchState,omitempty"`
+	// ClockZone: sent by hand inside a no-bet zone or with its clock unknown, the zone text (omitted otherwise).
+	ClockZone string `json:"clockZone,omitempty"`
 }
 
 // checkableOf: an ended (final state), real order that ended outcome_unknown or whose last flow has
@@ -107,7 +109,7 @@ func legViews(legs []storedLeg) []orderLegView {
 // flow, rule and playbook from the stored flow ("" = none).
 func (v orderView) withDetails(info orderInfo, flow string) orderView {
 	v.MarketType, v.Line, v.IsLive, v.Sport, v.Rounding = info.MarketType, info.Line, info.IsLive, info.Sport, info.Rounding
-	v.MatchState = info.MatchState
+	v.MatchState, v.ClockZone = info.MatchState, info.ClockZone
 	if v.Rounding == 0 {
 		v.Rounding = 1
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/surebetter/api-gateway/internal/accounts"
+	"github.com/surebetter/api-gateway/internal/arbfilter"
 )
 
 const (
@@ -154,6 +156,11 @@ type botOrderMsg struct {
 	MatchState string `json:"match_state,omitempty"`
 	// StartTime is the match's start (Unix ms); omitted when unknown (bankroll P2 contract §2.1).
 	StartTime int64 `json:"start_time,omitempty"`
+	// ClockZones and Clocks (protocol 14, roadmap 1d): the no-bet zones of the order's sport and the clock readings
+	// the gateway found it outside them with (each reading's age_ms set at the send); omitted when the order carries
+	// no zones. The agent checks them again at its commit.
+	ClockZones []clockZone    `json:"clock_zones,omitempty"`
+	Clocks     []clockReading `json:"clocks,omitempty"`
 }
 
 // orderInfo is an order's display fields and the arb's fields the agent gets (bot_orders.info_json).
@@ -178,6 +185,9 @@ type orderInfo struct {
 	MatchState string `json:"matchState,omitempty"`
 	// StartTime is the match's start (Unix ms, 0 = unknown): the bankroll's expected end of a leg (legExpectedEnd).
 	StartTime int64 `json:"startTime,omitempty"`
+	// ClockZone is the no-bet zone text of an order sent by hand inside a zone or with its clock unknown
+	// (clock_zones.go: "No-bet zone · Tipsport 86′ · from 85′"); "" = none. Shown only, the order went.
+	ClockZone string `json:"clockZone,omitempty"`
 }
 
 // infoOf is in's display and arb fields as info_json keeps them (rounding 1 when absent), with its
@@ -255,6 +265,10 @@ type botOrder struct {
 	// forceDry: an auto order in auto mode Dry run goes dry whatever the controller's mode (effectiveDryRun).
 	forceDry  bool
 	stuckSeen bool // its first stuck flow was seen (the auto pause trigger, dry runs too)
+	// clockZones and clocks: the no-bet zones it carries to the agent and the readings it was found outside them with
+	// (clock_zones.go); nil = none. With zones it goes only to a protocol-14 agent (agentTakes).
+	clockZones []clockZone
+	clocks     []clockReading
 }
 
 func (o *botOrder) legsJSON() string {
@@ -272,7 +286,10 @@ func (o *botOrder) message(st accounts.BotSettings, windows [2]string, levels [2
 	msg := botOrderMsg{OrderID: o.id, ArbKey: o.arbKey, DryRun: st.DryRun || o.forceDry, MarketType: o.info.MarketType, Line: o.info.Line,
 		IsLive: o.info.IsLive, Sport: o.info.Sport, Match: o.info.Match, Rounding: o.info.Rounding, MaxLeg: st.MaxLeg,
 		RulesOn: rules, OddsDrop: oddsDropOf(st, o.info), Bankroll: o.info.Bankroll, MaxOrder: st.MaxOrder, Source: o.sourceOrApp(),
-		MatchState: o.info.MatchState, StartTime: o.info.StartTime}
+		MatchState: o.info.MatchState, StartTime: o.info.StartTime, ClockZones: o.clockZones}
+	if len(o.clockZones) > 0 {
+		msg.Clocks = o.clocks // ages set by trySendLocked
+	}
 	if o.info.MinProfitPct > 0 {
 		min := o.info.MinProfitPct
 		msg.MinProfitPct = &min
@@ -521,6 +538,9 @@ type submitted struct {
 	OrderID string `json:"order_id"`
 	State   string `json:"state"` // "sent" or "waiting"
 	Reason  string `json:"reason,omitempty"`
+	// Zone: the order was sent inside a no-bet zone of its sport, or with its clock unknown (clock_zones.go). Shown,
+	// never refused.
+	Zone string `json:"zone,omitempty"`
 }
 
 // submit takes a valid order: the checks (paused, same arb key, limits, agents) in the contract's
@@ -528,6 +548,14 @@ type submitted struct {
 func (b *botHub) submit(userID int64, in botOrderIn) (submitted, error) {
 	if err := b.loadSettings(userID); err != nil {
 		return submitted{}, err // never decided on the defaults
+	}
+	if b.clocks != nil && in.IsLive {
+		b.mu.Lock()
+		zoned := len(zonesFor(b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport))) > 0
+		b.mu.Unlock()
+		if zoned { // read its clock now when the cache has never read it (outside b.mu, at most 1 s)
+			b.clocks.Prefetch(context.Background(), orderEventID(in))
+		}
 	}
 	b.mu.Lock()
 	fx := &effects{}
@@ -587,6 +615,16 @@ func (b *botHub) submitLocked(userID int64, in botOrderIn, fx *effects) (submitt
 		info: infoOf(in), created: now, dayChecked: dayChecked, source: sourceApp, eventID: orderEventID(in)}
 	o.oddsDrop = oddsDropOf(st, o.info)
 	o.score = b.currentScore(in.ArbKey)
+	if in.IsLive { // the no-bet zones (clock_zones.go): inside or unknown is shown, outside goes with the zones
+		if zones := zonesFor(b.autoSettingsLocked(userID), arbfilter.BaseSport(in.Sport)); len(zones) > 0 {
+			readings := b.peekClocks(o.eventID, now.UnixMilli())
+			if res, text := zoneCheck(zones, readings, now.UnixMilli()); res != zoneOut {
+				o.info.ClockZone = text
+			} else {
+				o.clockZones, o.clocks = zones, readingsWithAge(readings, now.UnixMilli())
+			}
+		}
+	}
 	for _, l := range in.Legs {
 		l.LimitLevel = nil // set from the chosen agent's limit index when it is sent
 		o.legs = append(o.legs, storedLeg{botLeg: l})
@@ -603,9 +641,9 @@ func (b *botHub) submitLocked(userID int64, in botOrderIn, fx *effects) (submitt
 	b.dispatchLocked(userID, fx)
 	o.dayChecked = false // from now on a live send checks the day limit again
 	if o.state == orderRunning {
-		return submitted{OrderID: o.id, State: "sent"}, nil
+		return submitted{OrderID: o.id, State: "sent", Zone: o.info.ClockZone}, nil
 	}
-	return submitted{OrderID: o.id, State: orderWaiting, Reason: o.reason}, nil
+	return submitted{OrderID: o.id, State: orderWaiting, Reason: o.reason, Zone: o.info.ClockZone}, nil
 }
 
 // shortID is the first 8 characters of an order id, as the app shows it.
@@ -741,7 +779,7 @@ func (b *botHub) pickLocked(o *botOrder, reserved map[int64]map[string]string, s
 	var best *botPresence
 	var bestWins [2]string
 	for codeID, p := range b.agents[o.userID] {
-		if skip[codeID] || p.proto < botProto {
+		if skip[codeID] || !agentTakes(p, o) {
 			continue
 		}
 		w0 := b.freeWindowLocked(p, o.legs[0].Bookmaker, o.legs[0].Stake, reserved[codeID], commanded[codeID])
@@ -815,7 +853,7 @@ func (b *botHub) trySendLocked(o *botOrder, codeID int64, p *botPresence, wins [
 	payload, _ := json.Marshal(struct {
 		Type  string      `json:"type"`
 		Order botOrderMsg `json:"order"`
-	}{"order", o.message(st, wins, levels)})
+	}{"order", o.withClockAges(o.message(st, wins, levels), b.now().UnixMilli())})
 	if !p.client.trySend(payload) {
 		return false
 	}
@@ -892,6 +930,9 @@ func (b *botHub) waitReasonLocked(o *botOrder) string {
 	if n := len(b.ordersLocked(o.userID, orderRunning)); n >= st.OrdersAtOnce {
 		return fmt.Sprintf("Orders at once: %d running", n)
 	}
+	if len(o.clockZones) > 0 && !b.zoneAgentLocked(o.userID) {
+		return noZoneAgentText
+	}
 	missing, short := b.blockedLocked(o)
 	if short != nil {
 		return short.waitText()
@@ -919,7 +960,7 @@ func (b *botHub) blockedLocked(o *botOrder) ([]string, *balanceShort) {
 	found := false
 	for _, codeID := range codes {
 		p := b.agents[o.userID][codeID]
-		if p.proto < botProto {
+		if !agentTakes(p, o) {
 			continue
 		}
 		var m []string

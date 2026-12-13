@@ -951,6 +951,9 @@ func main() {
 	}
 	log.Info().Str("url", cfg.RedisURL).Msg("Connected to Redis")
 	gate.rdb = rdb
+	clocks := newClockCache(rdb, bots.now) // the no-bet zones' match clocks (clock_zones.go)
+	bots.clocks = clocks
+	go clocks.run(ctx)
 
 	// Bot log lines and screenshots: 7 days, pruned at start and hourly
 	go bots.runPrune(ctx)

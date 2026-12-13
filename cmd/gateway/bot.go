@@ -133,6 +133,22 @@ type botHub struct {
 	ipChecks *ipChecks
 	// verbose is the agents' verbose switches, caps and auto summaries (bot_verbose.go), under its own (leaf) mutex.
 	verbose *verboseState
+	// clocks is the match clocks of the no-bet zones (clock_zones.go: the matchstats timeline cache, a leaf mutex);
+	// nil = none (unit tests without one): a zoned sport's clock is then unknown.
+	clocks clockSource
+}
+
+// peekClocks is the event's clock readings (clock_zones.go), nil without a clock source.
+func (b *botHub) peekClocks(eventID string, nowMs int64) []clockReading {
+	if b.clocks == nil {
+		return nil
+	}
+	return b.clocks.Peek(eventID, nowMs)
+}
+
+// agentTakes: the agent p may get o (protocol 2; an order with no-bet zones only protocol 14, clockZoneProto).
+func agentTakes(p *botPresence, o *botOrder) bool {
+	return p.proto >= botProto && (len(o.clockZones) == 0 || p.proto >= clockZoneProto)
 }
 
 func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {

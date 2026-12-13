@@ -460,6 +460,19 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 		}
 		return skip("after_goal", text)
 	}
+	// The no-bet zones of the sport (clock_zones.go): inside, or the clock unknown, is a skip; outside, the order
+	// carries them and the readings to the agent.
+	var zones []clockZone
+	var readings []clockReading
+	if line.Live {
+		if zs := zonesFor(cfg, line.Sport); len(zs) > 0 {
+			readings = b.peekClocks(opp.EventID, nowMs)
+			if res, text := zoneCheck(zs, readings, nowMs); res != zoneOut {
+				return skip(res, text)
+			}
+			zones, readings = zs, readingsWithAge(readings, nowMs)
+		}
+	}
 	for _, s := range r.Stakes {
 		if s.SourceID == "" || s.MatchURL == "" {
 			return skip("no_selection_id", "No selection id at "+bookLabel(s.Bookmaker))
@@ -641,6 +654,9 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 	if !online {
 		return skip("no_agent", "No agent online")
 	}
+	if len(zones) > 0 && !b.zoneAgentLocked(userID) {
+		return skip("no_agent", noZoneAgentText)
+	}
 	in := autoOrderIn(opp, r, stakes, cfg)
 	if !validOrder(in) { // the checks above leave only absurd bankrolls (a stake over 10 000 000 Kč)
 		log.Warn().Int64("user", userID).Str("arb_key", key).Msg("bot auto: the order would be invalid; skipped")
@@ -649,6 +665,7 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 	o := &botOrder{id: newOrderID(), userID: userID, arbKey: key, state: orderWaiting, dryRun: dry, stake: stake, info: infoOf(in),
 		created: now, source: sourceAuto, eventID: in.EventID, forceDry: mode == autoDry, score: scoreSnapshot(opp)}
 	o.info.FirstDetectedAt = r.FirstSeen()
+	o.clockZones, o.clocks = zones, readings
 	o.oddsDrop = oddsDropOf(st, o.info)
 	for _, l := range in.Legs {
 		o.legs = append(o.legs, storedLeg{botLeg: l})

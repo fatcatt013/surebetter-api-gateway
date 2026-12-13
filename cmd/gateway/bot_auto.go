@@ -76,12 +76,15 @@ type autoSettings struct {
 	Limits   autoLimits        `json:"limits"`
 	// SkipAfterGoal: skip an arb right after a goal (the engine's goal_recent, arbfilter.AfterGoal), reason
 	// after_goal. Off by default (absent in an older auto_json = off).
-	SkipAfterGoal bool  `json:"skipAfterGoal"`
-	UpdatedAt     int64 `json:"updatedAt"`
+	SkipAfterGoal bool `json:"skipAfterGoal"`
+	// ClockZones: per base sport, the no-bet zones of the match clock (clock_zones.go; roadmap 1d). Empty = none
+	// (absent in an older auto_json = none): read for every order of the user, auto or by hand.
+	ClockZones map[string][]clockZone `json:"clockZones"`
+	UpdatedAt  int64                  `json:"updatedAt"`
 }
 
 func defaultAutoSettings() autoSettings {
-	return autoSettings{Mode: autoOff, Limits: defaultAutoLimits()}
+	return autoSettings{Mode: autoOff, Limits: defaultAutoLimits(), ClockZones: map[string][]clockZone{}}
 }
 
 // autoSettingsOf reads a stored auto_json: "" or unreadable = the defaults (mode off).
@@ -94,6 +97,10 @@ func autoSettingsOf(js string) autoSettings {
 		return defaultAutoSettings()
 	}
 	cfg.Limits = cfg.Limits.normalized()
+	if !validClockZones(cfg.ClockZones) {
+		cfg.ClockZones = nil // never stored so; unreadable zones are none rather than a refusal to read the settings
+	}
+	cfg.ClockZones = normalizedClockZones(cfg.ClockZones)
 	return cfg
 }
 
@@ -266,6 +273,8 @@ type autoPutIn struct {
 	Limits   json.RawMessage `json:"limits"`
 	// SkipAfterGoal: absent or null = unchanged.
 	SkipAfterGoal *bool `json:"skipAfterGoal"`
+	// ClockZones: absent or null = unchanged; an object replaces the stored zones whole.
+	ClockZones json.RawMessage `json:"clockZones"`
 }
 
 var errBadAuto = errors.New("bad_auto")
@@ -315,6 +324,13 @@ func (in autoPutIn) apply(cfg autoSettings) (autoSettings, error) {
 	}
 	if in.SkipAfterGoal != nil {
 		cfg.SkipAfterGoal = *in.SkipAfterGoal
+	}
+	if present(in.ClockZones) {
+		var z map[string][]clockZone
+		if json.Unmarshal(in.ClockZones, &z) != nil || !validClockZones(z) {
+			return cfg, errBadAuto
+		}
+		cfg.ClockZones = normalizedClockZones(z)
 	}
 	return cfg, nil
 }
