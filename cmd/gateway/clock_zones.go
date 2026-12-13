@@ -113,10 +113,17 @@ func zoneCheck(zones []clockZone, readings []clockReading, nowMs int64) (result,
 			if z.Period != 0 && r.Period == 0 {
 				continue // a reading without a period decides only zones of any period
 			}
-			decided[i] = true
 			if z.Period != 0 && z.Period != r.Period {
+				// Another period's zone. Periods only advance: an earlier one's zone is over. A later one's zone is out
+				// only while the clock cannot have reached its From (the match clock counts from the start of the match
+				// and never runs faster than time, across a period change too); else the period may have changed since
+				// the reading (ice hockey's overtime starts a minute or two after 60:00) and this reading cannot decide.
+				if z.Period < r.Period || hi < int64(z.From)*60 {
+					decided[i] = true
+				}
 				continue
 			}
+			decided[i] = true
 			if hi >= int64(z.From)*60 && (z.To == nil || lo < int64(*z.To)*60) {
 				return zoneIn, "No-bet zone · " + bookLabel(r.Book) + " " + strconv.FormatInt(hi/60, 10) + "′ · " + zoneText(z)
 			}

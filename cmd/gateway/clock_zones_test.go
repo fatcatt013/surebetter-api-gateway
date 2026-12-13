@@ -65,6 +65,13 @@ func TestZoneCheck(t *testing.T) {
 		{"bounded zone passed", []clockZone{{From: 20, To: zi(25)}}, []clockReading{tip(1, 26*60, 0)}, zoneOut, ""},
 		// read at 24:50 a minute ago: the clock may still be anywhere in [24:50, 25:50], which meets [20, 25)
 		{"bounded zone: the interval's low end counts", []clockZone{{From: 20, To: zi(25)}}, []clockReading{tip(1, 24*60+50, 60_000)}, zoneIn, "No-bet zone · Tipsport 25′ · 20′–25′"},
+		// Review 1d: a reading of an earlier period decides a later period's zone only while its clock cannot have
+		// reached the zone; past that the period may have changed (overtime a minute after 60:00).
+		{"later period's zone, clock may have reached it: unknown", []clockZone{{Period: 4, From: 60}}, []clockReading{tip(3, 59*60+50, 30_000)}, zoneUnknown, "No-bet zone · clock unknown"},
+		{"later period's zone, end of the period: unknown", []clockZone{{Period: 4, From: 60}}, []clockReading{tip(3, 60*60, 0)}, zoneUnknown, "No-bet zone · clock unknown"},
+		{"later period's zone, clock far from it", []clockZone{{Period: 4, From: 60}}, []clockReading{tip(3, 50*60, 30_000)}, zoneOut, ""},
+		{"later period's zone decided by another book in that period", []clockZone{{Period: 4, From: 60}}, []clockReading{tip(3, 60*60, 0), {Book: "fortuna", Period: 4, ClockS: 60*60 + 30, At: now}}, zoneIn, "No-bet zone · Fortuna 60′ · P4 from 60′"},
+		{"earlier period's zone is over", []clockZone{{Period: 1, From: 18}}, []clockReading{tip(2, 21*60, 0)}, zoneOut, ""},
 		{"two zones, one undecided", []clockZone{{From: 85}, {Period: 1, From: 40}}, []clockReading{{Book: "betano", ClockS: 20 * 60, At: now}}, zoneUnknown, "No-bet zone · clock unknown"},
 	}
 	for _, c := range cases {
