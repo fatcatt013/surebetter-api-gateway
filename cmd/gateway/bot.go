@@ -136,6 +136,11 @@ type botHub struct {
 	// clocks is the match clocks of the no-bet zones (clock_zones.go: the matchstats timeline cache, a leaf mutex);
 	// nil = none (unit tests without one): a zoned sport's clock is then unknown.
 	clocks clockSource
+	// hist is each user's live order history of the last 90 days (bot_history.go: the measured limits and the stake
+	// room), loaded once by loadHistory before mu; histPending the legs of orders that ended before it was loaded.
+	// Guarded by mu.
+	hist        map[int64][]histLeg
+	histPending map[int64][]histLeg
 }
 
 // peekClocks is the event's clock readings (clock_zones.go), nil without a clock source.
@@ -157,7 +162,7 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
 		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},
-		ipChecks: newIPChecks(), verbose: newVerboseState()}
+		ipChecks: newIPChecks(), verbose: newVerboseState(), hist: map[int64][]histLeg{}, histPending: map[int64][]histLeg{}}
 }
 
 // view is userID's GET /api/me/bot body.
@@ -331,6 +336,7 @@ func newBotAPI(acc *accounts.Service, b *botHub) http.Handler {
 	mux.Handle("POST /api/me/bot/agents/{agentId}/try", acc.RequireSession(http.HandlerFunc(b.handleTry)))
 	mux.Handle("GET /api/me/bot/agents/{agentId}/limit-index", acc.RequireSession(http.HandlerFunc(b.handleGetLimitIndex)))
 	mux.Handle("PUT /api/me/bot/agents/{agentId}/limit-index", acc.RequireSession(http.HandlerFunc(b.handlePutLimitIndex)))
+	mux.Handle("GET /api/me/bot/agents/{agentId}/limit-index/measured", acc.RequireSession(http.HandlerFunc(b.handleGetMeasured)))
 	mux.Handle("GET /api/me/bot/agents/{agentId}/routine", acc.RequireSession(http.HandlerFunc(b.handleGetRoutine)))
 	mux.Handle("PUT /api/me/bot/agents/{agentId}/routine", acc.RequireSession(http.HandlerFunc(b.handlePutRoutine)))
 	mux.Handle("PUT /api/me/bot/agents/{agentId}/verbose", acc.RequireSession(http.HandlerFunc(b.handlePutVerbose)))

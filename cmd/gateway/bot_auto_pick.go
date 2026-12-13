@@ -548,6 +548,18 @@ func (b *botHub) autoStage2Locked(userID int64, opp ArbOpportunity, r arbfilter.
 	br := arbfilter.Bankroll{Mode: cfg.Bankroll.Mode, Total: cfg.Bankroll.Total, MaxLeg: cfg.Bankroll.MaxLeg, AnchorBook: cfg.Bankroll.AnchorBook,
 		Rounding: cfg.Bankroll.Rounding}
 	plan := arbfilter.ComputeStakes(r, br)
+	// The stake room per selection (roadmap 1b): a stake over the best room of its bookmaker's windows scales both down.
+	if len(plan.Stakes) == len(r.Stakes) {
+		sized := autoOrderIn(opp, r, plan.Stakes, cfg)
+		tmp := &botOrder{userID: userID, eventID: sized.EventID, info: infoOf(sized)}
+		for _, l := range sized.Legs {
+			tmp.legs = append(tmp.legs, storedLeg{botLeg: l})
+		}
+		want := slices.Clone(plan.Stakes)
+		if ok, leg, room := b.fitRoomLocked(tmp, plan.Stakes, cfg.Bankroll.Rounding); !ok {
+			return skip("stake_room", "No stake room at "+bookLabel(r.Stakes[leg].Bookmaker)+": "+fmtKc(floorKc(room))+" < "+fmtKc(floorKc(want[leg]))+" Kč")
+		}
+	}
 	worst, total := math.Inf(1), 0.0
 	for i, s := range r.Stakes {
 		line.Legs[i].Stake = plan.Stakes[i]

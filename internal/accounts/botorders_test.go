@@ -364,3 +364,39 @@ func TestBotOrders_SourceEventAndDay(t *testing.T) {
 		}
 	}
 }
+
+func TestBotOrders_LiveEndedSince(t *testing.T) {
+	s, _, _ := newTestService(t)
+	user, _ := mustUser(t, s, "user@example.com", RoleUser)
+	other, _ := mustUser(t, s, "other@example.com", RoleUser)
+	add := func(id string, userID int64, dry bool, state string, ended int64) {
+		t.Helper()
+		if err := s.InsertBotOrder(BotOrderRow{ID: id, UserID: userID, ArbKey: "k", State: "waiting", DryRun: dry, Stake: 10, LegsJSON: `[]`,
+			CreatedAt: 100, OddsDrop: "strict"}); err != nil {
+			t.Fatal(err)
+		}
+		if state != "waiting" {
+			if err := s.MarkBotOrderSent(id, 0, dry, "strict", `[]`, 200); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if state != "waiting" && state != "running" {
+			if err := s.EndBotOrder(id, state, "", `[]`, 10, ended); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("000000000000000b", user.UserID, false, "placed", 5000)
+	add("000000000000000a", user.UserID, false, "stopped", 3000)
+	add("000000000000000c", user.UserID, false, "outcome_unknown", 1000) // ended before since
+	add("000000000000000d", user.UserID, true, "placed", 4000)           // a dry run
+	add("000000000000000e", user.UserID, false, "running", 0)            // not ended
+	add("000000000000000f", other.UserID, false, "placed", 4000)         // another user's
+	rows, err := s.LiveBotOrdersEndedSince(user.UserID, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := botOrderIDs(rows); len(got) != 2 || got[0] != "000000000000000a" || got[1] != "000000000000000b" {
+		t.Fatalf("rows = %v, want a then b", got)
+	}
+}

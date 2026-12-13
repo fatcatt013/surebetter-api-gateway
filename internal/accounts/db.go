@@ -483,6 +483,9 @@ var migrations = []string{
 	);
 	CREATE INDEX live_arb_log_event ON live_arb_log (event_id);
 	CREATE INDEX live_arb_log_first ON live_arb_log (first_seen);`,
+	// 25: the bookmaker limits of the bot settings (roadmap 1b, spec 2026-12-13-bot-1b-measured-limits-stake-room-design.md):
+	// a JSON object {"measured": bool, "selectionCaps": {"<book>": Kč}}; '' = the defaults (measured off, no caps).
+	`ALTER TABLE bot_settings ADD COLUMN limits_json TEXT NOT NULL DEFAULT '';`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

@@ -230,6 +230,9 @@ type storedLeg struct {
 	// Released: the agent will never play this leg (leg_step "released", rule 5); its window is no
 	// longer reserved and Placed is false.
 	Released bool `json:"released,omitempty"`
+	// Place is how the leg's live Place press was answered (a final event's legs[].place, roadmap 1b; placeObsOf):
+	// the measured limits' sample and a revealed maximum stake. nil = none reported. Never sent to an agent.
+	Place *placeObs `json:"place,omitempty"`
 }
 
 // botOrder is a waiting or running order, in memory until its final state.
@@ -383,6 +386,7 @@ func (b *botHub) release(fx *effects) {
 // settings read here and stored.
 func (b *botHub) loadSettings(userID int64) error {
 	b.loadAlertSettings(userID)
+	b.loadHistory(userID) // the measured limits and the stake room (roadmap 1b), before any order is picked
 	b.mu.Lock()
 	_, ok := b.settings[userID]
 	b.mu.Unlock()
@@ -746,14 +750,15 @@ func (p *botPresence) idleWindows(book string, reserved map[string]string, comma
 	return out
 }
 
-// freeWindowLocked is the agent's window of book to use for a leg of stake Kč: one of idleWindows that can pay the
-// stake (canPay: every window of an agent below protocol 7), the one idle longest (gateway time of the first status
-// that showed it idle and unreserved), then the lowest number. "" = none. b.mu must be held.
-func (b *botHub) freeWindowLocked(p *botPresence, book string, stake float64, reserved map[string]string, commanded map[string]bool) string {
+// freeWindowLocked is agent codeID's (presence p) window for o's leg i: one of idleWindows of its bookmaker that can
+// pay its stake (canPay: every window of an agent below protocol 7) and has the stake room for it (roomOK, roadmap
+// 1b), the one idle longest (gateway time of the first status that showed it idle and unreserved), then the lowest
+// number. "" = none. b.mu must be held.
+func (b *botHub) freeWindowLocked(codeID int64, p *botPresence, o *botOrder, i int, reserved map[string]string, commanded map[string]bool) string {
 	var pick *botWindow
 	var pickSince time.Time
-	for _, w := range p.idleWindows(book, reserved, commanded) {
-		if !b.canPay(p, w, stake) {
+	for _, w := range p.idleWindows(o.legs[i].Bookmaker, reserved, commanded) {
+		if !b.canPay(p, w, o.legs[i].Stake) || !b.roomOK(codeID, w.ID, o, i) {
 			continue
 		}
 		since, ok := p.idleSince[w.ID]
@@ -782,8 +787,8 @@ func (b *botHub) pickLocked(o *botOrder, reserved map[int64]map[string]string, s
 		if skip[codeID] || !agentTakes(p, o) {
 			continue
 		}
-		w0 := b.freeWindowLocked(p, o.legs[0].Bookmaker, o.legs[0].Stake, reserved[codeID], commanded[codeID])
-		w1 := b.freeWindowLocked(p, o.legs[1].Bookmaker, o.legs[1].Stake, reserved[codeID], commanded[codeID])
+		w0 := b.freeWindowLocked(codeID, p, o, 0, reserved[codeID], commanded[codeID])
+		w1 := b.freeWindowLocked(codeID, p, o, 1, reserved[codeID], commanded[codeID])
 		if w0 == "" || w1 == "" {
 			continue
 		}
@@ -965,13 +970,23 @@ func (b *botHub) blockedLocked(o *botOrder) ([]string, *balanceShort) {
 		}
 		var m []string
 		var sh *balanceShort
-		for _, l := range o.legs {
-			if b.freeWindowLocked(p, l.Bookmaker, l.Stake, reserved[codeID], commanded[codeID]) != "" {
+		for i, l := range o.legs {
+			if b.freeWindowLocked(codeID, p, o, i, reserved[codeID], commanded[codeID]) != "" {
 				continue
 			}
 			m = append(m, l.Bookmaker)
 			if ws := p.idleWindows(l.Bookmaker, reserved[codeID], commanded[codeID]); sh == nil && len(ws) > 0 {
 				sh = b.shortOf(l.Bookmaker, l.Stake, ws)
+				// Windows that can pay but lack the stake room: the room is what is short (roadmap 1b).
+				for _, w := range ws {
+					if !b.canPay(p, w, l.Stake) {
+						continue
+					}
+					room, _ := b.roomLocked(o.userID, codeID, w.ID, selOf(o, i), o.id)
+					if !sh.room || room > sh.amount {
+						sh = &balanceShort{book: l.Bookmaker, stake: l.Stake, fresh: true, room: true, amount: room}
+					}
+				}
 			}
 		}
 		if !found || len(m) < len(missing) {
@@ -1023,6 +1038,7 @@ func (b *botHub) endLocked(o *botOrder, state, reason string, relay bool, fx *ef
 		fx.write(func() error { return b.acc.EndBotOrder(id, state, reason, legs, stake, now.UnixMilli()) })
 	}
 	b.ledgerOnEndLocked(o, now.UnixMilli(), fx)
+	b.histOnEndLocked(o, state, now.UnixMilli())
 	if relay {
 		b.relayLocked(fx, o, botEventMsg{Event: state, Reason: reason})
 	}
@@ -1212,6 +1228,8 @@ type finalLeg struct {
 	Placed    bool    `json:"placed"`
 	// TicketID is the leg's ticket number (protocol 8); kept only when ticketIDOf accepts it.
 	TicketID string `json:"ticket_id"`
+	// Place is how its live Place press was answered (roadmap 1b, optional); kept only when placeObsOf accepts it.
+	Place *placeObs `json:"place"`
 }
 
 // maxTicketID is the longest ticket id kept (characters).
@@ -1280,6 +1298,9 @@ func (o *botOrder) applyFinalLegs(legs []finalLeg) {
 			l.Stake, l.Placed = fl.Stake, &placed
 			if id := ticketIDOf(fl.TicketID); id != "" {
 				l.TicketID = id
+			}
+			if p := placeObsOf(fl.Place); p != nil {
+				l.Place = p
 			}
 			if fl.Odds > 0 {
 				l.Odds = fl.Odds

@@ -78,12 +78,14 @@ func (b *botHub) canPay(p *botPresence, w *botWindow, stake float64) bool {
 	return p.proto < balanceProto || (b.freshBalance(w.Balance) && w.Balance.Amount >= stake)
 }
 
-// balanceShort is a leg whose book has free windows (idle, unreserved, no command) none of which can pay its stake.
+// balanceShort is a leg whose book has free windows (idle, unreserved, no command) none of which can take its stake:
+// none can pay it, or (room) those that can pay lack the stake room on its selection (roadmap 1b).
 type balanceShort struct {
 	book   string
 	stake  float64
 	fresh  bool    // one of those windows has a fresh known balance
-	amount float64 // the largest such balance
+	amount float64 // the largest such balance; with room, the largest stake room
+	room   bool    // the stake room is short, not the money
 }
 
 // shortOf is the balanceShort of a leg of book and stake over its free windows ws (all unable to pay).
@@ -100,17 +102,24 @@ func (b *botHub) shortOf(book string, stake float64, ws []*botWindow) *balanceSh
 // floorKc is v rounded down to whole crowns.
 func floorKc(v float64) int64 { return int64(math.Floor(v)) }
 
-// waitText is an app order's waiting reason: "Not enough money at <Book> (<amount> Kč)" or "<Book> balance unknown".
+// waitText is an app order's waiting reason: "No stake room at <Book> (<room> Kč)", "Not enough money at <Book>
+// (<amount> Kč)" or "<Book> balance unknown".
 func (s *balanceShort) waitText() string {
+	if s.room {
+		return "No stake room at " + bookLabel(s.book) + " (" + fmtKc(floorKc(s.amount)) + " Kč)"
+	}
 	if s.fresh {
 		return "Not enough money at " + bookLabel(s.book) + " (" + fmtKc(floorKc(s.amount)) + " Kč)"
 	}
 	return bookLabel(s.book) + " balance unknown"
 }
 
-// skipReason is the picker's reason code and text: balance_low ("Not enough money at <Book>: <amount> < <stake> Kč")
-// or balance_unknown ("<Book> balance unknown").
+// skipReason is the picker's reason code and text: stake_room ("No stake room at <Book>: <room> < <stake> Kč"),
+// balance_low ("Not enough money at <Book>: <amount> < <stake> Kč") or balance_unknown ("<Book> balance unknown").
 func (s *balanceShort) skipReason() (string, string) {
+	if s.room {
+		return "stake_room", "No stake room at " + bookLabel(s.book) + ": " + fmtKc(floorKc(s.amount)) + " < " + fmtKc(floorKc(s.stake)) + " Kč"
+	}
 	if s.fresh {
 		return "balance_low", "Not enough money at " + bookLabel(s.book) + ": " + fmtKc(floorKc(s.amount)) + " < " + fmtKc(floorKc(s.stake)) + " Kč"
 	}

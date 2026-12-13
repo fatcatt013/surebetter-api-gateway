@@ -23,6 +23,8 @@ type BotSettings struct {
 	AutoJSON         string
 	AutoPausedReason string
 	AutoPausedOrders string
+	// LimitsJSON is the bookmaker limits (migration 25): {"measured": bool, "selectionCaps": {"<book>": Kč}}; "" = defaults.
+	LimitsJSON string
 }
 
 // DefaultBotSettings is what a user without a bot_settings row has: dry run, not paused, no limits,
@@ -35,10 +37,10 @@ func DefaultBotSettings() BotSettings {
 func (s *Service) BotSettings(userID int64) (BotSettings, error) {
 	var st BotSettings
 	err := s.db.QueryRow(`SELECT dry_run, paused, paused_reason, max_order, max_leg, per_day, orders_at_once, pause_on_unknown, rules_on, odds_drop,
-			auto_json, auto_paused_reason, auto_paused_orders
+			auto_json, auto_paused_reason, auto_paused_orders, limits_json
 		FROM bot_settings WHERE user_id = ?`, userID).
 		Scan(&st.DryRun, &st.Paused, &st.PausedReason, &st.MaxOrder, &st.MaxLeg, &st.PerDay, &st.OrdersAtOnce, &st.PauseOnUnknown, &st.RulesOn, &st.OddsDrop,
-			&st.AutoJSON, &st.AutoPausedReason, &st.AutoPausedOrders)
+			&st.AutoJSON, &st.AutoPausedReason, &st.AutoPausedOrders, &st.LimitsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DefaultBotSettings(), nil
 	}
@@ -48,15 +50,15 @@ func (s *Service) BotSettings(userID int64) (BotSettings, error) {
 // SaveBotSettings stores userID's settings (all fields) with updated_at = now.
 func (s *Service) SaveBotSettings(userID int64, st BotSettings) error {
 	_, err := s.db.Exec(`INSERT INTO bot_settings (user_id, dry_run, paused, paused_reason, max_order, max_leg, per_day, orders_at_once,
-			pause_on_unknown, rules_on, odds_drop, auto_json, auto_paused_reason, auto_paused_orders, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			pause_on_unknown, rules_on, odds_drop, auto_json, auto_paused_reason, auto_paused_orders, limits_json, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (user_id) DO UPDATE SET dry_run = excluded.dry_run, paused = excluded.paused, paused_reason = excluded.paused_reason,
 			max_order = excluded.max_order, max_leg = excluded.max_leg, per_day = excluded.per_day,
 			orders_at_once = excluded.orders_at_once, pause_on_unknown = excluded.pause_on_unknown, rules_on = excluded.rules_on,
 			odds_drop = excluded.odds_drop, auto_json = excluded.auto_json, auto_paused_reason = excluded.auto_paused_reason,
-			auto_paused_orders = excluded.auto_paused_orders, updated_at = excluded.updated_at`,
+			auto_paused_orders = excluded.auto_paused_orders, limits_json = excluded.limits_json, updated_at = excluded.updated_at`,
 		userID, st.DryRun, st.Paused, st.PausedReason, st.MaxOrder, st.MaxLeg, st.PerDay, st.OrdersAtOnce, st.PauseOnUnknown, st.RulesOn, st.OddsDrop,
-		st.AutoJSON, st.AutoPausedReason, autoPausedOrders(st.AutoPausedOrders), s.nowMs())
+		st.AutoJSON, st.AutoPausedReason, autoPausedOrders(st.AutoPausedOrders), st.LimitsJSON, s.nowMs())
 	return err
 }
 

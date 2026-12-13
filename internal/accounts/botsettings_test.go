@@ -21,7 +21,7 @@ func TestBotSettings_DefaultsSaveAndLoad(t *testing.T) {
 
 	want := BotSettings{DryRun: false, Paused: true, PausedReason: "Outcome unknown · order 0123abcd", MaxOrder: 5000, MaxLeg: 3000,
 		PerDay: 20000, OrdersAtOnce: 3, PauseOnUnknown: false, AutoJSON: `{"mode":"log"}`, AutoPausedReason: "Stuck order · order 0123abcd",
-		AutoPausedOrders: `["0123abcd00000000"]`}
+		AutoPausedOrders: `["0123abcd00000000"]`, LimitsJSON: `{"measured":true,"selectionCaps":{"fortuna":2000}}`}
 	if err := s.SaveBotSettings(user.UserID, want); err != nil {
 		t.Fatal(err)
 	}

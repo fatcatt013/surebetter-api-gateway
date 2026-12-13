@@ -68,21 +68,27 @@ func limitIndexFrom(js string) []limitEntry {
 // limitLevel is book's level in idx for sport and marketType: the first entry with that bookmaker,
 // that sport and marketType in its market types; none → 0 (Normal).
 func limitLevel(idx []limitEntry, book, sport, marketType string) int {
-	for _, e := range idx {
-		if e.Bookmaker == book && e.Sport == sport && slices.Contains(e.MarketTypes, marketType) {
-			return e.Level
-		}
-	}
-	return 0
+	lv, _ := limitLevelOf(idx, book, sport, marketType)
+	return lv
 }
 
-// limitLevelsLocked is each leg's level of o in agent codeID's cached limit index (0 when it is not
-// cached). b.mu must be held.
+// limitLevelOf is limitLevel with found: false when no entry matches (the measured level may then apply).
+func limitLevelOf(idx []limitEntry, book, sport, marketType string) (int, bool) {
+	for _, e := range idx {
+		if e.Bookmaker == book && e.Sport == sport && slices.Contains(e.MarketTypes, marketType) {
+			return e.Level, true
+		}
+	}
+	return 0, false
+}
+
+// limitLevelsLocked is each leg's level of o for agent codeID (legLevelLocked: its cached limit index, 0 when it is
+// not cached, else the measured level when switched on). b.mu must be held.
 func (b *botHub) limitLevelsLocked(codeID int64, o *botOrder) [2]int {
 	var out [2]int
 	for i := range out {
 		if i < len(o.legs) {
-			out[i] = limitLevel(b.limits[codeID], o.legs[i].Bookmaker, o.info.Sport, o.info.MarketType)
+			out[i] = b.legLevelLocked(codeID, o, o.legs[i].Bookmaker)
 		}
 	}
 	return out

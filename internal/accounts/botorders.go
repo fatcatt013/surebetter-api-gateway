@@ -382,3 +382,24 @@ func (s *Service) CloseOpenBotOrders(reason string, endedAt int64) ([]BotOrderRo
 	}
 	return closed, tx.Commit()
 }
+
+// LiveBotOrdersEndedSince returns userID's live orders (dry_run = 0) that ended at or after since (Unix ms), oldest end
+// first: the history the measured limits and the stake room read (roadmap 1b). Every final state.
+func (s *Service) LiveBotOrdersEndedSince(userID, since int64) ([]BotOrderRow, error) {
+	rows, err := s.db.Query(`SELECT `+botOrderColumns+` FROM bot_orders o LEFT JOIN extension_codes c ON c.id = o.code_id
+		WHERE o.user_id = ? AND o.ended_at >= ? AND o.dry_run = 0 AND `+botOrderEndedSQL+`
+		ORDER BY o.ended_at, o.id`, userID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BotOrderRow{}
+	for rows.Next() {
+		r, err := scanBotOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

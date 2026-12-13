@@ -26,12 +26,14 @@ type botSettingsView struct {
 	Limits       botLimits `json:"limits"`
 	RulesOn      []string  `json:"rulesOn"`
 	OddsDrop     string    `json:"oddsDrop"` // "strict" or "rearb"
+	// BookLimits: the measured limits switch and the stake per selection caps (roadmap 1b, bot_book_limits.go).
+	BookLimits bookLimits `json:"bookLimits"`
 }
 
 func settingsView(st accounts.BotSettings) botSettingsView {
 	return botSettingsView{DryRun: st.DryRun, Paused: st.Paused, PausedReason: st.PausedReason, Limits: botLimits{MaxOrder: st.MaxOrder,
 		MaxLeg: st.MaxLeg, PerDay: st.PerDay, OrdersAtOnce: st.OrdersAtOnce, PauseOnUnknown: st.PauseOnUnknown}, RulesOn: rulesOnList(st.RulesOn),
-		OddsDrop: oddsDropMode(st.OddsDrop)}
+		OddsDrop: oddsDropMode(st.OddsDrop), BookLimits: bookLimitsFrom(st.LimitsJSON).view()}
 }
 
 const (
@@ -67,7 +69,9 @@ type botSettingsIn struct {
 	Paused   *bool     `json:"paused"`
 	RulesOn  *[]string `json:"rulesOn"`
 	OddsDrop *string   `json:"oddsDrop"`
-	Limits   *struct {
+	// BookLimits: any subset of the bookmaker limits (bookLimitsIn).
+	BookLimits *bookLimitsIn `json:"bookLimits"`
+	Limits     *struct {
 		MaxOrder       *int64 `json:"maxOrder"`
 		MaxLeg         *int64 `json:"maxLeg"`
 		PerDay         *int64 `json:"perDay"`
@@ -81,7 +85,7 @@ const maxKc = 10_000_000
 
 // apply returns st with in's fields, false when one is out of range (Kč 0–10 000 000, ordersAtOnce
 // 1–20, rulesOn at most 20 ids of [a-z0-9-]{1,40}; a repeated id is kept once; oddsDrop "strict" or
-// "rearb"). paused is left to the caller.
+// "rearb"; bookLimits: caps 0–10 000 000 Kč at bookmakers [a-z0-9]{1,40}, at most 20). paused is left to the caller.
 func (in botSettingsIn) apply(st accounts.BotSettings) (accounts.BotSettings, bool) {
 	if in.DryRun != nil {
 		st.DryRun = *in.DryRun
@@ -106,6 +110,13 @@ func (in botSettingsIn) apply(st accounts.BotSettings) (accounts.BotSettings, bo
 			return st, false
 		}
 		st.OddsDrop = *in.OddsDrop
+	}
+	if in.BookLimits != nil {
+		js, ok := in.BookLimits.apply(st.LimitsJSON)
+		if !ok {
+			return st, false
+		}
+		st.LimitsJSON = js
 	}
 	if l := in.Limits; l != nil {
 		for _, kc := range []struct {
