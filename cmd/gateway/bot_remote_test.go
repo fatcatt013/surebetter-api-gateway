@@ -878,7 +878,6 @@ func TestRemote_BadAgentMessagesDropped(t *testing.T) {
 	for _, s := range []string{
 		`{"type":"viewState","window_id":"tipsport-1","state":"asleep"}`,
 		`{"type":"viewState","window_id":"tipsport-1","state":"live","title":"` + strings.Repeat("é", 201) + `"}`,
-		`{"type":"viewState","window_id":"tipsport-1","state":"live","host":"` + strings.Repeat("a", 254) + `"}`,
 		`{"type":"viewState","window_id":"tipsport-1","state":"error","why":"` + strings.Repeat("x", 201) + `"}`,
 		`{"type":"viewState","window_id":"tipsport-1","state":"live","why":"` + strings.Repeat("x", 2100) + `"}`, // over 2 KiB
 		`not json`,
@@ -889,8 +888,8 @@ func TestRemote_BadAgentMessagesDropped(t *testing.T) {
 	if k, h := v.binary(t, "the good frame after the bad ones"); k != remoteKindFrame || h.Seq != 9 {
 		t.Fatalf("got %d %+v", k, h)
 	}
-	if got := r.bots.remote.dropped.Load() - before; got != int64(len(bad)+6) {
-		t.Fatalf("dropped %d, want %d", got, len(bad)+6)
+	if got := r.bots.remote.dropped.Load() - before; got != int64(len(bad)+5) {
+		t.Fatalf("dropped %d, want %d", got, len(bad)+5)
 	}
 	// A title of exactly 200 runes passes.
 	agent.sendText(t, `{"type":"viewState","window_id":"tipsport-1","state":"live","title":"`+strings.Repeat("é", 200)+`"}`)
@@ -1029,5 +1028,204 @@ func TestRemote_Metrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics lack %q:\n%s", want, body)
 		}
+	}
+}
+
+// ── review fixes ──────────────────────────────────────────────────────────────
+
+// silentAgent opens the agent's remote socket and never reads it: nhooyr answers a ping only while a reader runs, so
+// this peer looks like a sleeping PC (the TCP stays up, nothing is answered).
+func (r *remoteRig) silentAgent(code string) *websocket.Conn {
+	r.t.Helper()
+	conn, status, err := dial(r.t, r.srv, "/ws/remote/agent?ticket="+wsTicket(r.t, r.srv, code), http.Header{"X-Forwarded-Proto": {"https"}})
+	if err != nil {
+		r.t.Fatalf("remote agent socket: %d %v", status, err)
+	}
+	r.t.Cleanup(func() { conn.CloseNow() })
+	r.waitAgent(code, true)
+	return conn
+}
+
+func (r *remoteRig) fastPings() {
+	r.bots.remote.pingEvery = 50 * time.Millisecond
+	r.bots.remote.pingTimeout = 200 * time.Millisecond
+}
+
+func TestRemote_DeadAgentDetached(t *testing.T) {
+	r := newRemoteRig(t)
+	r.fastPings()
+	r.botOnline(r.code, 15, true, tip1)
+	v := r.openView("tipsport-1", "")
+	v.state(t, "tipsport-1", "agent_offline", "", "before the agent")
+	r.silentAgent(r.code)
+	v.state(t, "tipsport-1", "agent_offline", "", "the silent agent is detached and the viewer told")
+	r.waitAgent(r.code, false)
+}
+
+func TestRemote_DeadAgentAnswersPendingSharp(t *testing.T) {
+	r := newRemoteRig(t)
+	r.botOnline(r.code, 15, true, tip1)
+	agent := r.openAgent(r.code)
+	v := r.openView("tipsport-1", "")
+	agent.view(t, "tipsport-1", true, "normal", "view on")
+	agent.sendText(t, viewStateJSON("tipsport-1", "live"))
+	v.state(t, "tipsport-1", "live", "", "live")
+	v.sendText(t, `{"type":"sharp"}`)
+	agent.sharpReq(t, "tipsport-1", "sharp")
+	agent.c.Close(websocket.StatusGoingAway, "")
+	v.sharpError(t, "agent_offline", "the agent closed with a Sharp pending")
+}
+
+func TestRemote_DeadViewerFreesItsSlot(t *testing.T) {
+	r := newRemoteRig(t)
+	r.fastPings()
+	r.botOnline(r.code, 15, true, tip1)
+	conn, status, err := dial(t, r.srv, viewPath(r.codeID, "tipsport-1", ""), r.viewHeader(r.token))
+	if err != nil {
+		t.Fatalf("view socket: %d %v", status, err)
+	}
+	t.Cleanup(func() { conn.CloseNow() }) // never read: no pong
+	r.waitViewers(1)
+	r.waitViewers(0)
+}
+
+func TestRemote_AgentReplacementAnswersPendingSharp(t *testing.T) {
+	r := newRemoteRig(t)
+	r.botOnline(r.code, 15, true, tip1)
+	a1 := r.openAgent(r.code)
+	v := r.openView("tipsport-1", "")
+	a1.view(t, "tipsport-1", true, "normal", "view on")
+	a1.sendText(t, viewStateJSON("tipsport-1", "live"))
+	v.state(t, "tipsport-1", "live", "", "live")
+	v.sendText(t, `{"type":"sharp"}`)
+	a1.sharpReq(t, "tipsport-1", "sharp")
+	a2 := r.openAgent(r.code)
+	v.sharpError(t, "agent_offline", "a replacement answers the old socket's Sharp")
+	a2.view(t, "tipsport-1", true, "normal", "view on to the new socket")
+	a2.sendText(t, viewStateJSON("tipsport-1", "live"))
+	v.state(t, "tipsport-1", "live", "", "live again")
+	r.clk.advance(5 * time.Second)
+	v.sendText(t, `{"type":"sharp"}`)
+	a2.sharpReq(t, "tipsport-1", "no stale pending Sharp blocks a new one")
+}
+
+func TestRemote_RevokedCodeClosesViewers(t *testing.T) {
+	r := newRemoteRig(t)
+	r.bots.reg.codeRevoked = r.bots.alertsCodeRevoked // as main wires it
+	r.botOnline(r.code, 15, true, tip1)
+	v := r.openView("tipsport-1", "")
+	v.state(t, "tipsport-1", "agent_offline", "", "before the agent")
+	if s, b := request(t, r.srv, "DELETE", fmt.Sprintf("/api/me/extension-codes/%d", r.codeID), r.token, "", nil); s != 204 {
+		t.Fatalf("revoke: %d %s", s, b)
+	}
+	v.closedWith(t, statusRemoteNoWindow, "a revoked code's viewer")
+	r.waitViewers(0)
+}
+
+func TestRemote_HostValidated(t *testing.T) {
+	r := newRemoteRig(t)
+	r.botOnline(r.code, 15, true, tip1)
+	agent := r.openAgent(r.code)
+	v := r.openView("tipsport-1", "")
+	agent.view(t, "tipsport-1", true, "normal", "view on")
+	for host, keep := range map[string]bool{"www.tipsport.cz": true, "localhost:8080": true, "a b": false, "evil.com/x": false, "<b>": false, strings.Repeat("a", 254): false} {
+		agent.sendText(t, fmt.Sprintf(`{"type":"viewState","window_id":"tipsport-1","state":"live","host":%q}`, host))
+		got := v.text(t, "viewState")
+		if got["state"] != "live" {
+			t.Fatalf("host %q: the state must pass: %v", host, got)
+		}
+		if h, has := got["host"]; has != keep || (keep && h != host) {
+			t.Fatalf("host %q: forwarded %v (kept=%v)", host, h, has)
+		}
+	}
+}
+
+func TestRemote_TwoUsersSameWindowIDIsolated(t *testing.T) {
+	r := newRemoteRig(t)
+	r.botOnline(r.code, 15, true, tip1)
+	token2 := newUser(t, r.svc, "u2@example.com", accounts.RoleUser)
+	code2, id2 := newBotCode(t, r.srv, token2, "Other PC")
+	r.botOnline(code2, 15, true, tip1)
+	a1 := r.openAgent(r.code)
+	a2 := &tconn{}
+	{
+		conn, status, err := dial(t, r.srv, "/ws/remote/agent?ticket="+wsTicket(t, r.srv, code2), http.Header{"X-Forwarded-Proto": {"https"}})
+		if err != nil {
+			t.Fatalf("agent 2: %d %v", status, err)
+		}
+		a2 = newTConn(t, conn)
+	}
+	v1 := r.openView("tipsport-1", "")
+	conn, status, err := dial(t, r.srv, viewPath(id2, "tipsport-1", ""), r.viewHeader(token2))
+	if err != nil {
+		t.Fatalf("view 2: %d %v", status, err)
+	}
+	v2 := newTConn(t, conn)
+	a1.view(t, "tipsport-1", true, "normal", "agent 1 view on")
+	a2.view(t, "tipsport-1", true, "normal", "agent 2 view on")
+	a1.sendText(t, viewStateJSON("tipsport-1", "live"))
+	a2.sendText(t, viewStateJSON("tipsport-1", "hidden"))
+	v1.state(t, "tipsport-1", "live", "", "user 1 state")
+	v2.state(t, "tipsport-1", "hidden", "", "user 2 state")
+	a1.send(t, websocket.MessageBinary, remoteMsg(remoteKindFrame, frameHdr("tipsport-1", 11), 10))
+	a2.send(t, websocket.MessageBinary, remoteMsg(remoteKindFrame, frameHdr("tipsport-1", 22), 10))
+	if _, h := v1.binary(t, "user 1 frame"); h.Seq != 11 {
+		t.Fatalf("user 1 got %+v", h)
+	}
+	if _, h := v2.binary(t, "user 2 frame"); h.Seq != 22 {
+		t.Fatalf("user 2 got %+v", h)
+	}
+	v1.nothing(t, 150*time.Millisecond, "user 1 gets nothing of user 2")
+	v2.nothing(t, 150*time.Millisecond, "user 2 gets nothing of user 1")
+	// Stills: only to the asker, from its own agent.
+	a1.sendText(t, viewStateJSON("tipsport-1", "live"))
+	v1.state(t, "tipsport-1", "live", "", "live again")
+	v1.sendText(t, `{"type":"sharp"}`)
+	req := a1.sharpReq(t, "tipsport-1", "agent 1 sharp")
+	a2.send(t, websocket.MessageBinary, remoteMsg(remoteKindStill, stillHdr("tipsport-1", 3, req), 10))
+	v1.nothing(t, 150*time.Millisecond, "agent 2's still with agent 1's req is not routed")
+	a1.send(t, websocket.MessageBinary, remoteMsg(remoteKindStill, stillHdr("tipsport-1", 4, req), 10))
+	if k, _ := v1.binary(t, "still"); k != remoteKindStill {
+		t.Fatalf("kind %d", k)
+	}
+	v2.nothing(t, 150*time.Millisecond, "user 2 gets no still")
+}
+
+func TestRemote_MapsEmptyAfterChurn(t *testing.T) {
+	r := newRemoteRig(t)
+	r.botOnline(r.code, 15, true, tip1)
+	agent := r.openAgent(r.code)
+	var vs []*tconn
+	for i := 0; i < 3; i++ {
+		vs = append(vs, r.openView("tipsport-1", ""))
+	}
+	refused := r.openView("tipsport-1", "")
+	refused.state(t, "tipsport-1", "refused", "too_many_viewers", "4th")
+	refused.closedWith(t, statusRemoteTooMany, "4th")
+	nowin := r.openView("tipsport-9", "")
+	nowin.state(t, "tipsport-9", "refused", "no_window", "no window")
+	nowin.closedWith(t, statusRemoteNoWindow, "no window")
+	for range vs {
+		agent.view(t, "tipsport-1", true, "normal", "view on")
+		break
+	}
+	vs[0].c.Close(websocket.StatusNormalClosure, "")
+	vs[1].c.CloseNow()
+	vs[2].c.Close(websocket.StatusNormalClosure, "")
+	r.waitViewers(0)
+	agent.c.Close(websocket.StatusNormalClosure, "")
+	r.waitAgent(r.code, false)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		r.bots.remote.mu.Lock()
+		u, st, ag := len(r.bots.remote.users), len(r.bots.remote.streams), len(r.bots.remote.agents)
+		r.bots.remote.mu.Unlock()
+		if u == 0 && st == 0 && ag == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("users %d streams %d agents %d, want all empty", u, st, ag)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

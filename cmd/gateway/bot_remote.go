@@ -58,6 +58,7 @@ const (
 	remoteQueueMax       = 64 // a viewer's JSON FIFO and the agent's outgoing FIFO
 	remotePingEvery      = 20 * time.Second
 	remoteWriteTimeout   = 10 * time.Second
+	remotePingTimeout    = 10 * time.Second // a websocket-level ping unanswered this long: the peer is dead
 	remoteAgentReadLimit = 1_600_000
 	remoteViewReadLimit  = 4096
 
@@ -74,6 +75,7 @@ var (
 	remoteWindowRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 	remoteAgentRe  = regexp.MustCompile(`^[0-9]{1,18}$`)
 	remoteReqRe    = regexp.MustCompile(`^[0-9a-f]{8}$`)
+	remoteHostRe   = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$`)
 	// remoteAgentStates are the agent's viewState values (§3.2).
 	remoteAgentStates = map[string]bool{"live": true, "hidden": true, "minimised": true, "no_tab": true, "chrome_down": true, "error": true}
 	// remoteAgentSharpWhys are the agent's sharpError reasons (§3.2).
@@ -96,6 +98,9 @@ type remoteHub struct {
 	users    map[int64]int // viewers per user
 	sweeping bool          // the Sharp timeout loop runs (while any stream exists)
 	newReq   func() string
+
+	pingEvery   time.Duration // the websocket-level ping cadence (tests shorten it)
+	pingTimeout time.Duration
 
 	bytes   atomic.Int64 // binary bytes written to viewers
 	dropped atomic.Int64 // agent messages dropped (malformed, too large, no viewer, unknown req)
@@ -156,7 +161,8 @@ type remotePresence struct {
 
 func newRemoteHub() *remoteHub {
 	return &remoteHub{now: time.Now, agents: map[int64]*remoteAgent{}, streams: map[streamKey]*remoteStream{},
-		users: map[int64]int{}, newReq: randomReq}
+		users: map[int64]int{}, newReq: randomReq,
+		pingEvery: remotePingEvery, pingTimeout: remotePingTimeout}
 }
 
 // randomReq is 4 random bytes as 8 lowercase hex characters.
@@ -537,7 +543,7 @@ func (v *remoteViewer) write(ctx context.Context, typ websocket.MessageType, msg
 	v.writing.Store(false)
 	if err != nil {
 		if errors.Is(wctx.Err(), context.DeadlineExceeded) {
-			go v.conn.Close(statusRemoteOverflow, "write timed out")
+			go v.conn.CloseNow() // nhooyr already drops a conn whose write timed out: the client sees 1006
 		}
 		return false
 	}
@@ -580,6 +586,53 @@ func (r *remoteHub) writeLoop(ctx context.Context, v *remoteViewer) {
 	}
 }
 
+// keepAlive pings conn at the websocket level every pingEvery and closes it when a pong does not come within
+// pingTimeout. A peer that vanished without a FIN (a sleeping PC behind nginx) still takes the JSON pings into
+// buffers, so only an unanswered control ping shows it dead. nhooyr answers pongs only while a reader runs: both
+// handlers read the whole time. It runs in its own goroutine, so a stuck write never holds up the writer. Closing
+// the socket ends the handler's read loop, which detaches the agent or leaves the viewer.
+func (r *remoteHub) keepAlive(ctx context.Context, conn *websocket.Conn, what string, id int64) {
+	t := time.NewTicker(r.pingEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pctx, cancel := context.WithTimeout(ctx, r.pingTimeout)
+		err := conn.Ping(pctx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn().Err(err).Str("socket", what).Int64("id", id).Msg("remote socket did not answer a ping: closing it")
+			conn.CloseNow()
+			return
+		}
+	}
+}
+
+// closeCode closes the remote viewers of a revoked agent with 4404 (they could otherwise keep watching it).
+func (r *remoteHub) closeCode(codeID int64) {
+	r.mu.Lock()
+	var hit []*remoteViewer
+	for k, s := range r.streams {
+		if k.codeID != codeID {
+			continue
+		}
+		for _, v := range s.viewers {
+			v.closing = true
+			hit = append(hit, v)
+		}
+	}
+	r.mu.Unlock()
+	for _, v := range hit {
+		go v.conn.Close(statusRemoteNoWindow, "agent revoked")
+	}
+}
+
 // ── hub: the agent socket ─────────────────────────────────────────────────────
 
 // sendLocked queues a message to the agent. A full FIFO (the agent stopped reading) closes its socket with 1011;
@@ -610,6 +663,10 @@ func (r *remoteHub) attachAgent(a *remoteAgent) {
 			continue
 		}
 		s.lastState, s.liveState, s.lastFrame, s.gwState = nil, false, nil, ""
+		for req, p := range s.sharps { // the old socket will never answer them
+			delete(s.sharps, req)
+			p.viewer.pushLocked(remoteSharpErrorMsg("agent_offline"))
+		}
 		s.q = s.effectiveQ()
 		a.sendLocked(remoteViewMsg(k.window, true, s.q))
 	}
@@ -714,11 +771,14 @@ func (r *remoteHub) onText(a *remoteAgent, b []byte) {
 
 func (r *remoteHub) onViewState(a *remoteAgent, m remoteAgentText) {
 	ok := remoteWindowRe.MatchString(m.WindowID) && remoteAgentStates[m.State] &&
-		(m.Host == nil || len(*m.Host) <= 253) && (m.Title == nil || utf8.RuneCountInString(*m.Title) <= 200) &&
+		(m.Title == nil || utf8.RuneCountInString(*m.Title) <= 200) &&
 		(m.Why == nil || utf8.RuneCountInString(*m.Why) <= 200)
 	if !ok {
 		r.dropped.Add(1)
 		return
+	}
+	if m.Host != nil && !remoteHostRe.MatchString(*m.Host) {
+		m.Host = nil // not a hostname: the field is dropped, the state still passes
 	}
 	// Passed through with the known fields only.
 	out, _ := json.Marshal(struct {
@@ -901,6 +961,7 @@ func (b *botHub) remoteAgentHandler(gate *wsGate) http.HandlerFunc {
 		ctx, cancel := context.WithCancel(r.Context())
 		done := make(chan struct{})
 		go func() { a.writeLoop(ctx); close(done) }()
+		go b.remote.keepAlive(ctx, conn, "agent", p.CodeID)
 		for {
 			typ, data, err := conn.Read(ctx)
 			if err != nil {
@@ -998,11 +1059,15 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 			}
 			return
 		}
+		// The presence read before join may be stale (a bot socket attached or left meanwhile and found no stream to
+		// tell): read it again now that the stream exists. remote.mu is not held, so b.mu may be taken.
+		b.remote.presenceChanged(codeID, b.remotePresenceOf(p.UserID, codeID))
 		opened := time.Now()
 		log.Info().Int64("user", p.UserID).Int64("agent", codeID).Str("window", window).Str("q", q).Msg("remote view open")
 		ctx, cancel := context.WithCancel(r.Context())
 		done := make(chan struct{})
 		go func() { b.remote.writeLoop(ctx, v); close(done) }()
+		go b.remote.keepAlive(ctx, conn, "view", p.UserID)
 		var winStart time.Time
 		count := 0
 		for {

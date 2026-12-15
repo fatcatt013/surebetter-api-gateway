@@ -118,6 +118,9 @@ func (b *botHub) alertSettingsLocked(userID int64) alertSettings {
 // open window and agent alerts resolve, its pauses and name go, and it never alerts again. Call it without b.mu.
 func (b *botHub) alertsCodeRevoked(codeID int64) {
 	b.verbose.forgetCode(codeID) // no verbose line is written for it any more
+	if b.remote != nil {
+		b.remote.closeCode(codeID) // its remote viewers (session sockets, not matched by the code) close with 4404
+	}
 	b.mu.Lock()
 	fx := &effects{}
 	b.endPromptsLocked(func(pr *codePrompt) bool { return pr.codeID == codeID }, fx) // its SMS code prompts end too
