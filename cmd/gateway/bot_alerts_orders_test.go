@@ -114,8 +114,24 @@ func TestBotAlerts_OrderResults(t *testing.T) {
 	if got[2].Title != "Cashed out" || got[2].Detail != "Order "+cashed[:8]+" · Slavia – Sparta · "+where+" · rule 1" {
 		t.Fatalf("cashed out: %+v", got[2])
 	}
+	// Order alerts stay off Telegram by default, but for "Cashed out": the attention switch (on by default) also
+	// sends it, like the "Stuck order" alert before it (owner, 2026-12-15, order f7e3d96c).
+	if jobs := r.out.take(); len(jobs) != 1 || jobs[0].ChatID != 555 || !strings.Contains(jobs[0].Text, "rule 1") {
+		t.Fatalf("telegram (order default off, Cashed out on through attention): %+v", jobs)
+	}
+	// Both switches off: not on Telegram.
+	if err := r.svc.SaveBotAlertSettings(r.uid, `{"attention":{"app":true,"telegram":false},"order":{"app":true,"telegram":false}}`); err != nil {
+		t.Fatal(err)
+	}
+	r.b.mu.Lock()
+	delete(r.b.alerts.settings, r.uid)
+	r.b.mu.Unlock()
+	r.b.loadAlertSettings(r.uid)
+	again := r.order("arb-5")
+	r.event(again, "accepted", "", "")
+	r.event(again, "cashed_out", "rule 1", "")
 	if jobs := r.out.take(); len(jobs) != 0 {
-		t.Fatalf("telegram (order default off): %+v", jobs)
+		t.Fatalf("telegram with both switches off: %+v", jobs)
 	}
 }
 

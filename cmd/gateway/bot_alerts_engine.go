@@ -209,7 +209,11 @@ func (b *botHub) agentNameLocked(codeID int64) string {
 // and sent to the app ({"type":"alert"}), with the Telegram switch on and Telegram configured it goes to the user's
 // linked chat after the locks. scope (window and agent alerts) records it as that scope's open alert. b.mu must be held.
 func (b *botHub) raiseLocked(userID int64, a botAlert, scope *alertScope, fx *effects) {
-	ch := b.alertSettingsLocked(userID).of(a.Kind)
+	b.raiseOnLocked(userID, a, b.alertSettingsLocked(userID).of(a.Kind), scope, fx)
+}
+
+// raiseOnLocked is raiseLocked on the channels ch in place of a's kind's. b.mu must be held.
+func (b *botHub) raiseOnLocked(userID int64, a botAlert, ch alertChannels, scope *alertScope, fx *effects) {
 	a.ID, a.CreatedAt = newOrderID(), b.now().UnixMilli()
 	if scope != nil {
 		b.alerts.open[*scope] = &openAlert{alert: a, stored: ch.App}

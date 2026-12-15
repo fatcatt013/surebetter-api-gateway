@@ -74,8 +74,10 @@ func (b *botHub) orderWhereLocked(o *botOrder) string {
 // alertOrderEndLocked raises the alert of a real order that ends in state: outcome_unknown (attention; "· Bots
 // paused" when this end pauses the user), placed, cashed_out, or stopped after the agent accepted it (info). A placed
 // order whose reason carries the agent's stake mismatch (botStakeMismatchText) is an order alert of severity attention
-// instead, "Stake differs on <Book>" with the reason in its detail; any other placed reason stays out. Dry runs never
-// alert. b.mu must be held.
+// instead, "Stake differs on <Book>" with the reason in its detail; any other placed reason stays out. "Cashed out"
+// stays an order alert but goes to every channel the order or the attention switches turn on (owner, 2026-12-15,
+// order f7e3d96c: the "Stuck order" alert reached Telegram, its cashout and amount did not). Dry runs never alert.
+// b.mu must be held.
 func (b *botHub) alertOrderEndLocked(o *botOrder, state, reason string, pausing bool, fx *effects) {
 	if b.alerts == nil || o.dryRun {
 		return
@@ -101,8 +103,14 @@ func (b *botHub) alertOrderEndLocked(o *botOrder, state, reason string, pausing 
 		case state != "placed":
 			d = joinDetail(d, reason)
 		}
-		b.raiseLocked(o.userID, botAlert{Kind: alertOrder, Severity: severityInfo, AgentID: o.codeID, OrderID: o.id,
-			Title: orderResultTitles[state], Detail: d}, nil, fx)
+		a := botAlert{Kind: alertOrder, Severity: severityInfo, AgentID: o.codeID, OrderID: o.id, Title: orderResultTitles[state], Detail: d}
+		st := b.alertSettingsLocked(o.userID)
+		ch := st.of(alertOrder)
+		if state == "cashed_out" {
+			ch.App = ch.App || st.Attention.App
+			ch.Telegram = ch.Telegram || st.Attention.Telegram
+		}
+		b.raiseOnLocked(o.userID, a, ch, nil, fx)
 	}
 }
 
