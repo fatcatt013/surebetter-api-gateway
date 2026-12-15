@@ -624,7 +624,7 @@ func TestAuto_MatchBlockLiftedByTheOwnersNotPlaced(t *testing.T) {
 	at := e.clk.now().Add(-time.Hour).UnixMilli()
 	if err := e.svc.InsertBotOrder(accounts.BotOrderRow{ID: "4dbdcda286b2a804", UserID: e.userID, ArbKey: "tennis-live:aa:T:1", CodeID: e.codeID,
 		State: "outcome_unknown", Reason: "Fortuna outcome unknown", Stake: 3090, InfoJSON: `{"match":"A vs B","market":"T 1"}`,
-		LegsJSON: `[{"bookmaker":"fortuna","stake":2000,"odds":2.05,"placed":true},{"bookmaker":"tipsport","stake":1090,"odds":2.1,"placed":false}]`,
+		LegsJSON:  `[{"bookmaker":"fortuna","stake":2000,"odds":2.05,"placed":true},{"bookmaker":"tipsport","stake":1090,"odds":2.1,"placed":false}]`,
 		CreatedAt: at, SentAt: at, EndedAt: at + 60_000, OddsDrop: "strict", Source: "app", EventID: "tennis-live:aa"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1150,6 +1150,60 @@ func TestAuto_PauseOnStuck(t *testing.T) {
 	e.event(`{"order_id":"` + id + `","event":"stopped"}`)
 	if l := e.expect(e.arb2("tennis-live:aa", "GAME_HANDICAP", 1), "", ""); l.Kind != "would_send" {
 		t.Fatalf("a dry stuck order blocks nothing: %+v", l)
+	}
+}
+
+// A stop the market caused (an odds drop, the ticket rejected at Place for changed odds) neither counts toward the
+// streak nor resets it (owner, 2026-12-15); any other stop counts.
+func TestAuto_StopStreak_MarketStopsNotCounted(t *testing.T) {
+	e := newAutoEnv(t, "B")
+	e.bots.alerts = newAlertEngine(e.clk.now())
+	e.agent(tipFortIdle...)
+	e.setAuto("dry", "", "", `{"atOnce":1,"perDay":100,"stakePerDay":0,"gapSec":0,"books":[],"perBook":{}}`)
+	i := 0
+	stop := func(reason string) {
+		t.Helper()
+		o := e.sendNext(e.arb2(fmt.Sprintf("tennis-live:s%d", i), "T", 1))
+		i++
+		id := o["order_id"].(string)
+		e.event(`{"order_id":"` + id + `","event":"accepted"}`)
+		e.event(`{"order_id":"` + id + `","event":"stopped","reason":"` + reason + `"}`)
+	}
+	other := "Tipsport clickSelection: the selection did not appear on the bet slip"
+	for _, r := range []string{
+		other,
+		"Fortuna checkOdds: odds dropped 1.54 → 1.50 · 1.8 % < 3 %",
+		other,
+		"Fortuna ready: odds dropped 2.37 → 2.30 · 1.8 % < 3 %",
+		"Fortuna rejected the ticket: odds changed 1.54 → 1.35 · not pressed again: re-judged with Tipsport 3.40: -3.6 % < 3 % · nothing placed",
+		"Tipsport rejected the ticket: odds changed 2.08 → 2.15 · not pressed again: pressed again 2 times already · nothing placed",
+		other,
+		"Tipsport enterStake: stake field shows 380, expected 400 (typed twice, first 380)",
+	} {
+		stop(r)
+	}
+	if r, _ := e.autoPause(); r != "" {
+		t.Fatalf("market stops counted: %q", r)
+	}
+	stop(other)
+	if r, _ := e.autoPause(); r != "5 orders in a row stopped" {
+		t.Fatalf("five other stops: %q", r)
+	}
+}
+
+func TestMarketStop(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"Fortuna checkOdds: odds dropped 1.54 → 1.50 · 1.8 % < 3 %":                                                                    true,
+		"Tipsport ready: pair stopped: Tipsport ready: odds dropped 2.80 → 2.40 while waiting":                                         true,
+		"Fortuna rejected the ticket: odds changed 1.90 → 1.70 · nothing placed":                                                       true,
+		"Tipsport clickSelection: the selection did not appear on the bet slip":                                                        false,
+		"Tipsport enterStake: stake field shows 380, expected 400":                                                                     false,
+		"Fortuna checkOdds: the odds on the Fortuna slip were not found (2 odds elements)":                                             false,
+		"Fortuna outcome unknown — check the bookmaker before retrying: Fortuna refused the bet: Celkový kurz se změnil z 1.9 na 1.7.": false,
+	} {
+		if got := marketStop(reason); got != want {
+			t.Errorf("marketStop(%q) = %v, want %v", reason, got, want)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"time"
 
@@ -223,11 +224,19 @@ func (d *autoDay) lastRec(keep func(*autoRec) bool) *autoRec {
 // autoStreakStops is how many auto orders in a row may end stopped after accepted before auto pauses.
 const autoStreakStops = 5
 
+// reMarketStop matches a stop the market caused, not the bot (owner, 2026-12-15, after 5 such stops paused auto at
+// 19:36): the agent's "<Book> <step>: odds dropped 2.37 → 2.30 · …" and "<Book> rejected the ticket: odds changed
+// 1.54 → 1.35 · …". Such a stop neither counts toward autoStreakStops nor resets the count.
+var reMarketStop = regexp.MustCompile(`(: odds dropped|rejected the ticket: odds changed) [0-9]+(\.[0-9]+)? → [0-9]+(\.[0-9]+)?`)
+
+// marketStop says reason is a stop the market caused (reMarketStop).
+func marketStop(reason string) bool { return reMarketStop.MatchString(reason) }
+
 // autoOrderEndedLocked applies the auto pause triggers of o ending in state: outcome_unknown, a one-sided result, and
-// the stop streak of auto orders (a placed auto order resets it). A confirmed cashout (cashed_out: the agent ends it so
+// the stop streak of auto orders (a placed auto order resets it; a stop the market caused, marketStop, is not counted). A confirmed cashout (cashed_out: the agent ends it so
 // only once the site confirmed the cashout) leaves no bet open, so it never pauses; with its amount known
 // (cashoutSettled) it also lifts the "Stuck order" pause this order raised (autoUnpauseStuckLocked). b.mu must be held.
-func (b *botHub) autoOrderEndedLocked(o *botOrder, state string, fx *effects) {
+func (b *botHub) autoOrderEndedLocked(o *botOrder, state, reason string, fx *effects) {
 	rec := autoRec{state: state, legs: o.legs}
 	switch {
 	case state == "outcome_unknown":
@@ -245,7 +254,7 @@ func (b *botHub) autoOrderEndedLocked(o *botOrder, state string, fx *effects) {
 	switch {
 	case state == "placed":
 		b.auto.streak[o.userID] = 0
-	case state == "stopped" && o.accepted:
+	case state == "stopped" && o.accepted && !marketStop(reason):
 		b.auto.streak[o.userID]++
 		if b.auto.streak[o.userID] >= autoStreakStops {
 			b.auto.streak[o.userID] = 0

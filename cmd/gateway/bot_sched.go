@@ -1072,7 +1072,7 @@ func (b *botHub) endLocked(o *botOrder, state, reason string, relay bool, fx *ef
 		b.pauseLocked(o.userID, "Outcome unknown · order "+shortID(o.id), fx)
 	}
 	b.autoTrackLocked(o, state)
-	b.autoOrderEndedLocked(o, state, fx)
+	b.autoOrderEndedLocked(o, state, reason, fx)
 	b.cashoutCheckedLocked(o, state, now.UnixMilli(), fx)
 }
 
