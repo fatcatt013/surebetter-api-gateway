@@ -788,7 +788,7 @@ func healthHandler(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, `{"status":"ok","service":"api-gateway","version":"%s"}`, version)
 }
 
-func metricsHandler(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier) http.HandlerFunc {
+func metricsHandler(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, remote *remoteHub) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintf(w,
@@ -801,6 +801,11 @@ func metricsHandler(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier) http.Ha
 		)
 		if tg != nil {
 			tg.WriteMetrics(w)
+		}
+		if remote != nil {
+			viewers, streams := remote.counts()
+			fmt.Fprintf(w, "gateway_remote_viewers %d\ngateway_remote_streams %d\ngateway_remote_bytes_total %d\ngateway_remote_dropped_total %d\n",
+				viewers, streams, remote.bytes.Load(), remote.dropped.Load())
 		}
 	}
 }
@@ -836,9 +841,16 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		tgMe := newTelegramMeAPI(gate.acc, gate.bots.tg)
 		mux.Handle("/api/me/telegram", tgMe)
 		mux.Handle("/api/me/telegram/", tgMe)
+		// Remote view, watch only (bot_remote.go). Exact patterns, like "/ws".
+		mux.HandleFunc("/ws/remote/agent", gate.bots.remoteAgentHandler(gate))
+		mux.HandleFunc("/ws/remote/view", gate.bots.remoteViewHandler(gate))
+	}
+	var remote *remoteHub
+	if gate != nil && gate.bots != nil {
+		remote = gate.bots.remote
 	}
 	mux.HandleFunc("/health", healthHandler)
-	mux.HandleFunc("/metrics", metricsHandler(hub, valueHub, tg))
+	mux.HandleFunc("/metrics", metricsHandler(hub, valueHub, tg, remote))
 	return mux
 }
 

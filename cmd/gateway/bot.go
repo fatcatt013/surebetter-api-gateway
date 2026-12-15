@@ -141,6 +141,8 @@ type botHub struct {
 	// Guarded by mu.
 	hist        map[int64][]histLeg
 	histPending map[int64][]histLeg
+	// remote routes the remote view (bot_remote.go) under its own leaf mutex, taken only after mu was released.
+	remote *remoteHub
 }
 
 // peekClocks is the event's clock readings (clock_zones.go), nil without a clock source.
@@ -162,7 +164,8 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
 		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},
-		ipChecks: newIPChecks(), verbose: newVerboseState(), hist: map[int64][]histLeg{}, histPending: map[int64][]histLeg{}}
+		ipChecks: newIPChecks(), verbose: newVerboseState(), hist: map[int64][]histLeg{}, histPending: map[int64][]histLeg{},
+		remote: newRemoteHub()}
 }
 
 // view is userID's GET /api/me/bot body.
@@ -271,6 +274,7 @@ func (b *botHub) attach(c *Client) {
 	}
 	b.touch(userID, codeID)
 	b.changed(userID)
+	b.remotePresenceChanged(userID, codeID)
 }
 
 // detach takes the agent offline if c is still its code's bot socket (a replaced socket is not).
@@ -290,6 +294,7 @@ func (b *botHub) detach(c *Client) {
 	b.mu.Unlock()
 	b.touch(userID, codeID)
 	b.changed(userID)
+	b.remotePresenceChanged(userID, codeID)
 }
 
 // touch moves the agent's last seen in the registry (inserting its row on first connect).

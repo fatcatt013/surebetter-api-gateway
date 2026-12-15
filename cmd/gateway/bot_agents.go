@@ -240,6 +240,7 @@ func (b *botHub) setStatus(userID, codeID int64, st botStatus) bool {
 			log.Error().Err(err).Int64("code", codeID).Msg("bot agent status save failed")
 		}
 	}
+	b.remotePresenceChanged(userID, codeID) // the remote view's agent_old / agent_http follow the protocol
 	return true
 }
 
