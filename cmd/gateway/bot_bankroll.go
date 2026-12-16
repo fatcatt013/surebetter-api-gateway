@@ -146,6 +146,12 @@ func (o *ledgerOrder) real() []accounts.BotLedgerLeg {
 	return out
 }
 
+// nothingPlaced: every leg is answered and none was placed (all not_placed, owner 2026-12-16): the order moved no money
+// and is left out of the Bankroll's list and counts.
+func (o *ledgerOrder) nothingPlaced() bool {
+	return len(o.legs) > 0 && len(o.real()) == 0 && !o.unresolved()
+}
+
 // unresolved: a check order with a stored leg that has no ledger row yet (nobody said whether it was placed), or with
 // no row at all.
 func (o *ledgerOrder) unresolved() bool {
@@ -565,6 +571,9 @@ func bankrollFigures(accs []accounts.BotAccountRow, latest []accounts.BotBalance
 	var total bankrollTotal
 	var counts bankrollCounts
 	for _, o := range orders {
+		if o.nothingPlaced() {
+			continue
+		}
 		e := o.eval(now)
 		if e.pending {
 			total.Pending++

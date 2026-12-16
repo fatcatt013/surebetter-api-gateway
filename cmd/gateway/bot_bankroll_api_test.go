@@ -513,6 +513,24 @@ func TestBankroll_PutResult(t *testing.T) {
 	if got := getBankrollOrders(t, srv, token, "?status=open"); orderIDs(got) != "o4,o3,o2" {
 		t.Fatalf("open after the reset: %s", orderIDs(got))
 	}
+	// Both legs not placed (owner 2026-12-16): o4 moved no money and leaves the list and the counts.
+	for i := 0; i < 2; i++ {
+		if s, b := putResult(t, srv, token, "o4", i, `{"result":"not_placed"}`); s != 204 {
+			t.Fatalf("o4 leg %d not placed: %d %s", i, s, b)
+		}
+		expectBot(t, app, "after o4 not placed")
+	}
+	if got := getBankrollOrders(t, srv, token, ""); strings.Contains(orderIDs(got), "o4") {
+		t.Fatalf("o4 listed with both legs not placed: %s", orderIDs(got))
+	}
+	s, body = request(t, srv, "GET", "/api/me/bot/bankroll?range=all", token, "", nil)
+	v = bankrollView{}
+	if err := json.Unmarshal([]byte(body), &v); s != 200 || err != nil {
+		t.Fatalf("bankroll: %d %s", s, body)
+	}
+	if v.Total.Orders != 3 || v.Counts != (bankrollCounts{Pending: 1, Booked: 1, Settled: 1, Open: 2}) {
+		t.Fatalf("figures with o4 not placed: %s %s", mustJSON(v.Total), mustJSON(v.Counts))
+	}
 }
 
 // The cards and the curve: point 0, the newest balance (the agent's status when it is newer than the stored row),

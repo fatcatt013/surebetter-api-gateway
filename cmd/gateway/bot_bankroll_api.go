@@ -666,7 +666,7 @@ func (b *botHub) handleBankrollOrders(w http.ResponseWriter, r *http.Request) {
 	now := b.now().UnixMilli()
 	var views []bankrollOrderView
 	for _, o := range orders {
-		if len(o.legs) == 0 && !o.check {
+		if (len(o.legs) == 0 && !o.check) || o.nothingPlaced() {
 			continue
 		}
 		v, e := o.viewOf(now, agentName(names, o.row.CodeID))
