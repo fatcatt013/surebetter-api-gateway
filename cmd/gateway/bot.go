@@ -174,20 +174,22 @@ func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
 	return b
 }
 
-// knownRemoteWindow: window is one of the agent's windows in its last status (takes b.mu).
-func (b *botHub) knownRemoteWindow(codeID int64, window string) bool {
+// knownRemoteWindow: known = window is one of the agent's windows in its last status; status = the agent has sent a
+// status (takes b.mu).
+func (b *botHub) knownRemoteWindow(codeID int64, window string) (known, status bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, m := range b.agents {
 		if p := m[codeID]; p != nil {
 			for _, w := range p.windows {
 				if w.ID == window {
-					return true
+					return true, true
 				}
 			}
+			return false, p.proto > 0
 		}
 	}
-	return false
+	return false, false
 }
 
 // view is userID's GET /api/me/bot body.

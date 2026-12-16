@@ -393,8 +393,8 @@ func TestRemoteControl_ChangeOfController(t *testing.T) {
 	}
 	v2.ctlState(t, "new controller", true, true, true)
 	agent.sendText(t, answerOn(sid2))
-	v1.ctlState(t, "answer, old controller", true, false, true)
-	v2.ctlState(t, "answer, new controller", true, true, true)
+	v1.nothing(t, 150*time.Millisecond, "answer changes nothing the old controller was not told")
+	v2.nothing(t, 150*time.Millisecond, "answer changes nothing the new controller was not told")
 	// The old controller's input is dropped, the new one's goes out with the new sid.
 	v1.sendText(t, validInput(1))
 	agent.nothing(t, 200*time.Millisecond, "the old controller's input")
@@ -583,8 +583,9 @@ func TestRemoteControl_AgentSocketDropAndAdoption(t *testing.T) {
 		agent.view(t, "tipsport-1", true, "normal", "view on")
 		agent.sendText(t, answerOn("00112233445566ff"))
 		agent.sendText(t, viewStateJSON("tipsport-1", "live"))
-		v.ctlState(t, "adopted", true, false, true)
 		v.state(t, "tipsport-1", "live", "", "live")
+		v.ctlState(t, "adopted, after the first viewState", true, false, true)
+		v.nothing(t, 150*time.Millisecond, "no second controlState")
 		if !r.held(r.codeID, "tipsport-1") {
 			t.Fatal("adoption did not set remoteHeld")
 		}
@@ -1020,4 +1021,216 @@ func TestRemoteControl_FramesNewestWinsAt25fps(t *testing.T) {
 
 func contextTimeout(d time.Duration) (ctx context.Context, cancel context.CancelFunc) {
 	return context.WithTimeout(context.Background(), d)
+}
+
+// ── review fixes ──────────────────────────────────────────────────────────────
+
+func TestRemoteControl_ChangeOfControllerBackstop(t *testing.T) {
+	t.Run("the agent lets go of the old sid before answering the new one", func(t *testing.T) {
+		r := newRemoteRig(t)
+		agent, v1 := r.ctlSetup()
+		sid1 := r.grant(agent, v1)
+		v2 := r.openView("tipsport-1", "")
+		v2.ctl = true
+		v2.state(t, "tipsport-1", "live", "", "second viewer")
+		v2.ctlState(t, "second viewer's state", true, false, true)
+		v2.sendText(t, takeMsg("phone"))
+		sid2 := agent.control(t, "tipsport-1", true, "change")["sid"].(string)
+		v1.ctlState(t, "old controller", true, false, true)
+		v2.ctlState(t, "new controller", true, true, true)
+		agent.sendText(t, answerOff(sid1, "idle"))
+		v1.ctlState(t, "back to pending", false, false, true)
+		v2.ctlState(t, "pending for the requester", false, false, true)
+		r.clk.advance(10 * time.Second)
+		r.bots.remote.sweep()
+		if got := v2.ctlState(t, "timeout", false, false, true); got["why"] != "timeout" {
+			t.Fatalf("timeout: %v", got)
+		}
+		if off := agent.control(t, "tipsport-1", false, "off after timeout"); off["sid"] != sid2 {
+			t.Fatalf("control off: %v", off)
+		}
+		r.waitHeld(r.codeID, "tipsport-1", false)
+	})
+	t.Run("the agent never answers the new sid: the 10 s timeout applies although the window is on", func(t *testing.T) {
+		r := newRemoteRig(t)
+		agent, v1 := r.ctlSetup()
+		r.grant(agent, v1)
+		v2 := r.openView("tipsport-1", "")
+		v2.ctl = true
+		v2.state(t, "tipsport-1", "live", "", "second viewer")
+		v2.ctlState(t, "second viewer's state", true, false, true)
+		v2.sendText(t, takeMsg("phone"))
+		agent.control(t, "tipsport-1", true, "change")
+		r.clk.advance(9 * time.Second)
+		r.bots.remote.sweep()
+		if r.holdCount() != 1 {
+			t.Fatal("ended early")
+		}
+		r.clk.advance(time.Second)
+		r.bots.remote.sweep()
+		r.waitHeld(r.codeID, "tipsport-1", false)
+		agent.control(t, "tipsport-1", false, "off after timeout")
+	})
+}
+
+func TestRemoteControl_ControlStateWaitsForViewStateAndDedups(t *testing.T) {
+	r, v, _ := hubRig()
+	key := v.key
+	r.mu.Lock()
+	r.ctlAllLocked(key, nil, "")
+	if len(v.fifo) != 0 {
+		t.Fatalf("a controlState before the first viewState: %d queued", len(v.fifo))
+	}
+	v.pushStateLocked([]byte(`{"type":"viewState"}`))
+	if len(v.fifo) != 2 || !strings.Contains(string(v.fifo[1]), "controlState") {
+		t.Fatalf("state then the held controlState: %q", v.fifo)
+	}
+	r.ctlAllLocked(key, nil, "")
+	r.ctlAllLocked(key, nil, "")
+	if len(v.fifo) != 2 {
+		t.Fatalf("a repeated controlState was sent: %d", len(v.fifo))
+	}
+	r.ctlAllLocked(key, v, "idle")
+	if len(v.fifo) != 3 {
+		t.Fatalf("an end with a why must go out: %d", len(v.fifo))
+	}
+	if m := r.ctlRefusalLocked(v, "order"); !strings.Contains(string(m), `"on":false`) || !strings.Contains(string(m), `"mine":false`) {
+		t.Fatalf("a refusal carries on:false: %s", m)
+	}
+	r.mu.Unlock()
+}
+
+func TestRemoteControl_SlidingRateWindow(t *testing.T) {
+	var w rateWin
+	t0 := time.Now()
+	n := 0
+	for i := 0; i < 100; i++ { // 100 in the last 100 ms of a bucket
+		n = w.add(t0.Add(900*time.Millisecond + time.Duration(i)*time.Millisecond))
+	}
+	if n != 100 {
+		t.Fatalf("estimate %d, want 100", n)
+	}
+	for i := 0; i < 100; i++ { // 100 more right after the boundary: 200 within 200 ms
+		n = w.add(t0.Add(time.Second + time.Duration(i)*time.Millisecond))
+	}
+	if n <= remoteInputFlood {
+		t.Fatalf("a burst straddling the boundary estimated %d, want over %d", n, remoteInputFlood)
+	}
+	var s rateWin
+	for i := 0; i < 90; i++ { // a steady 45 per second stays under the limit
+		if n = s.add(t0.Add(time.Duration(i) * 22 * time.Millisecond)); n > remoteInputRate {
+			t.Fatalf("steady 45/s estimated %d at %d", n, i)
+		}
+	}
+}
+
+func TestRemoteControl_AdoptionAndEndWithoutBotPresence(t *testing.T) {
+	newHub := func(known, status bool) (*remoteHub, *remoteAgent) {
+		r := newRemoteHub()
+		r.knownWindow = func(int64, string) (bool, bool) { return known, status }
+		a := &remoteAgent{out: make(chan []byte, remoteQueueMax), userID: 1, codeID: 1, opened: r.now()}
+		r.agents[1], r.protos[1] = a, remoteControlProto
+		return r, a
+	}
+	const sid = "0123456789abcdef"
+	t.Run("an end of an existing record needs no window check", func(t *testing.T) {
+		r, a := newHub(false, false)
+		key := streamKey{1, "tipsport-1"}
+		r.holds[key] = &remoteHold{userID: 1, sid: sid, on: true, acked: true}
+		r.onControlState(a, remoteAgentText{WindowID: "tipsport-1", Sid: sid, On: ptr(false), Why: ptr("idle")})
+		if r.holdCount() != 0 {
+			t.Fatal("the end was dropped")
+		}
+	})
+	t.Run("adoption before the first status", func(t *testing.T) {
+		r, a := newHub(false, false)
+		r.onControlState(a, remoteAgentText{WindowID: "tipsport-1", Sid: sid, On: ptr(true)})
+		if r.holdCount() != 1 {
+			t.Fatal("adoption refused although no status was seen")
+		}
+	})
+	t.Run("adoption of a window the status lacks", func(t *testing.T) {
+		r, a := newHub(false, true)
+		r.onControlState(a, remoteAgentText{WindowID: "tipsport-1", Sid: sid, On: ptr(true)})
+		if r.holdCount() != 0 {
+			t.Fatal("adopted a window the agent does not have")
+		}
+	})
+	t.Run("adoption below protocol 16", func(t *testing.T) {
+		r, a := newHub(true, true)
+		r.protos[1] = 15
+		r.onControlState(a, remoteAgentText{WindowID: "tipsport-1", Sid: sid, On: ptr(true)})
+		if r.holdCount() != 0 {
+			t.Fatal("adopted below protocol 16")
+		}
+	})
+	t.Run("the window opens again 5 s after the first status", func(t *testing.T) {
+		r, a := newHub(true, true)
+		clk := time.Now()
+		r.now = func() time.Time { return clk }
+		a.opened = clk
+		clk = clk.Add(30 * time.Second)
+		r.presenceChanged(1, remotePresence{online: true, proto: 16})
+		r.onControlState(a, remoteAgentText{WindowID: "tipsport-1", Sid: sid, On: ptr(true)})
+		if r.holdCount() != 1 {
+			t.Fatal("adoption right after the first status refused")
+		}
+	})
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestRemoteControl_BackNotUndoneBySocketDrop(t *testing.T) {
+	t.Run("Back on a detached record: the same sid re-adopted is told to let go", func(t *testing.T) {
+		r := newRemoteRig(t)
+		agent, v := r.ctlSetup()
+		sid := r.grant(agent, v)
+		agent.c.Close(websocket.StatusNormalClosure, "")
+		r.waitAgent(r.code, false)
+		v.state(t, "tipsport-1", "agent_offline", "", "agent gone")
+		v.ctlState(t, "kept", true, true, false)
+		v.sendText(t, `{"type":"control","on":false}`)
+		if got := v.ctlState(t, "ended locally", false, false, false); got["why"] != "back" {
+			t.Fatalf("ended: %v", got)
+		}
+		agent2 := r.openAgent(r.code)
+		agent2.view(t, "tipsport-1", true, "normal", "view on")
+		agent2.sendText(t, answerOn(sid))
+		off := agent2.control(t, "tipsport-1", false, "off for the tombstone")
+		if off["sid"] != sid || off["why"] != "back" {
+			t.Fatalf("control off: %v", off)
+		}
+		if r.holdCount() != 0 {
+			t.Fatal("the record came back")
+		}
+	})
+	t.Run("Back sent, socket dropped before delivery: the adoption does not clear it", func(t *testing.T) {
+		r := newRemoteRig(t)
+		agent, v := r.ctlSetup()
+		sid := r.grant(agent, v)
+		v.sendText(t, `{"type":"control","on":false}`)
+		agent.control(t, "tipsport-1", false, "back sent")
+		agent.c.Close(websocket.StatusNormalClosure, "")
+		r.waitAgent(r.code, false)
+		agent2 := r.openAgent(r.code)
+		agent2.view(t, "tipsport-1", true, "normal", "view on")
+		agent2.sendText(t, answerOn(sid))
+		off := agent2.control(t, "tipsport-1", false, "off again")
+		if off["sid"] != sid || off["why"] != "back" {
+			t.Fatalf("control off: %v", off)
+		}
+		agent2.sendText(t, answerOff(sid, "back"))
+		r.waitHeld(r.codeID, "tipsport-1", false)
+	})
+}
+
+func TestRemoteControl_PartlyDecodedViewMessageIgnored(t *testing.T) {
+	r := newRemoteRig(t)
+	agent, v := r.ctlSetup()
+	// "q" is not a string: Unmarshal fails after filling type, on and dev.
+	v.sendText(t, `{"type":"control","on":true,"dev":"desktop","q":5}`)
+	agent.nothing(t, 200*time.Millisecond, "a message that failed to decode is not acted on")
+	if r.holdCount() != 0 {
+		t.Fatal("a hold was taken")
+	}
 }

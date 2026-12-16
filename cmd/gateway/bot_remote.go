@@ -103,10 +103,11 @@ type remoteHub struct {
 	// remote.mu); holds, dirty and protos are guarded by mu.
 	ctlMu       sync.Mutex
 	holds       map[streamKey]*remoteHold
-	dirty       []streamKey               // windows whose record was created or deleted: remoteHeld to sync
-	protos      map[int64]int             // an agent's bot protocol as last seen (0 = offline)
-	setHeld     func(int64, string, bool) // botHub.setRemoteHeld; nil in unit tests of the hub alone
-	knownWindow func(int64, string) bool  // the agent's window ids (botHub presence); nil = any
+	dirty       []streamKey                              // windows whose record was created or deleted: remoteHeld to sync
+	protos      map[int64]int                            // an agent's bot protocol as last seen (0 = offline)
+	setHeld     func(int64, string, bool)                // botHub.setRemoteHeld; nil in unit tests of the hub alone
+	knownWindow func(int64, string) (known, status bool) // the agent's window ids (botHub presence): known = in its last status, status = it sent a status; nil = any
+	tombs       map[streamKey]remoteTomb                 // sids ended by Back, answered with control off (§4.6)
 	newSid      func() string
 	inMsgs      atomic.Int64
 	inDrop      [dropKinds]atomic.Int64
@@ -120,12 +121,38 @@ type remoteHub struct {
 
 // remoteAgent is one agent's remote socket.
 type remoteAgent struct {
-	conn    *websocket.Conn
-	userID  int64
-	codeID  int64
-	out     chan []byte // the outgoing FIFO (view, sharp, control, input)
-	closing bool        // guarded by remoteHub.mu
-	opened  time.Time   // the adoption window (§4.6) starts here
+	conn     *websocket.Conn
+	userID   int64
+	codeID   int64
+	out      chan []byte // the outgoing FIFO (view, sharp, control, input)
+	closing  bool        // guarded by remoteHub.mu
+	opened   time.Time   // the adoption window (§4.6) starts here
+	statusAt time.Time   // the first bot status seen after the socket opened: the adoption window also runs 5 s from here
+}
+
+// remoteTomb is a sid a Back ended: an agent re-adopting it is told to let go again.
+type remoteTomb struct {
+	sid   string
+	until time.Time
+}
+
+// rateWin counts events in a sliding window of one second (two buckets, the older one weighted by its remaining part).
+type rateWin struct {
+	start     time.Time
+	cur, prev int
+}
+
+func (w *rateWin) add(now time.Time) int {
+	el := now.Sub(w.start)
+	switch {
+	case w.start.IsZero() || el >= 2*time.Second || el < 0:
+		w.start, w.cur, w.prev = now, 0, 0
+	case el >= time.Second:
+		w.prev, w.cur, w.start = w.cur, 0, w.start.Add(time.Second)
+	}
+	w.cur++
+	rest := int((time.Second - now.Sub(w.start)) / time.Millisecond)
+	return w.cur + w.prev*rest/1000
 }
 
 // remoteStream is one watched window: it exists while it has viewers.
@@ -163,9 +190,13 @@ type remoteViewer struct {
 	writing   atomic.Bool // a write is in flight (tests)
 
 	// The read loop's own (remote control): input seq and ts, the input and take/back rate windows.
-	lastSeq, lastTs   int64
-	inWin, ctlWin     time.Time
-	inCount, ctlCount int
+	lastSeq, lastTs          int64
+	inRate, ctlRate, appRate rateWin
+
+	// controlState goes out only after the viewer's first state message and not twice in a row.
+	gotState bool
+	lastCtl  []byte
+	ctlHeld  []byte
 
 	frames, stills, bytes int64
 }
@@ -180,7 +211,7 @@ type remotePresence struct {
 
 func newRemoteHub() *remoteHub {
 	return &remoteHub{now: time.Now, agents: map[int64]*remoteAgent{}, streams: map[streamKey]*remoteStream{},
-		users: map[int64]int{}, newReq: randomReq, holds: map[streamKey]*remoteHold{}, protos: map[int64]int{}, newSid: randomSid,
+		users: map[int64]int{}, tombs: map[streamKey]remoteTomb{}, newReq: randomReq, holds: map[streamKey]*remoteHold{}, protos: map[int64]int{}, newSid: randomSid,
 		pingEvery: remotePingEvery, pingTimeout: remotePingTimeout}
 }
 
@@ -340,13 +371,13 @@ func (r *remoteHub) join(v *remoteViewer, pres remotePresence) string {
 	if a == nil {
 		st := gwStateOf(pres)
 		s.gwState = st
-		v.pushLocked(remoteStateMsg(v.key.window, st, ""))
+		v.pushStateLocked(remoteStateMsg(v.key.window, st, ""))
 		s.can = false
 		v.pushLocked(r.ctlMsgLocked(v, ""))
 		return ""
 	}
 	if s.lastState != nil {
-		v.pushLocked(s.lastState)
+		v.pushStateLocked(s.lastState)
 		s.can = r.canLocked(v.key.codeID)
 		v.pushLocked(r.ctlMsgLocked(v, "")) // after the first viewState (§3.4)
 	}
@@ -504,6 +535,9 @@ func (r *remoteHub) presenceChanged(codeID int64, pres remotePresence) {
 	defer r.mu.Unlock()
 	if pres.online {
 		r.protos[codeID] = pres.proto
+		if a := r.agents[codeID]; a != nil && a.statusAt.IsZero() {
+			a.statusAt = r.now()
+		}
 	} else {
 		delete(r.protos, codeID)
 	}
@@ -524,7 +558,7 @@ func (r *remoteHub) presenceChanged(codeID int64, pres remotePresence) {
 		s.gwState = st
 		msg := remoteStateMsg(k.window, st, "")
 		for _, v := range s.viewers {
-			v.pushLocked(msg)
+			v.pushStateLocked(msg)
 		}
 		r.ctlAllLocked(k, nil, "")
 	}
@@ -776,7 +810,7 @@ func (r *remoteHub) detachAgent(a *remoteAgent, pres remotePresence) {
 		}
 		msg := remoteStateMsg(k.window, st, "")
 		for _, v := range s.viewers {
-			v.pushLocked(msg)
+			v.pushStateLocked(msg)
 		}
 		r.ctlAllLocked(k, nil, "") // on:true can:false while a hold is kept
 	}
@@ -888,7 +922,7 @@ func (r *remoteHub) onViewState(a *remoteAgent, m remoteAgentText) {
 	first := s.lastState == nil
 	s.lastState, s.liveState, s.gwState = out, m.State == remoteStateLive, ""
 	for _, v := range s.viewers {
-		v.pushLocked(out)
+		v.pushStateLocked(out)
 	}
 	if first {
 		r.ctlAllLocked(s.key, nil, "") // the controlState follows the first viewState (§3.4)
@@ -1162,8 +1196,6 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 		done := make(chan struct{})
 		go func() { b.remote.writeLoop(ctx, v); close(done) }()
 		go b.remote.keepAlive(ctx, conn, "view", p.UserID)
-		var winStart time.Time
-		count := 0
 		for {
 			typ, data, err := conn.Read(ctx)
 			if err != nil {
@@ -1176,7 +1208,16 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 				Dev  string `json:"dev"`
 			}
 			// Input has its own budget (50 forwarded, 100 close); everything else shares the phase 1 20 per second.
-			isInput := typ == websocket.MessageText && (len(data) > remoteInputMax || (json.Unmarshal(data, &m) == nil && m.Type == "input"))
+			isInput, bad := false, false
+			if typ == websocket.MessageText {
+				if len(data) > remoteInputMax {
+					isInput = true
+				} else if json.Unmarshal(data, &m) != nil {
+					bad = true // a partly decoded message is never acted on
+				} else {
+					isInput = m.Type == "input"
+				}
+			}
 			if isInput {
 				if !b.remote.remoteInput(v, data) {
 					conn.Close(websocket.StatusPolicyViolation, "too many messages")
@@ -1184,14 +1225,11 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 				}
 				continue
 			}
-			if now := time.Now(); now.Sub(winStart) >= time.Second {
-				winStart, count = now, 0
-			}
-			if count++; count > remoteAppRate {
+			if v.appRate.add(time.Now()) > remoteAppRate {
 				conn.Close(websocket.StatusPolicyViolation, "too many messages")
 				break
 			}
-			if typ != websocket.MessageText || len(data) > remoteAppTextMax {
+			if typ != websocket.MessageText || len(data) > remoteAppTextMax || bad {
 				continue
 			}
 			switch m.Type {

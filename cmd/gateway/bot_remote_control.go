@@ -12,6 +12,7 @@ package main
 // ever takes b.mu or ctlMu while holding remote.mu.
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -82,9 +83,61 @@ type remoteHold struct {
 	viewersGoneAt time.Time // the window's last viewer left; zero = a viewer is there
 	detached      bool      // the agent's remote socket is closed (kept 120 s)
 	detachedAt    time.Time
+	prevSid       string    // the sid of the controller before a change, while the new sid is unanswered
+	acked         bool      // the agent answered `sid` with on:true (or adopted it)
 	offAt         time.Time // a control off was sent and not answered yet
 	offWhy        string
 	msgs, events  int64
+}
+
+// ctlRefusalLocked is the controlState a refused requester gets: on:false whatever the window's state (§3.5); the
+// window's other viewers are told nothing.
+func (r *remoteHub) ctlRefusalLocked(v *remoteViewer, why string) []byte {
+	m := struct {
+		Type     string `json:"type"`
+		WindowID string `json:"window_id"`
+		On       bool   `json:"on"`
+		Mine     bool   `json:"mine"`
+		Can      bool   `json:"can"`
+		Why      string `json:"why,omitempty"`
+	}{"controlState", v.key.window, false, false, r.canLocked(v.key.codeID), why}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// pushCtlLocked sends a controlState to v after its first state message and never the same one twice in a row; one
+// with a why (a refusal or an end) is always sent.
+func (v *remoteViewer) pushCtlLocked(msg []byte, why string) {
+	if !v.gotState {
+		v.ctlHeld = msg
+		return
+	}
+	if why == "" && bytes.Equal(v.lastCtl, msg) {
+		return
+	}
+	v.lastCtl = msg
+	v.pushLocked(msg)
+}
+
+// pushStateLocked sends a viewState (the agent's or the gateway's) and releases a controlState held back for it.
+func (v *remoteViewer) pushStateLocked(msg []byte) {
+	v.pushLocked(msg)
+	v.gotState = true
+	if m := v.ctlHeld; m != nil {
+		v.ctlHeld = nil
+		v.pushCtlLocked(m, "")
+	}
+}
+
+// tombLocked remembers that a Back ended sid: its adoption is answered with control off.
+func (r *remoteHub) tombLocked(key streamKey, sid string) {
+	now := r.now()
+	for k, t := range r.tombs {
+		if !now.Before(t.until) {
+			delete(r.tombs, k)
+		}
+	}
+	r.tombs[key] = remoteTomb{sid, now.Add(remoteDetachKeep)}
 }
 
 func randomSid() string {
@@ -152,7 +205,7 @@ func (r *remoteHub) ctlAllLocked(key streamKey, concerned *remoteViewer, why str
 		if v == concerned {
 			w = why
 		}
-		v.pushLocked(r.ctlMsgLocked(v, w))
+		v.pushCtlLocked(r.ctlMsgLocked(v, w), w)
 	}
 }
 
@@ -295,7 +348,10 @@ func (r *remoteHub) takeLocked(v *remoteViewer, dev string) string {
 		r.holds[key] = h
 		r.dirty = append(r.dirty, key)
 	}
-	h.sid, h.controller, h.dev, h.askedAt = sid, v, dev, now
+	if h.acked { // a change of controller: the old sid is the agent's until it answers the new one
+		h.prevSid = h.sid
+	}
+	h.sid, h.controller, h.dev, h.askedAt, h.acked = sid, v, dev, now, false
 	h.offAt, h.offWhy = time.Time{}, ""
 	h.viewersGoneAt = time.Time{}
 	a.sendLocked(remoteControlMsg(key.window, true, sid, dev, ""))
@@ -314,7 +370,8 @@ func (r *remoteHub) back(v *remoteViewer) {
 		return
 	}
 	a := r.agents[v.key.codeID]
-	if a == nil || h.detached {
+	if a == nil || h.detached { // the agent may re-adopt the sid: it is answered with control off
+		r.tombLocked(v.key, h.sid)
 		r.endLocked(v.key, h, "back")
 		return
 	}
@@ -333,6 +390,9 @@ func (r *remoteHub) offLocked(a *remoteAgent, key streamKey, h *remoteHold, why 
 // endLocked deletes the record and tells the window's viewers; why goes to the controller (or requester).
 func (r *remoteHub) endLocked(key streamKey, h *remoteHold, why string) {
 	delete(r.holds, key)
+	if why == "back" {
+		r.tombLocked(key, h.sid)
+	}
 	r.dirty = append(r.dirty, key)
 	r.ctlAllLocked(key, h.controller, why)
 	dur := r.now().Sub(h.since).Round(time.Second)
@@ -354,9 +414,9 @@ func (r *remoteHub) onControlState(a *remoteAgent, m remoteAgentText) {
 		r.dropped.Add(1)
 		return
 	}
-	if r.knownWindow != nil && !r.knownWindow(a.codeID, m.WindowID) {
-		r.dropped.Add(1)
-		return
+	known, status := true, false
+	if r.knownWindow != nil {
+		known, status = r.knownWindow(a.codeID, m.WindowID) // b.mu, before remote.mu
 	}
 	why := "failed"
 	if m.Why != nil {
@@ -371,11 +431,21 @@ func (r *remoteHub) onControlState(a *remoteAgent, m remoteAgentText) {
 		return
 	}
 	h := r.holds[key]
-	adopting := r.now().Sub(a.opened) <= remoteAdoptWindow
+	now := r.now()
+	adopting := now.Sub(a.opened) <= remoteAdoptWindow || (!a.statusAt.IsZero() && now.Sub(a.statusAt) <= remoteAdoptWindow)
 	switch {
 	case h == nil:
-		if !*m.On || !adopting {
+		if !*m.On {
 			return // a late answer of a grant that already timed out: its control off was sent
+		}
+		if t, ok := r.tombs[key]; ok && now.Before(t.until) && t.sid == m.Sid { // ended by Back: let go again
+			a.sendLocked(remoteControlMsg(m.WindowID, false, m.Sid, "", "back"))
+			return
+		}
+		// Adoption creates a record: protocol 16 (when known), in the first 5 s, and the window in the agent's status
+		// (or no status seen yet: the bot socket and this one are separate).
+		if p := r.protos[a.codeID]; !adopting || (p != 0 && p < remoteControlProto) || (!known && status) {
+			return
 		}
 		for k, o := range r.holds {
 			if k != key && o.userID == a.userID { // the user holds another window: this one must let go
@@ -383,9 +453,9 @@ func (r *remoteHub) onControlState(a *remoteAgent, m remoteAgentText) {
 				return
 			}
 		}
-		h = &remoteHold{userID: a.userID, sid: m.Sid, on: true, since: r.now()}
+		h = &remoteHold{userID: a.userID, sid: m.Sid, on: true, acked: true, since: now}
 		if s := r.streams[key]; s == nil || len(s.viewers) == 0 {
-			h.viewersGoneAt = r.now()
+			h.viewersGoneAt = now
 		}
 		r.holds[key] = h
 		r.dirty = append(r.dirty, key)
@@ -393,16 +463,26 @@ func (r *remoteHub) onControlState(a *remoteAgent, m remoteAgentText) {
 		log.Info().Int64("user", a.userID).Int64("agent", a.codeID).Str("window", m.WindowID).Msg("remote control adopted")
 		r.ctlAllLocked(key, nil, "")
 	case m.Sid != h.sid:
-		if *m.On && adopting && h.detached { // another sid than the record's wins
+		switch {
+		case !*m.On && !h.acked && h.prevSid != "" && m.Sid == h.prevSid:
+			// The agent let go of the old controller's hold by itself before it answered the new sid: the record is
+			// pending again and the 10 s grant timeout starts now.
+			h.on, h.prevSid, h.askedAt = false, "", now
+			r.ctlAllLocked(key, nil, "")
+		case *m.On && adopting && h.detached: // another sid than the record's wins
 			a.sendLocked(remoteControlMsg(m.WindowID, false, m.Sid, "", "back"))
 		}
-		// else: an answer to an older sid (a change of controller, a replaced request): ignored
+		// else: an answer to an older sid (a replaced request): ignored
 	case *m.On:
+		if !h.offAt.IsZero() { // a Back not delivered (the socket dropped): send it again, never undo it
+			h.detached = false
+			a.sendLocked(remoteControlMsg(m.WindowID, false, h.sid, "", h.offWhy))
+			return
+		}
 		wasOn := h.on
-		h.on, h.detached = true, false
-		h.offAt = time.Time{}
+		h.on, h.detached, h.acked, h.prevSid = true, false, true, ""
 		if !wasOn {
-			h.since = r.now()
+			h.since = now
 			log.Info().Int64("user", h.userID).Int64("agent", a.codeID).Str("window", m.WindowID).Str("dev", h.dev).
 				Msg("remote control on")
 		}
@@ -440,7 +520,7 @@ func (r *remoteHub) sweepHoldsLocked(now time.Time) {
 	for key, h := range r.holds {
 		a := r.agents[key.codeID]
 		switch {
-		case !h.on && h.offAt.IsZero() && !now.Before(h.askedAt.Add(remoteGrantTimeout)):
+		case !h.acked && h.offAt.IsZero() && !now.Before(h.askedAt.Add(remoteGrantTimeout)):
 			if a != nil {
 				a.sendLocked(remoteControlMsg(key.window, false, h.sid, "", "timeout"))
 			}
@@ -662,15 +742,12 @@ func parseRemoteInput(data []byte) (remoteInputOut, bool) {
 // remoteInput handles one input message of viewer v; false = close the viewer with 1008 (flood).
 func (r *remoteHub) remoteInput(v *remoteViewer, data []byte) bool {
 	now := time.Now() // a rate is real time
-	if now.Sub(v.inWin) >= time.Second {
-		v.inWin, v.inCount = now, 0
-	}
-	v.inCount++
+	n := v.inRate.add(now)
 	r.inMsgs.Add(1)
 	switch {
-	case v.inCount > remoteInputFlood:
+	case n > remoteInputFlood:
 		return false
-	case v.inCount > remoteInputRate:
+	case n > remoteInputRate:
 		r.inDrop[dropRate].Add(1)
 		return true
 	case len(data) > remoteInputMax:
@@ -706,11 +783,7 @@ func (r *remoteHub) remoteInput(v *remoteViewer, data []byte) bool {
 // ctlAllowed is the viewer's budget of take / back messages: 2 per second, more are dropped.
 func (r *remoteHub) ctlAllowed(v *remoteViewer) bool {
 	now := time.Now()
-	if now.Sub(v.ctlWin) >= time.Second {
-		v.ctlWin, v.ctlCount = now, 0
-	}
-	v.ctlCount++
-	return v.ctlCount <= remoteCtlRate
+	return v.ctlRate.add(now) <= remoteCtlRate
 }
 
 // holdCount is the number of hold records (/metrics).
