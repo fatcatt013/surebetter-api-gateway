@@ -74,7 +74,9 @@ var (
 	// inactive by the routine (reason sleep or inactive), neither ready nor usable. logging_in (protocol 5): a
 	// login is queued or running; the window is held like busy (an order waits for it), never a window problem.
 	windowStates = map[string]bool{"idle": true, "busy": true, "down": true, "logged_out": true, "blocked": true, "off": true,
-		"logging_in": true}
+		"logging_in": true,
+		// remote (protocol 16): the owner holds the window by remote control; not usable, never a problem (contract §6.2).
+		"remote": true}
 	// "" = an older agent that does not report modes.
 	windowModes = map[string]bool{"": true, "bot": true, "login": true, "stopped": true}
 )

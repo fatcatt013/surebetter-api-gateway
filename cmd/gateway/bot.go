@@ -143,6 +143,9 @@ type botHub struct {
 	histPending map[int64][]histLeg
 	// remote routes the remote view (bot_remote.go) under its own leaf mutex, taken only after mu was released.
 	remote *remoteHub
+	// remoteHeld: the windows of remote control that have a hold record (bot_remote_control.go): code id → window id.
+	// The scheduler never picks one (contract decision 4). Guarded by mu, set only through setRemoteHeld / takeCheck.
+	remoteHeld map[int64]map[string]bool
 }
 
 // peekClocks is the event's clock readings (clock_zones.go), nil without a clock source.
@@ -159,13 +162,32 @@ func agentTakes(p *botPresence, o *botOrder) bool {
 }
 
 func newBotHub(reg *connRegistry, acc *accounts.Service) *botHub {
-	return &botHub{reg: reg, acc: acc, now: time.Now, agents: map[int64]map[int64]*botPresence{}, orders: map[string]*botOrder{},
+	b := &botHub{reg: reg, acc: acc, now: time.Now, agents: map[int64]map[int64]*botPresence{}, orders: map[string]*botOrder{},
 		settings: map[int64]accounts.BotSettings{}, memPause: map[int64]string{}, pauseIDs: map[int64]string{}, commands: map[string]*pendingCommand{},
 		limits: map[int64][]limitEntry{}, codes: map[codeKey]*codePrompt{},
 		logs: &minuteLimiter{limit: logsPerMinute}, shots: &minuteLimiter{limit: shotsPerMinute}, auto: newAutoPicker(), autoPhase: "A",
 		balMarks: map[acctKey]balMark{}, balLoaded: map[int64]bool{}, proxyGrants: map[proxyGrantKey]time.Time{}, proxyBusy: map[codeKey]bool{},
 		ipChecks: newIPChecks(), verbose: newVerboseState(), hist: map[int64][]histLeg{}, histPending: map[int64][]histLeg{},
-		remote: newRemoteHub()}
+		remote: newRemoteHub(), remoteHeld: map[int64]map[string]bool{}}
+	b.remote.setHeld = b.setRemoteHeld
+	b.remote.knownWindow = b.knownRemoteWindow
+	return b
+}
+
+// knownRemoteWindow: window is one of the agent's windows in its last status (takes b.mu).
+func (b *botHub) knownRemoteWindow(codeID int64, window string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, m := range b.agents {
+		if p := m[codeID]; p != nil {
+			for _, w := range p.windows {
+				if w.ID == window {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // view is userID's GET /api/me/bot body.
@@ -230,7 +252,7 @@ func (b *botHub) viewLocked(userID int64) botView {
 			if p.proto < botProto {
 				continue
 			}
-			ok := w.State == "idle" && reserved[codeID][w.ID] == ""
+			ok := w.State == "idle" && reserved[codeID][w.ID] == "" && !b.remoteHeld[codeID][w.ID]
 			bv.Ready = bv.Ready || ok
 			bv.Usable = bv.Usable || w.State == "idle" || w.State == "busy" || w.State == "logging_in"
 			free = free || ok

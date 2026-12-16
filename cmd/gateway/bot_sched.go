@@ -741,6 +741,21 @@ func (b *botHub) commandWindowsLocked(userID int64) map[int64]map[string]bool {
 	return out
 }
 
+// schedBlockedLocked is the windows the scheduler leaves alone: those with a window command waiting and those held by
+// remote control (remoteHeld, set in the same b.mu section as the take's order check). code id → window ids.
+func (b *botHub) schedBlockedLocked(userID int64) map[int64]map[string]bool {
+	out := b.commandWindowsLocked(userID)
+	for codeID := range b.agents[userID] {
+		for w := range b.remoteHeld[codeID] {
+			if out[codeID] == nil {
+				out[codeID] = map[string]bool{}
+			}
+			out[codeID][w] = true
+		}
+	}
+	return out
+}
+
 // ordersLocked is userID's orders in state, oldest first (by creation, then id). b.mu must be held.
 func (b *botHub) ordersLocked(userID int64, state string) []*botOrder {
 	var out []*botOrder
@@ -800,7 +815,7 @@ func (b *botHub) freeWindowLocked(codeID int64, p *botPresence, o *botOrder, i i
 // that have a free window of both legs' bookmakers: fewest reserved windows, then the one whose
 // reserved count changed longest ago, then the lowest code id. nil: none. b.mu must be held.
 func (b *botHub) pickLocked(o *botOrder, reserved map[int64]map[string]string, skip map[int64]bool) (int64, *botPresence, [2]string) {
-	commanded := b.commandWindowsLocked(o.userID)
+	commanded := b.schedBlockedLocked(o.userID)
 	var bestID int64
 	var best *botPresence
 	var bestWins [2]string
@@ -975,7 +990,7 @@ func (b *botHub) waitReasonLocked(o *botOrder) string {
 // windows none of which can pay (nil = none such). b.mu must be held.
 func (b *botHub) blockedLocked(o *botOrder) ([]string, *balanceShort) {
 	reserved := b.reservedLocked(o.userID)
-	commanded := b.commandWindowsLocked(o.userID)
+	commanded := b.schedBlockedLocked(o.userID)
 	codes := make([]int64, 0, len(b.agents[o.userID]))
 	for codeID := range b.agents[o.userID] {
 		codes = append(codes, codeID)

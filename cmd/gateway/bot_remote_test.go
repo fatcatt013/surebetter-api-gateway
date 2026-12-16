@@ -47,6 +47,12 @@ type tconn struct {
 	c    *websocket.Conn
 	msgs chan wsMsg
 	err  chan error
+	ctl  bool // the test reads controlState messages itself; else next and nothing skip them
+}
+
+// isCtl: a controlState text (phase 2), which phase 1 tests do not look at.
+func (tc *tconn) isCtl(m wsMsg) bool {
+	return !tc.ctl && m.typ == websocket.MessageText && strings.HasPrefix(string(m.data), `{"type":"controlState"`)
 }
 
 type wsMsg struct {
@@ -84,7 +90,7 @@ func (tc *tconn) next(t *testing.T, what string) wsMsg {
 			if !ok {
 				t.Fatalf("%s: socket closed: %v", what, <-tc.err)
 			}
-			if m.typ == websocket.MessageText && string(m.data) == `{"type":"ping"}` {
+			if m.typ == websocket.MessageText && string(m.data) == `{"type":"ping"}` || tc.isCtl(m) {
 				continue
 			}
 			return m
@@ -158,7 +164,7 @@ func (tc *tconn) nothing(t *testing.T, d time.Duration, what string) {
 			if !ok {
 				t.Fatalf("%s: socket closed: %v", what, <-tc.err)
 			}
-			if m.typ == websocket.MessageText && string(m.data) == `{"type":"ping"}` {
+			if m.typ == websocket.MessageText && string(m.data) == `{"type":"ping"}` || tc.isCtl(m) {
 				continue
 			}
 			t.Fatalf("%s: got %d %.200s, want nothing", what, m.typ, m.data)
@@ -799,15 +805,16 @@ func TestRemote_BackpressureStalledViewer(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	// 64 state messages wait in the stalled viewer's FIFO; the viewer stays.
-	for i := 0; i < remoteQueueMax; i++ {
+	// 64 messages wait in the stalled viewer's FIFO (63 states and the controlState that follows the first one); the
+	// viewer stays.
+	for i := 0; i < remoteQueueMax-1; i++ {
 		st := "live"
 		if i%2 == 1 {
 			st = "hidden"
 		}
 		agent.sendText(t, viewStateJSON("tipsport-1", st))
 	}
-	for i := 0; i < remoteQueueMax; i++ {
+	for i := 0; i < remoteQueueMax-1; i++ {
 		if m := reader.text(t, "reader's states"); m["type"] != "viewState" {
 			t.Fatalf("reader got %v", m)
 		}

@@ -60,7 +60,7 @@ const (
 	remoteWriteTimeout   = 10 * time.Second
 	remotePingTimeout    = 10 * time.Second // a websocket-level ping unanswered this long: the peer is dead
 	remoteAgentReadLimit = 1_600_000
-	remoteViewReadLimit  = 4096
+	remoteViewReadLimit  = 16_384 // phase 2: an input message is at most 8192 bytes
 
 	statusRemoteNoWindow websocket.StatusCode = 4404
 	statusRemoteTooMany  websocket.StatusCode = 4409
@@ -99,6 +99,18 @@ type remoteHub struct {
 	sweeping bool          // the Sharp timeout loop runs (while any stream exists)
 	newReq   func() string
 
+	// Remote control (bot_remote_control.go). ctlMu serialises what sets botHub.remoteHeld (lock order: ctlMu, b.mu,
+	// remote.mu); holds, dirty and protos are guarded by mu.
+	ctlMu       sync.Mutex
+	holds       map[streamKey]*remoteHold
+	dirty       []streamKey               // windows whose record was created or deleted: remoteHeld to sync
+	protos      map[int64]int             // an agent's bot protocol as last seen (0 = offline)
+	setHeld     func(int64, string, bool) // botHub.setRemoteHeld; nil in unit tests of the hub alone
+	knownWindow func(int64, string) bool  // the agent's window ids (botHub presence); nil = any
+	newSid      func() string
+	inMsgs      atomic.Int64
+	inDrop      [dropKinds]atomic.Int64
+
 	pingEvery   time.Duration // the websocket-level ping cadence (tests shorten it)
 	pingTimeout time.Duration
 
@@ -111,8 +123,9 @@ type remoteAgent struct {
 	conn    *websocket.Conn
 	userID  int64
 	codeID  int64
-	out     chan []byte // the outgoing FIFO (view, sharp)
+	out     chan []byte // the outgoing FIFO (view, sharp, control, input)
 	closing bool        // guarded by remoteHub.mu
+	opened  time.Time   // the adoption window (§4.6) starts here
 }
 
 // remoteStream is one watched window: it exists while it has viewers.
@@ -125,6 +138,7 @@ type remoteStream struct {
 	gwState   string // the gateway's own state last sent to viewers; "" = none (the agent's states rule)
 	lastFrame []byte // the agent's last frame message; nil = none
 	sharps    map[string]*remoteSharp
+	can       bool // the `can` last sent to viewers in a controlState
 }
 
 // remoteSharp is a Sharp sent to the agent and not yet answered.
@@ -148,6 +162,11 @@ type remoteViewer struct {
 	wake      chan struct{}
 	writing   atomic.Bool // a write is in flight (tests)
 
+	// The read loop's own (remote control): input seq and ts, the input and take/back rate windows.
+	lastSeq, lastTs   int64
+	inWin, ctlWin     time.Time
+	inCount, ctlCount int
+
 	frames, stills, bytes int64
 }
 
@@ -161,7 +180,7 @@ type remotePresence struct {
 
 func newRemoteHub() *remoteHub {
 	return &remoteHub{now: time.Now, agents: map[int64]*remoteAgent{}, streams: map[streamKey]*remoteStream{},
-		users: map[int64]int{}, newReq: randomReq,
+		users: map[int64]int{}, newReq: randomReq, holds: map[streamKey]*remoteHold{}, protos: map[int64]int{}, newSid: randomSid,
 		pingEvery: remotePingEvery, pingTimeout: remotePingTimeout}
 }
 
@@ -266,6 +285,11 @@ func (r *remoteHub) watched(codeID int64) bool {
 			return true
 		}
 	}
+	for k := range r.holds {
+		if k.codeID == codeID {
+			return true
+		}
+	}
 	return false
 }
 
@@ -299,6 +323,14 @@ func (r *remoteHub) join(v *remoteViewer, pres remotePresence) string {
 		r.streams[v.key] = s
 	}
 	s.viewers = append(s.viewers, v)
+	if pres.online {
+		r.protos[v.key.codeID] = pres.proto
+	} else {
+		delete(r.protos, v.key.codeID)
+	}
+	if h := r.holds[v.key]; h != nil {
+		h.viewersGoneAt = time.Time{} // a viewer is back
+	}
 	r.users[v.userID]++
 	if !r.sweeping {
 		r.sweeping = true
@@ -309,10 +341,14 @@ func (r *remoteHub) join(v *remoteViewer, pres remotePresence) string {
 		st := gwStateOf(pres)
 		s.gwState = st
 		v.pushLocked(remoteStateMsg(v.key.window, st, ""))
+		s.can = false
+		v.pushLocked(r.ctlMsgLocked(v, ""))
 		return ""
 	}
 	if s.lastState != nil {
 		v.pushLocked(s.lastState)
+		s.can = r.canLocked(v.key.codeID)
+		v.pushLocked(r.ctlMsgLocked(v, "")) // after the first viewState (§3.4)
 	}
 	if s.lastFrame != nil {
 		v.frame = s.lastFrame
@@ -342,6 +378,14 @@ func (r *remoteHub) leave(v *remoteViewer) {
 	s.viewers = slices.Delete(s.viewers, i, i+1)
 	if r.users[v.userID]--; r.users[v.userID] <= 0 {
 		delete(r.users, v.userID)
+	}
+	if h := r.holds[v.key]; h != nil {
+		if h.controller == v { // the hold goes on with no controller: input stops, the agent's timers apply
+			h.controller = nil
+		}
+		if len(s.viewers) == 0 {
+			h.viewersGoneAt = r.now()
+		}
 	}
 	for req, p := range s.sharps {
 		if p.viewer == v {
@@ -433,13 +477,15 @@ func (r *remoteHub) sweepLoop() {
 
 // sweep times the pending Sharps out; false (and the loop ends) when no stream is left.
 func (r *remoteHub) sweep() bool {
+	defer r.flushDirty()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.streams) == 0 {
+	if len(r.streams) == 0 && len(r.holds) == 0 {
 		r.sweeping = false
 		return false
 	}
 	now := r.now()
+	r.sweepHoldsLocked(now)
 	for _, s := range r.streams {
 		for req, p := range s.sharps {
 			if !now.Before(p.deadline) {
@@ -456,6 +502,17 @@ func (r *remoteHub) sweep() bool {
 func (r *remoteHub) presenceChanged(codeID int64, pres remotePresence) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if pres.online {
+		r.protos[codeID] = pres.proto
+	} else {
+		delete(r.protos, codeID)
+	}
+	can := r.canLocked(codeID)
+	for k, s := range r.streams { // `can` follows the protocol and the remote socket (§3.4)
+		if k.codeID == codeID && s.can != can && s.lastState != nil {
+			r.ctlAllLocked(k, nil, "")
+		}
+	}
 	if r.agents[codeID] != nil {
 		return
 	}
@@ -469,6 +526,7 @@ func (r *remoteHub) presenceChanged(codeID int64, pres remotePresence) {
 		for _, v := range s.viewers {
 			v.pushLocked(msg)
 		}
+		r.ctlAllLocked(k, nil, "")
 	}
 }
 
@@ -627,7 +685,14 @@ func (r *remoteHub) closeCode(codeID int64) {
 			hit = append(hit, v)
 		}
 	}
+	for k := range r.holds { // a revoked agent's holds end with it
+		if k.codeID == codeID {
+			delete(r.holds, k)
+			r.dirty = append(r.dirty, k)
+		}
+	}
 	r.mu.Unlock()
+	r.flushDirty()
 	for _, v := range hit {
 		go v.conn.Close(statusRemoteNoWindow, "agent revoked")
 	}
@@ -654,9 +719,15 @@ func (a *remoteAgent) sendLocked(msg []byte) {
 func (r *remoteHub) attachAgent(a *remoteAgent) {
 	r.mu.Lock()
 	old := r.agents[a.codeID]
+	a.opened = r.now()
 	r.agents[a.codeID] = a
 	if old != nil {
 		old.closing = true
+	}
+	for k, h := range r.holds { // the new socket adopts what the agent still holds, or they go in 120 s (§4.1)
+		if k.codeID == a.codeID && !h.detached {
+			h.detached, h.detachedAt = true, r.now()
+		}
 	}
 	for k, s := range r.streams {
 		if k.codeID != a.codeID {
@@ -670,6 +741,7 @@ func (r *remoteHub) attachAgent(a *remoteAgent) {
 		s.q = s.effectiveQ()
 		a.sendLocked(remoteViewMsg(k.window, true, s.q))
 	}
+	r.ensureSweepLockedIfHolds()
 	r.mu.Unlock()
 	if old != nil {
 		// Close waits for the peer's close frame; do not hold up the new socket's handler.
@@ -686,6 +758,12 @@ func (r *remoteHub) detachAgent(a *remoteAgent, pres remotePresence) {
 		return
 	}
 	delete(r.agents, a.codeID)
+	for k, h := range r.holds { // kept 120 s for the agent's adoption (§4.1)
+		if k.codeID == a.codeID && !h.detached {
+			h.detached, h.detachedAt = true, r.now()
+		}
+	}
+	r.ensureSweepLockedIfHolds()
 	st := gwStateOf(pres)
 	for k, s := range r.streams {
 		if k.codeID != a.codeID {
@@ -700,6 +778,7 @@ func (r *remoteHub) detachAgent(a *remoteAgent, pres remotePresence) {
 		for _, v := range s.viewers {
 			v.pushLocked(msg)
 		}
+		r.ctlAllLocked(k, nil, "") // on:true can:false while a hold is kept
 	}
 }
 
@@ -733,6 +812,9 @@ func (r *remoteHub) onBinary(a *remoteAgent, b []byte) {
 	s.lastFrame = b
 	for _, v := range s.viewers {
 		if !v.closing {
+			if v.frame != nil {
+				r.dropped.Add(1) // a backed-up viewer: the older frame is replaced, nothing is buffered (G7)
+			}
 			v.frame = b
 			v.wakeUp()
 		}
@@ -748,6 +830,9 @@ type remoteAgentText struct {
 	Title    *string `json:"title"`
 	Why      *string `json:"why"`
 	Req      string  `json:"req"`
+	Sid      string  `json:"sid"`
+	On       *bool   `json:"on"`
+	N        *int    `json:"n"`
 }
 
 // onText handles the agent's viewState and sharpError; anything else is ignored.
@@ -766,6 +851,10 @@ func (r *remoteHub) onText(a *remoteAgent, b []byte) {
 		r.onViewState(a, m)
 	case "sharpError":
 		r.onSharpError(a, m)
+	case "controlState":
+		r.onControlState(a, m)
+	case "inputDrop":
+		r.onInputDrop(a, m)
 	}
 }
 
@@ -796,9 +885,13 @@ func (r *remoteHub) onViewState(a *remoteAgent, m remoteAgentText) {
 		r.dropped.Add(1)
 		return
 	}
+	first := s.lastState == nil
 	s.lastState, s.liveState, s.gwState = out, m.State == remoteStateLive, ""
 	for _, v := range s.viewers {
 		v.pushLocked(out)
+	}
+	if first {
+		r.ctlAllLocked(s.key, nil, "") // the controlState follows the first viewState (§3.4)
 	}
 }
 
@@ -956,6 +1049,7 @@ func (b *botHub) remoteAgentHandler(gate *wsGate) http.HandlerFunc {
 		}
 		a := &remoteAgent{conn: conn, userID: p.UserID, codeID: p.CodeID, out: make(chan []byte, remoteQueueMax)}
 		b.remote.attachAgent(a)
+		b.remotePresenceChanged(p.UserID, p.CodeID) // protocol and `can`
 		opened := time.Now()
 		log.Info().Int64("code", p.CodeID).Msg("remote agent open")
 		ctx, cancel := context.WithCancel(r.Context())
@@ -1075,6 +1169,21 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 			if err != nil {
 				break
 			}
+			var m struct {
+				Type string `json:"type"`
+				Q    string `json:"q"`
+				On   *bool  `json:"on"`
+				Dev  string `json:"dev"`
+			}
+			// Input has its own budget (50 forwarded, 100 close); everything else shares the phase 1 20 per second.
+			isInput := typ == websocket.MessageText && (len(data) > remoteInputMax || (json.Unmarshal(data, &m) == nil && m.Type == "input"))
+			if isInput {
+				if !b.remote.remoteInput(v, data) {
+					conn.Close(websocket.StatusPolicyViolation, "too many messages")
+					break
+				}
+				continue
+			}
 			if now := time.Now(); now.Sub(winStart) >= time.Second {
 				winStart, count = now, 0
 			}
@@ -1085,13 +1194,6 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 			if typ != websocket.MessageText || len(data) > remoteAppTextMax {
 				continue
 			}
-			var m struct {
-				Type string `json:"type"`
-				Q    string `json:"q"`
-			}
-			if json.Unmarshal(data, &m) != nil {
-				continue
-			}
 			switch m.Type {
 			case "q":
 				if m.Q == remoteQNormal || m.Q == remoteQLow {
@@ -1099,6 +1201,15 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 				}
 			case "sharp":
 				b.remote.sharp(v)
+			case "control":
+				if m.On == nil || !b.remote.ctlAllowed(v) {
+					break
+				}
+				if !*m.On {
+					b.remote.back(v)
+				} else if m.Dev == "desktop" || m.Dev == "phone" {
+					b.remoteTake(v, m.Dev)
+				}
 			}
 		}
 		b.remote.leave(v)

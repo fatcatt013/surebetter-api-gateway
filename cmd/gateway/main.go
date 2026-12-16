@@ -806,6 +806,10 @@ func metricsHandler(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, remote 
 			viewers, streams := remote.counts()
 			fmt.Fprintf(w, "gateway_remote_viewers %d\ngateway_remote_streams %d\ngateway_remote_bytes_total %d\ngateway_remote_dropped_total %d\n",
 				viewers, streams, remote.bytes.Load(), remote.dropped.Load())
+			fmt.Fprintf(w, "gateway_remote_holds %d\ngateway_remote_input_messages_total %d\n", remote.holdCount(), remote.inMsgs.Load())
+			for i, n := range dropNames {
+				fmt.Fprintf(w, "gateway_remote_input_dropped_total{why=%q} %d\n", n, remote.inDrop[i].Load())
+			}
 		}
 	}
 }
