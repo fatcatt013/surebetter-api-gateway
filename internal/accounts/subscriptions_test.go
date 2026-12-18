@@ -327,13 +327,17 @@ func TestBotPauseCandidates_DistinctAndUnsweptExpired(t *testing.T) {
 }
 
 func TestRepairMissingSubscriptions(t *testing.T) {
-	s, _, _ := newTestService(t)
+	s, _, conns := newTestService(t)
 	lost, _ := mustUser(t, s, "lost@example.com", RoleUser)
 	ended, _ := mustUser(t, s, "ended@example.com", RoleUser)
 	ok, _ := mustUser(t, s, "ok@example.com", RoleUser)
 	gone, _ := mustUser(t, s, "gone@example.com", RoleUser)
-	setPlanForTest(t, s, ended.UserID, "", nil) // free time removed: an ended row stays
-	for _, id := range []int64{lost.UserID, gone.UserID} {
+	selfie, _ := mustUser(t, s, "selfie@example.com", RoleUser) // its invite is unlinked below: a self sign-up
+	setPlanForTest(t, s, ended.UserID, "", nil)                 // free time removed: an ended row stays
+	if _, err := s.db.Exec(`UPDATE invites SET used_by = NULL WHERE used_by = ?`, selfie.UserID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{lost.UserID, gone.UserID, selfie.UserID} {
 		if _, err := s.db.Exec(`DELETE FROM subscription_events WHERE user_id = ?; DELETE FROM subscriptions WHERE user_id = ?`, id, id); err != nil {
 			t.Fatal(err)
 		}
@@ -362,11 +366,17 @@ func TestRepairMissingSubscriptions(t *testing.T) {
 	if ev != 1 || au != 1 {
 		t.Fatalf("events %d audit %d", ev, au)
 	}
+	if count(selfie.UserID) != 0 {
+		t.Fatalf("self sign-up repaired: %d", count(selfie.UserID))
+	}
 	if count(ended.UserID) != 1 || count(ok.UserID) != 1 || count(gone.UserID) != 0 {
 		t.Fatalf("others touched: ended %d ok %d deleted %d", count(ended.UserID), count(ok.UserID), count(gone.UserID))
 	}
 	if n, err := s.RepairMissingSubscriptions(); err != nil || n != 0 || count(lost.UserID) != 1 {
 		t.Fatalf("second run: %d %v", n, err)
+	}
+	if access := conns.access; len(access) != 1 || access[0] != lost.UserID {
+		t.Fatalf("AccessChanged: %v", access)
 	}
 }
 

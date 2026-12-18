@@ -96,6 +96,21 @@ func (g *wsGate) adminOnly(h http.Handler) http.Handler {
 	return g.acc.RequireAdmin(accounts.CSRF(h))
 }
 
+// ownerOnly requires a session whose staff role is Owner (and same-site writes) when AUTH_REQUIRED is on; a staff
+// Admin has users.role admin too, so adminOnly would pass them (settings are Owner-only in the role matrix).
+func (g *wsGate) ownerOnly(h http.Handler) http.Handler {
+	if g == nil || g.acc == nil || !g.required {
+		return h
+	}
+	return g.acc.RequireSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := accounts.PrincipalFrom(r.Context()); !ok || p.StaffRole != accounts.StaffOwner {
+			accounts.WriteError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		accounts.CSRF(h).ServeHTTP(w, r)
+	}))
+}
+
 // botAllowed reports whether p may open the bot socket (/ws?bot=1): only a bot code's principal.
 func (g *wsGate) botAllowed(p accounts.Principal) bool {
 	return g != nil && g.bots != nil && p.UserID != 0 && p.CodeID != 0 && p.CodeKind == accounts.KindBot
