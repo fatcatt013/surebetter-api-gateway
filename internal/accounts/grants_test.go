@@ -114,3 +114,35 @@ func TestGrant_RefusesPaidSubscriptions(t *testing.T) {
 		t.Fatalf("unknown user: %v", err)
 	}
 }
+
+func TestGrant_RemoveFreeTimeAndChangePlan(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := testActor(t, s)
+	p, _ := mustUser(t, s, "cust@example.com", RoleUser) // Free Pro
+	if _, err := s.ChangePlan(a, p.UserID, planID(t, s, "pro"), ""); !errors.Is(err, ErrSamePlan) {
+		t.Fatalf("same plan: %v", err)
+	}
+	sub, err := s.ChangePlan(a, p.UserID, planID(t, s, "live"), "Asked for less")
+	if err != nil || sub.PlanName != "Live" || sub.State != StateFree {
+		t.Fatalf("change: %+v %v", sub, err)
+	}
+	if ent, _ := s.Entitlements(p.UserID); ent.Has(EntBots) {
+		t.Fatal("bots kept after the change to Live")
+	}
+	if err := s.RemoveFreeTime(a, p.UserID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if sub, _ := s.Subscription(p.UserID); sub != nil {
+		t.Fatalf("subscription after removal: %+v", sub)
+	}
+	if err := s.RemoveFreeTime(a, p.UserID, ""); !errors.Is(err, ErrNoSubscription) {
+		t.Fatalf("second removal: %v", err)
+	}
+	if _, err := s.ChangePlan(a, p.UserID, planID(t, s, "pro"), ""); !errors.Is(err, ErrNoSubscription) {
+		t.Fatalf("change without a subscription: %v", err)
+	}
+	if got := staffAudit(t, s); got != "admin@example.com:subscription.plan_changed:cust@example.com:Pro → Live · Asked for less:185.62.40.xx | "+
+		"admin@example.com:subscription.free_removed:cust@example.com:Live:185.62.40.xx" {
+		t.Fatalf("audit: %s", got)
+	}
+}

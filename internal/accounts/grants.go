@@ -251,3 +251,113 @@ func (s *Service) endSubscription(q querier, id, userID int64, state string, act
 	}
 	return s.subscriptionEvent(q, id, userID, "ended", actorID, map[string]any{"reason": reason})
 }
+
+// RemoveFreeTime ends userID's Free subscription now (state cancelled), audited (subscription.free_removed). The
+// customer is left without a plan. ErrNoSubscription without a current one, ErrNotFree for a paid one.
+func (s *Service) RemoveFreeTime(a Actor, userID int64, note string) error {
+	if err := checkText(&note, 500, "note"); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	email, err := s.userEmail(tx, userID)
+	if err != nil {
+		return err
+	}
+	cur, ok, err := s.currentSub(tx, userID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNoSubscription
+	}
+	if cur.state != StateFree {
+		return ErrNotFree
+	}
+	if err := s.endSubscription(tx, cur.id, userID, StateCancelled, a.ID, "free time removed"); err != nil {
+		return err
+	}
+	name, err := planName(tx, cur.planID)
+	if err != nil {
+		return err
+	}
+	if note != "" {
+		name += " · " + note
+	}
+	if err := s.writeAudit(tx, a.entry("subscription.free_removed", "user", userID, email, name)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.conns.AccessChanged(userID)
+	return nil
+}
+
+// ChangePlan moves userID's entitled Free subscription to plan planID without payment (its end stays), audited
+// (subscription.plan_changed). ErrNoSubscription without an entitled one, ErrPaidSubscription for a paid one (Phase 4
+// prorates), ErrSamePlan, ErrPlanArchived, FieldError plan_id.
+func (s *Service) ChangePlan(a Actor, userID, planID int64, note string) (*SubscriptionView, error) {
+	if err := checkText(&note, 500, "note"); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	email, err := s.userEmail(tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	grace, err := s.grace(tx)
+	if err != nil {
+		return nil, err
+	}
+	cur, ok, err := s.currentSub(tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !cur.entitled(s.nowMs(), grace) {
+		return nil, ErrNoSubscription
+	}
+	if cur.state != StateFree {
+		return nil, ErrPaidSubscription
+	}
+	if planID == cur.planID {
+		return nil, ErrSamePlan
+	}
+	to, err := grantablePlan(tx, planID)
+	if err != nil {
+		return nil, err
+	}
+	from, err := planName(tx, cur.planID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, updated_at = ? WHERE id = ?`, planID, s.nowMs(), cur.id); err != nil {
+		return nil, err
+	}
+	detail := map[string]any{"from": cur.planID, "to": planID}
+	if note != "" {
+		detail["note"] = note
+	}
+	if err := s.subscriptionEvent(tx, cur.id, userID, "plan_changed", a.ID, detail); err != nil {
+		return nil, err
+	}
+	text := from + " → " + to
+	if note != "" {
+		text += " · " + note
+	}
+	if err := s.writeAudit(tx, a.entry("subscription.plan_changed", "user", userID, email, text)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.conns.AccessChanged(userID)
+	return s.Subscription(userID)
+}
