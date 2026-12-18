@@ -283,11 +283,13 @@ func (s *Service) SweepOnce() {
 	}
 }
 
-// RepairMissingSubscriptions gives every non-deleted user with no subscriptions row at all the Free · Pro row
+// RepairMissingSubscriptions gives every non-deleted, invite-registered user (an invite names them in used_by; self
+// sign-ups never get Pro here) with no subscriptions row at all the Free · Pro row
 // setupNewAccount gives (same plan and source, its "created" event with the note "repaired", a system audit row
 // subscription.repaired), all in one transaction; the count is logged when > 0. The trap it closes: the gateway rolled back
 // to an image before migrations 27/28, accounts registered meanwhile, then rolled forward. A user with any row, ended
-// ones included (free time removed, expired), is never touched. Idempotent; RunSubscriptionSweep runs it once at start.
+// ones included (free time removed, expired), is never touched. After the commit AccessChanged runs for each repaired
+// user. Idempotent; RunSubscriptionSweep runs it once at start.
 func (s *Service) RepairMissingSubscriptions() (int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -295,6 +297,7 @@ func (s *Service) RepairMissingSubscriptions() (int, error) {
 	}
 	defer tx.Rollback()
 	rows, err := tx.Query(`SELECT u.id, u.email FROM users u WHERE u.deleted_at IS NULL
+		AND EXISTS (SELECT 1 FROM invites i WHERE i.used_by = u.id)
 		AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.id) ORDER BY u.id`)
 	if err != nil {
 		return 0, err
@@ -335,5 +338,8 @@ func (s *Service) RepairMissingSubscriptions() (int, error) {
 		return 0, err
 	}
 	log.Warn().Int("accounts", len(list)).Msg("accounts without a subscription were given Free · Pro")
+	for _, m := range list {
+		s.conns.AccessChanged(m.id)
+	}
 	return len(list), nil
 }

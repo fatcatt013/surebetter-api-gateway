@@ -920,7 +920,7 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 	mux.HandleFunc("/ws/value", wsHandler(valueHub, gate, false))
 	mux.Handle("/api/arb/snapshot", gate.protect(snapshotHandler(hub, true)))
 	mux.Handle("/api/value/snapshot", gate.protect(snapshotHandler(valueHub, false)))
-	mux.Handle("/api/telegram/", gate.adminOnly(telegram.Handler(tg, requestUserID)))
+	mux.Handle("/api/telegram/", gate.ownerOnly(telegram.Handler(tg, requestUserID)))
 	if gate != nil && gate.acc != nil {
 		accountsAPI := gate.acc.Handler()
 		mux.Handle("/api/auth/", accountsAPI)

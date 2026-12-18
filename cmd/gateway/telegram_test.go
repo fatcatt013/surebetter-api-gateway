@@ -160,6 +160,9 @@ func TestAuth_TelegramConfigRecordsTheAdmin(t *testing.T) {
 	srv := httptest.NewServer(newMux(NewHub(cfg), NewValueHub(cfg), n, &wsGate{acc: svc, reg: reg, required: true}))
 	t.Cleanup(srv.Close)
 	admin := newUser(t, svc, "a@example.com", accounts.RoleAdmin)
+	if _, err := db.Exec(`UPDATE users SET staff_role = 'owner' WHERE email = 'a@example.com'`); err != nil {
+		t.Fatal(err)
+	}
 	p, ok, err := svc.AuthenticateSession(admin)
 	if err != nil || !ok {
 		t.Fatalf("session: %v %v", ok, err)

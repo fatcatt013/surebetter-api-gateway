@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,6 +20,11 @@ import (
 const authTestPassword = "correct horse battery"
 
 func newAuthServer(t *testing.T, required bool) (*httptest.Server, *accounts.Service) {
+	srv, svc, _ := newAuthServerDB(t, required)
+	return srv, svc
+}
+
+func newAuthServerDB(t *testing.T, required bool) (*httptest.Server, *accounts.Service, *sql.DB) {
 	t.Helper()
 	db, err := accounts.OpenDB(filepath.Join(t.TempDir(), "accounts.db"))
 	if err != nil {
@@ -31,7 +37,7 @@ func newAuthServer(t *testing.T, required bool) (*httptest.Server, *accounts.Ser
 	cfg := Config{SnapshotCacheMs: 500, MaxClients: 10}
 	srv := httptest.NewServer(newMux(NewHub(cfg), NewValueHub(cfg), nil, &wsGate{acc: svc, reg: reg, required: required}))
 	t.Cleanup(srv.Close)
-	return srv, svc
+	return srv, svc, db
 }
 
 // newUser registers a user and returns a session token.
@@ -193,18 +199,25 @@ func TestAuth_StateNotifiesOtherSocketsAndLogoutCloses(t *testing.T) {
 	}
 }
 
-func TestAuth_TelegramIsAdminOnly(t *testing.T) {
-	srv, svc := newAuthServer(t, true)
+func TestAuth_TelegramIsOwnerOnly(t *testing.T) {
+	srv, svc, db := newAuthServerDB(t, true)
 	user := newUser(t, svc, "u@example.com", accounts.RoleUser)
-	admin := newUser(t, svc, "a@example.com", accounts.RoleAdmin)
+	staffAdmin := newUser(t, svc, "a@example.com", accounts.RoleAdmin) // Register gives staff role Admin
+	owner := newUser(t, svc, "o@example.com", accounts.RoleAdmin)
+	if _, err := db.Exec(`UPDATE users SET staff_role = 'owner' WHERE email = 'o@example.com'`); err != nil {
+		t.Fatal(err)
+	}
 	if code, _ := request(t, srv, "GET", "/api/telegram/status", "", "", nil); code != 401 {
 		t.Fatalf("anonymous: %d", code)
 	}
 	if code, _ := request(t, srv, "GET", "/api/telegram/status", user, "", nil); code != 403 {
 		t.Fatalf("user: %d", code)
 	}
-	if code, _ := request(t, srv, "GET", "/api/telegram/status", admin, "", nil); code != 200 {
-		t.Fatalf("admin: %d", code)
+	if code, _ := request(t, srv, "GET", "/api/telegram/status", staffAdmin, "", nil); code != 403 {
+		t.Fatalf("staff admin: %d", code)
+	}
+	if code, _ := request(t, srv, "GET", "/api/telegram/status", owner, "", nil); code != 200 {
+		t.Fatalf("owner: %d", code)
 	}
 }
 
