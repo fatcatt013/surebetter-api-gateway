@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"database/sql"
+	"errors"
 	"encoding/json"
 )
 
@@ -16,7 +17,7 @@ const (
 func planIDBySlug(q querier, slug string) (int64, error) {
 	var id int64
 	err := q.QueryRow(`SELECT id FROM plans WHERE slug = ?`, slug).Scan(&id)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
 	return id, err
