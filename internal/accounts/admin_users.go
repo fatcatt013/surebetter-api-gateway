@@ -96,3 +96,55 @@ func (s *Service) CreateResetAs(a Actor, userID int64) (NewReset, error) {
 	s.logAudit(a.entry("user.password_reset_sent", "user", userID, email, "Code issued"))
 	return reset, nil
 }
+
+func (s *Service) SignOutEverywhere(a Actor, userID int64) (int, error) {
+	email, err := s.userEmail(s.db, userID)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := s.db.Query(`SELECT id FROM sessions WHERE user_id = ?`, userID)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if _, err := s.db.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		s.conns.CloseSession(id)
+	}
+	s.logAudit(a.entry("user.signed_out", "user", userID, email, fmt.Sprintf("%d sessions", len(ids))))
+	return len(ids), nil
+}
+
+// RevokeCustomerCode revokes userID's extension or bot code codeID (RevokeExtensionCode), audited (code.revoked).
+func (s *Service) RevokeCustomerCode(a Actor, userID, codeID int64) error {
+	email, err := s.userEmail(s.db, userID)
+	if err != nil {
+		return err
+	}
+	var name, kind string
+	err = s.db.QueryRow(`SELECT name, kind FROM extension_codes WHERE id = ? AND user_id = ?`, codeID, userID).Scan(&name, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.RevokeExtensionCode(userID, codeID); err != nil {
+		return err
+	}
+	s.logAudit(a.entry("code.revoked", "user", userID, email, fmt.Sprintf("%s code %s", kind, name)))
+	return nil
+}

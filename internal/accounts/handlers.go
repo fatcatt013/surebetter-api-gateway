@@ -52,6 +52,14 @@ func (s *Service) Handler() http.Handler {
 	staff(PermPlans, "PUT /api/admin/plans/order", s.handleReorderPlans) // more specific than plans/{id}
 	staff(PermPlans, "POST /api/admin/plans/{id}/archive", s.handleArchivePlan(true))
 	staff(PermPlans, "POST /api/admin/plans/{id}/restore", s.handleArchivePlan(false))
+	staff(PermSubscriptions, "POST /api/admin/customers/{id}/grant", s.handleGrant)
+	staff(PermSubscriptions, "POST /api/admin/customers/{id}/remove-free", s.handleRemoveFree)
+	staff(PermSubscriptions, "POST /api/admin/customers/{id}/change-plan", s.handleChangePlan)
+	staff(PermResets, "POST /api/admin/customers/{id}/reset", s.handleCreateReset)
+	staff(PermResets, "POST /api/admin/customers/{id}/signout", s.handleSignOut)
+	staff(PermDisable, "POST /api/admin/customers/{id}/disable", s.handleSetDisabled(true))
+	staff(PermDisable, "POST /api/admin/customers/{id}/enable", s.handleSetDisabled(false))
+	staff(PermDisable, "DELETE /api/admin/customers/{id}/codes/{codeId}", s.handleRevokeCustomerCode)
 	return CSRF(mux)
 }
 
