@@ -19,6 +19,12 @@ import (
 
 // newPlanServer is a gateway with accounts, bots and the arb hub, holding one prematch and one live arb.
 func newPlanServer(t *testing.T) (*httptest.Server, *accounts.Service, *sql.DB, *connRegistry, *botHub, *Hub) {
+	srv, svc, db, reg, bots, hub, _ := newPlanServerGate(t)
+	return srv, svc, db, reg, bots, hub
+}
+
+// newPlanServerGate is newPlanServer that also returns the wsGate (for its test hooks).
+func newPlanServerGate(t *testing.T) (*httptest.Server, *accounts.Service, *sql.DB, *connRegistry, *botHub, *Hub, *wsGate) {
 	t.Helper()
 	db, err := accounts.OpenDB(filepath.Join(t.TempDir(), "accounts.db"))
 	if err != nil {
@@ -36,9 +42,10 @@ func newPlanServer(t *testing.T) (*httptest.Server, *accounts.Service, *sql.DB, 
 	hub := NewHub(cfg)
 	hub.ApplyOpportunity(planPrematchArb)
 	hub.ApplyOpportunity(planLiveArb)
-	srv := httptest.NewServer(newMux(hub, NewValueHub(cfg), nil, &wsGate{acc: svc, reg: reg, required: true, bots: bots}))
+	gate := &wsGate{acc: svc, reg: reg, required: true, bots: bots}
+	srv := httptest.NewServer(newMux(hub, NewValueHub(cfg), nil, gate))
 	t.Cleanup(srv.Close)
-	return srv, svc, db, reg, bots, hub
+	return srv, svc, db, reg, bots, hub, gate
 }
 
 // setPlan ends userID's current subscription and, unless slug is "", starts a Free one without end on that plan.
@@ -242,5 +249,84 @@ func TestPlan_LosingBotsPausesThenClosesTheBotSocket(t *testing.T) {
 	bots.mu.Unlock()
 	if !st.Paused || st.PausedReason != planPauseReason {
 		t.Fatalf("settings: paused %v reason %q", st.Paused, st.PausedReason)
+	}
+}
+
+// A plan change between admit and registration runs AccessChanged before the socket is in the registry: the socket
+// re-reads the plan after track and gets the same verdict AccessChanged would have given.
+func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
+	old := botCloseDelay
+	botCloseDelay = 50 * time.Millisecond
+	t.Cleanup(func() { botCloseDelay = old })
+	srv, svc, db, reg, bots, _, gate := newPlanServerGate(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	botCode := newCode(t, srv, tok, "bot")
+	changeOnce := func(slug string) { // the plan changes inside the window, once
+		gate.afterAdmit = func() {
+			gate.afterAdmit = nil
+			setPlan(t, db, uid, slug)
+			reg.AccessChanged(uid)
+		}
+	}
+	open := func(path string, hdr http.Header) *websocket.Conn {
+		conn, status, err := dial(t, srv, path, hdr)
+		if err != nil {
+			t.Fatalf("%s: %d %v", path, status, err)
+		}
+		t.Cleanup(func() { conn.CloseNow() })
+		return conn
+	}
+
+	changeOnce("prematch") // the feed socket was admitted for both classes
+	expectClosedBy(t, open("/ws", cookie(tok)), statusPlanChanged, "feed socket whose classes changed in the window")
+
+	setPlan(t, db, uid, "pro")
+	changeOnce("") // no arb class at all
+	expectClosedBy(t, open("/ws", cookie(tok)), statusPlanChanged, "feed socket whose plan ended in the window")
+
+	setPlan(t, db, uid, "pro")
+	changeOnce("prematch") // keeps arbs, loses nothing a value socket needs
+	if m := readMsg(t, open("/ws/value", cookie(tok))); m.Type != "snapshot" {
+		t.Fatalf("value socket kept its plan: first message %s", m.Type)
+	}
+
+	setPlan(t, db, uid, "pro")
+	changeOnce("") // value_bets lost
+	expectClosedBy(t, open("/ws/value", cookie(tok)), websocket.StatusPolicyViolation, "value socket that lost value bets in the window")
+
+	setPlan(t, db, uid, "pro")
+	changeOnce("live") // bots lost
+	bot := open("/ws?ticket="+wsTicket(t, srv, botCode)+"&feed=0&bot=1", nil)
+	expectClosedBy(t, bot, websocket.StatusPolicyViolation, "bot socket that lost bots in the window")
+	bots.mu.Lock()
+	st := bots.settings[uid]
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("bots after the bot socket lost bots in the window: paused %v reason %q", st.Paused, st.PausedReason)
+	}
+}
+
+// value_bets is checked on its own: a plan with both arb classes but no value bets still gets the arb feed and is
+// refused on the value surfaces, with the exact plan_required body (not only the status).
+func TestPlan_ArbsOnlyPlanIsRefusedOnValueSurfaces(t *testing.T) {
+	srv, svc, db, _, _, _ := newPlanServer(t)
+	addPlan(t, db, "arbsonly", "arbs_prematch", "arbs_live")
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	setPlan(t, db, userIDOf(t, svc, tok), "arbsonly")
+
+	for _, path := range []string{"/ws/value", "/api/value/snapshot"} {
+		if s, b := request(t, srv, "GET", path, tok, "", nil); s != http.StatusForbidden || strings.TrimSpace(b) != `{"error":"plan_required"}` {
+			t.Errorf("arbs-only %s: %d %q", path, s, b)
+		}
+	}
+	if _, status, err := dial(t, srv, "/ws/value", cookie(tok)); err == nil || status != http.StatusForbidden {
+		t.Errorf("arbs-only value socket: %d %v", status, err)
+	}
+	if _, keys := openFeed(t, srv, "/ws", cookie(tok)); len(keys) != 2 {
+		t.Errorf("arbs-only arb feed: %v", keys)
+	}
+	if s, b := request(t, srv, "GET", "/api/arb/snapshot", tok, "", nil); s != 200 || len(dataKeys(t, []byte(b))) != 2 {
+		t.Errorf("arbs-only arb snapshot: %d %s", s, b)
 	}
 }

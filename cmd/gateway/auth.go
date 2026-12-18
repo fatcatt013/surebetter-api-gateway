@@ -17,6 +17,9 @@ type wsGate struct {
 	required bool          // AUTH_REQUIRED
 	bots     *botHub       // bot presence and orders; newMux creates one when nil
 	rdb      *redis.Client // match stats timelines (Check score); nil = route not mounted
+	// afterAdmit, tests only: runs in wsHandler after admit and before the socket is registered, the window in which
+	// a plan change cannot find the socket.
+	afterAdmit func()
 }
 
 // admit returns the connecting principal: a ?ticket= (extension), else the session cookie of a
@@ -58,6 +61,17 @@ func (g *wsGate) stillValid(p accounts.Principal) bool {
 		return true
 	}
 	return g.acc.StillValid(p)
+}
+
+// recheck re-reads the plan of a socket that gate.track just registered (connRegistry.recheck): need and feed came from
+// the principal admit read, and a plan change between admit and track ran AccessChanged without this socket. When it
+// returns true the caller closes the socket with the verdict's status and reason and returns (nothing was attached or
+// sent yet).
+func (g *wsGate) recheck(c *Client) (accessVerdict, bool) {
+	if g == nil || g.reg == nil {
+		return accessVerdict{}, false
+	}
+	return g.reg.recheck(c)
 }
 
 func (g *wsGate) untrack(c *Client) {

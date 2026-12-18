@@ -1081,6 +1081,10 @@ func (b *botHub) remoteAgentHandler(gate *wsGate) http.HandlerFunc {
 			conn.Close(websocket.StatusPolicyViolation, "signed out")
 			return
 		}
+		if v, bad := gate.recheck(client); bad { // a plan change between admit and track
+			conn.Close(v.status, v.reason)
+			return
+		}
 		a := &remoteAgent{conn: conn, userID: p.UserID, codeID: p.CodeID, out: make(chan []byte, remoteQueueMax)}
 		b.remote.attachAgent(a)
 		b.remotePresenceChanged(p.UserID, p.CodeID) // protocol and `can`
@@ -1170,6 +1174,10 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 		defer gate.untrack(client)
 		if !gate.stillValid(p) {
 			conn.Close(websocket.StatusPolicyViolation, "signed out")
+			return
+		}
+		if v, bad := gate.recheck(client); bad { // a plan change between admit and track
+			conn.Close(v.status, v.reason)
 			return
 		}
 		v := &remoteViewer{conn: conn, userID: p.UserID, key: streamKey{codeID, window}, q: q, wake: make(chan struct{}, 1)}
