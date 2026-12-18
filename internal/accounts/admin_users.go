@@ -56,20 +56,9 @@ func (s *Service) DisableUser(a Actor, userID int64, disabled bool, reason strin
 	if err := checkText(&reason, 500, "reason"); err != nil {
 		return err
 	}
-	if a.ID == userID {
-		return ErrSelf
-	}
-	var email string
-	var staff sql.NullString
-	err := s.db.QueryRow(`SELECT email, staff_role FROM users WHERE id = ? AND deleted_at IS NULL`, userID).Scan(&email, &staff)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
+	email, err := s.checkTarget(s.db, a, userID, false)
 	if err != nil {
 		return err
-	}
-	if staff.Valid && a.Role != StaffOwner {
-		return ErrForbidden
 	}
 	if err := s.SetDisabled(a.ID, userID, disabled); err != nil {
 		return err
@@ -82,10 +71,32 @@ func (s *Service) DisableUser(a Actor, userID int64, disabled bool, reason strin
 	return nil
 }
 
+// checkTarget is the one rule for a staff action on user userID: the target must exist (ErrNotFound), is not the actor
+// unless allowSelf (ErrSelf), and a staff member is acted on only by an Owner (ErrForbidden). It returns the target's
+// email. Run it inside the action's transaction when there is one.
+func (s *Service) checkTarget(q querier, a Actor, userID int64, allowSelf bool) (string, error) {
+	var email string
+	var staff sql.NullString
+	err := q.QueryRow(`SELECT email, staff_role FROM users WHERE id = ? AND deleted_at IS NULL`, userID).Scan(&email, &staff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if a.ID == userID && !allowSelf {
+		return "", ErrSelf
+	}
+	if staff.Valid && a.Role != StaffOwner {
+		return "", ErrForbidden
+	}
+	return email, nil
+}
+
 // CreateResetAs is CreateReset by a, audited (user.password_reset_sent: until Phase 2 sends email, staff hand the code
 // over).
 func (s *Service) CreateResetAs(a Actor, userID int64) (NewReset, error) {
-	email, err := s.userEmail(s.db, userID)
+	email, err := s.checkTarget(s.db, a, userID, false)
 	if err != nil {
 		return NewReset{}, err
 	}
@@ -97,12 +108,19 @@ func (s *Service) CreateResetAs(a Actor, userID int64) (NewReset, error) {
 	return reset, nil
 }
 
+// SignOutEverywhere deletes every session of userID and closes their sockets, audited (user.signed_out). Allowed on
+// yourself; a staff member only by an Owner. It returns the number of sessions ended.
 func (s *Service) SignOutEverywhere(a Actor, userID int64) (int, error) {
-	email, err := s.userEmail(s.db, userID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	rows, err := s.db.Query(`SELECT id FROM sessions WHERE user_id = ?`, userID)
+	defer tx.Rollback()
+	email, err := s.checkTarget(tx, a, userID, true)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := tx.Query(`DELETE FROM sessions WHERE user_id = ? RETURNING id`, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -118,7 +136,10 @@ func (s *Service) SignOutEverywhere(a Actor, userID int64) (int, error) {
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}
-	if _, err := s.db.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	for _, id := range ids {
@@ -130,7 +151,7 @@ func (s *Service) SignOutEverywhere(a Actor, userID int64) (int, error) {
 
 // RevokeCustomerCode revokes userID's extension or bot code codeID (RevokeExtensionCode), audited (code.revoked).
 func (s *Service) RevokeCustomerCode(a Actor, userID, codeID int64) error {
-	email, err := s.userEmail(s.db, userID)
+	email, err := s.checkTarget(s.db, a, userID, true)
 	if err != nil {
 		return err
 	}
