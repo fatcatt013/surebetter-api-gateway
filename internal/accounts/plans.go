@@ -137,17 +137,30 @@ func planCounts(q rowsQuerier, now int64) (planTallies, error) {
 		switch eff {
 		case StateTrialing:
 			c.trialing++
-		case StateActive, StatePastDue, StateCancels:
-			switch period.String {
-			case "monthly":
-				c.mrr += price.Int64
-			case "quarterly":
-				c.mrr += int64(math.Round(float64(price.Int64) / 3))
-			}
+		default:
+			c.mrr += monthlyAmount(eff, period.String, price.Int64)
 		}
 		out[planID] = c
 	}
 	return out, rows.Err()
+}
+
+// monthlyAmount is the monthly amount a subscription in effective state eff contributes to MRR: active, past due and
+// cancels at the monthly price (quarterly: ROUND(price / 3)), never trials or Free. planCounts and the customers list
+// share it.
+func monthlyAmount(eff, period string, price int64) int64 {
+	switch eff {
+	case StateActive, StatePastDue, StateCancels:
+	default:
+		return 0
+	}
+	switch period {
+	case "monthly":
+		return price
+	case "quarterly":
+		return int64(math.Round(float64(price) / 3))
+	}
+	return 0
 }
 
 // planByID is one plan (ErrNotFound when there is none).
