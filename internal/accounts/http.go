@@ -322,7 +322,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrPaidSubscription), errors.Is(err, ErrNothingToGrant), errors.Is(err, ErrPlanDiffers),
 		errors.Is(err, ErrPlanArchived), errors.Is(err, ErrNotFree), errors.Is(err, ErrNoSubscription),
 		errors.Is(err, ErrSamePlan), errors.Is(err, ErrLastOwner), errors.Is(err, ErrAlreadyStaff),
-		errors.Is(err, ErrVersionExists):
+		errors.Is(err, ErrVersionExists), errors.Is(err, ErrUserDisabled):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrEmailTaken):
 		writeErr(w, http.StatusConflict, err.Error())

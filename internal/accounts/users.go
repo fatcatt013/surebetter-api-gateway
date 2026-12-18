@@ -150,11 +150,11 @@ func (s *Service) SetDisabled(adminID, userID int64, disabled bool) error {
 	if disabled {
 		if staffRole.String == StaffOwner {
 			// At least one enabled Owner must remain (checked in this transaction).
-			var owners int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE staff_role = 'owner' AND disabled_at IS NULL AND deleted_at IS NULL`).Scan(&owners); err != nil {
+			others, err := enabledOwnersExcept(tx, userID)
+			if err != nil {
 				return err
 			}
-			if owners == 0 {
+			if others == 0 {
 				return ErrLastOwner
 			}
 		}

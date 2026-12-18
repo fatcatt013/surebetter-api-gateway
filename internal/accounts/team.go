@@ -65,6 +65,9 @@ func (s *Service) AddTeamMember(a Actor, email, role string) (TeamMember, error)
 	if staff.Valid {
 		return TeamMember{}, ErrAlreadyStaff
 	}
+	if disabled.Valid {
+		return TeamMember{}, ErrUserDisabled
+	}
 	if _, err := tx.Exec(`UPDATE users SET staff_role = ?, role = ? WHERE id = ?`, role, legacyRole(role), m.ID); err != nil {
 		return TeamMember{}, err
 	}
@@ -103,9 +106,8 @@ func (s *Service) SetStaffRole(a Actor, userID int64, role string) error {
 		return nil
 	}
 	if cur.String == StaffOwner {
-		var others int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE staff_role = 'owner' AND disabled_at IS NULL AND deleted_at IS NULL AND id != ?`,
-			userID).Scan(&others); err != nil {
+		others, err := enabledOwnersExcept(tx, userID)
+		if err != nil {
 			return err
 		}
 		if others == 0 {
@@ -123,4 +125,13 @@ func (s *Service) SetStaffRole(a Actor, userID int64, role string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// enabledOwnersExcept counts the enabled, not deleted Owners other than id. Every change that can take an Owner away
+// (role change, disabling) must check it in its own transaction; a future account delete must use it inside its
+// transaction too.
+func enabledOwnersExcept(q querier, id int64) (int, error) {
+	var n int
+	err := q.QueryRow(`SELECT COUNT(*) FROM users WHERE staff_role = 'owner' AND disabled_at IS NULL AND deleted_at IS NULL AND id != ?`, id).Scan(&n)
+	return n, err
 }

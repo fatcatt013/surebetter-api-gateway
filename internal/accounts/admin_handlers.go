@@ -296,12 +296,29 @@ func (s *Service) handleSetStaffRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Role string `json:"role"`
+		Role *string `json:"role"`
 	}
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	if err := s.SetStaffRole(ActorOf(r), id, in.Role); err != nil {
+	// A missing or empty role is a mistake, never a removal: removal is DELETE.
+	if in.Role == nil || *in.Role == "" {
+		writeServiceError(w, ErrBadRole)
+		return
+	}
+	if err := s.SetStaffRole(ActorOf(r), id, *in.Role); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleRemoveTeamMember(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.SetStaffRole(ActorOf(r), id, ""); err != nil {
 		writeServiceError(w, err)
 		return
 	}
