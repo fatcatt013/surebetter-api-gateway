@@ -57,6 +57,7 @@ func (noConnections) AccessChanged(int64)               {}
 var (
 	ErrInvalidCredentials = errors.New("invalid_credentials")
 	ErrDisabled           = errors.New("disabled")
+	ErrUserDisabled       = errors.New("user_disabled")
 	ErrEmailTaken         = errors.New("email_taken")
 	ErrInvalidEmail       = errors.New("invalid_email")
 	ErrWeakPassword       = errors.New("weak_password")

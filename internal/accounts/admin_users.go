@@ -29,6 +29,9 @@ func checkText(v *string, max int, field string) error {
 
 // CreateInviteAs is CreateInvite by staff member a, audited (invite.created).
 func (s *Service) CreateInviteAs(a Actor, role string) (NewInvite, error) {
+	if role == RoleAdmin && !Can(a.Role, PermTeam) {
+		return NewInvite{}, ErrForbidden
+	}
 	inv, err := s.CreateInvite(a.ID, role)
 	if err != nil {
 		return inv, err
