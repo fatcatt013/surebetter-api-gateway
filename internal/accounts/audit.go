@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"database/sql"
 	"fmt"
 	"net"
 	"net/http"
@@ -76,4 +77,100 @@ func maskIP(ip string) string {
 		return fmt.Sprintf("%d.%d.%d.xx", v4[0], v4[1], v4[2])
 	}
 	return a.Mask(net.CIDRMask(48, 128)).String() + "xx"
+}
+
+// AuditRow is one audit_log row as the admin audit log shows it.
+type AuditRow struct {
+	ID          int64  `json:"id"`
+	At          int64  `json:"at"`
+	ActorKind   string `json:"actor_kind"` // staff, system, webhook
+	ActorID     *int64 `json:"actor_id"`
+	ActorEmail  string `json:"actor_email"`
+	Action      string `json:"action"`
+	TargetKind  string `json:"target_kind"`
+	TargetID    *int64 `json:"target_id"`
+	TargetLabel string `json:"target_label"`
+	Detail      string `json:"detail"`
+	IP          string `json:"ip"` // masked
+}
+
+// AuditQuery filters the audit log (the mockup's filters). Zero values do not filter.
+type AuditQuery struct {
+	Actor  string // staff, system, webhook
+	Group  string // payments, subscriptions, accounts, plans, settings (auditGroups)
+	From   int64  // at >= From (Unix ms)
+	To     int64  // at < To
+	Q      string // part of the actor's email, action, target or detail (any case)
+	Target int64  // rows about this user
+	Before int64  // rows with an id below (the previous page's next_before)
+	Limit  int    // 1–200, default 50
+}
+
+// auditGroups maps the audit log's action filter to action prefixes.
+var auditGroups = map[string][]string{
+	"payments":      {"payment."},
+	"subscriptions": {"subscription."},
+	"accounts":      {"user.", "invite.", "note.", "code."},
+	"plans":         {"plan.", "coupon."},
+	"settings":      {"settings.", "team.", "terms."},
+}
+
+// QueryAudit returns the rows matching f, newest first.
+func (s *Service) QueryAudit(f AuditQuery) ([]AuditRow, error) {
+	where := []string{"1 = 1"}
+	var args []any
+	if f.Actor != "" {
+		if f.Actor != ActorStaff && f.Actor != ActorSystem && f.Actor != ActorWebhook {
+			return nil, &FieldError{Field: "actor"}
+		}
+		where, args = append(where, "actor_kind = ?"), append(args, f.Actor)
+	}
+	if f.Group != "" {
+		prefixes, ok := auditGroups[f.Group]
+		if !ok {
+			return nil, &FieldError{Field: "group"}
+		}
+		var or []string
+		for _, p := range prefixes {
+			or, args = append(or, "substr(action, 1, ?) = ?"), append(args, len(p), p)
+		}
+		where = append(where, "("+strings.Join(or, " OR ")+")")
+	}
+	if f.From > 0 {
+		where, args = append(where, "at >= ?"), append(args, f.From)
+	}
+	if f.To > 0 {
+		where, args = append(where, "at < ?"), append(args, f.To)
+	}
+	if f.Target > 0 {
+		where, args = append(where, "target_kind = 'user' AND target_id = ?"), append(args, f.Target)
+	}
+	if f.Before > 0 {
+		where, args = append(where, "id < ?"), append(args, f.Before)
+	}
+	if q := strings.TrimSpace(f.Q); q != "" {
+		where = append(where, "instr(lower(actor_email || ' ' || action || ' ' || target_label || ' ' || detail), lower(?)) > 0")
+		args = append(args, q)
+	}
+	if f.Limit < 1 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	rows, err := s.db.Query(`SELECT id, at, actor_kind, actor_id, actor_email, action, target_kind, target_id, target_label, detail, ip
+		FROM audit_log WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AuditRow{}
+	for rows.Next() {
+		var a AuditRow
+		var actor, target sql.NullInt64
+		if err := rows.Scan(&a.ID, &a.At, &a.ActorKind, &actor, &a.ActorEmail, &a.Action, &a.TargetKind, &target,
+			&a.TargetLabel, &a.Detail, &a.IP); err != nil {
+			return nil, err
+		}
+		a.ActorID, a.TargetID = nullable(actor), nullable(target)
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
