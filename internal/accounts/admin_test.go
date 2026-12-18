@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -53,5 +54,56 @@ func TestAdmin_OldRoutesFollowStaffRoles(t *testing.T) {
 		"owner@example.com:user.disabled:admin@example.com::185.62.40.xx"
 	if got := staffAudit(t, s); got != want {
 		t.Fatalf("audit:\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestAdmin_CustomerActions(t *testing.T) {
+	s, _, rec := newTestService(t)
+	a := newAPI(t, s)
+	_, admin := staffUser(t, s, "admin@example.com", StaffAdmin)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	custID, custHdr := staffUser(t, s, "cust@example.com", "")
+	code, err := s.CreateCode(custID, "Laptop", KindExtension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/admin/customers/" + itoa(custID)
+	liveID, _ := planIDBySlug(s.db, "live")
+	for i, c := range []struct {
+		hdr          map[string]string
+		method, path string
+		body         any
+		want         int
+	}{
+		{support, "POST", base + "/grant", map[string]any{"duration": "7d"}, 403},
+		{admin, "POST", base + "/change-plan", map[string]any{"plan_id": liveID}, 200},
+		{admin, "POST", base + "/grant", map[string]any{"duration": "7d"}, 409}, // free without end: nothing to grant
+		{admin, "POST", base + "/remove-free", map[string]any{}, 204},
+		{admin, "POST", base + "/grant", map[string]any{"duration": "7d", "plan_id": liveID, "note": "Trial extension"}, 200},
+		{support, "POST", base + "/reset", map[string]any{}, 201},
+		{support, "DELETE", base + "/codes/" + itoa(code.ID), nil, 403},
+		{admin, "DELETE", base + "/codes/" + itoa(code.ID), nil, 204},
+		{admin, "DELETE", base + "/codes/" + itoa(code.ID), nil, 404},
+		{support, "POST", base + "/signout", map[string]any{}, 200},
+		{admin, "POST", base + "/disable", map[string]any{"reason": "Fraud"}, 204},
+		{admin, "POST", "/api/admin/customers/999/grant", map[string]any{"duration": "7d", "plan_id": liveID}, 404},
+	} {
+		if got, b := a.call(newClient(), c.method, c.path, c.body, c.hdr); got != c.want {
+			t.Fatalf("call %d %s %s: %d %s, want %d", i, c.method, c.path, got, b, c.want)
+		}
+	}
+	if got, _ := a.call(newClient(), "GET", "/api/auth/me", nil, custHdr); got != 401 {
+		t.Fatalf("customer session after sign out: %d", got)
+	}
+	rec.mu.Lock()
+	sessions, codes := len(rec.sessions), slices.Clone(rec.codes)
+	rec.mu.Unlock()
+	if sessions != 1 || !slices.Equal(codes, []int64{code.ID}) {
+		t.Fatalf("closed sessions %d, codes %v", sessions, codes)
+	}
+	var actions string
+	s.db.QueryRow(`SELECT group_concat(action, ' ') FROM (SELECT action FROM audit_log WHERE actor_kind = 'staff' ORDER BY id)`).Scan(&actions)
+	if actions != "subscription.plan_changed subscription.free_removed subscription.granted user.password_reset_sent code.revoked user.signed_out user.disabled" {
+		t.Fatalf("audit: %s", actions)
 	}
 }

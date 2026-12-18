@@ -71,3 +71,87 @@ func (s *Service) handleReorderPlans(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Service) handleGrant(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in GrantInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	sub, err := s.GrantFreeTime(ActorOf(r), id, in)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sub)
+}
+
+func (s *Service) handleRemoveFree(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Note string `json:"note"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if err := s.RemoveFreeTime(ActorOf(r), id, in.Note); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleChangePlan(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		PlanID int64  `json:"plan_id"`
+		Note   string `json:"note"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	sub, err := s.ChangePlan(ActorOf(r), id, in.PlanID, in.Note)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sub)
+}
+
+func (s *Service) handleSignOut(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	n, err := s.SignOutEverywhere(ActorOf(r), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"sessions": n})
+}
+
+func (s *Service) handleRevokeCustomerCode(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	codeID, ok := pathInt(w, r, "codeId")
+	if !ok {
+		return
+	}
+	if err := s.RevokeCustomerCode(ActorOf(r), id, codeID); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
