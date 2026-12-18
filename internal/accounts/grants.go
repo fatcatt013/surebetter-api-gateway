@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	_ "time/tzdata" // Europe/Prague without the OS zone files (scratch image)
+
+	"github.com/rs/zerolog/log"
 )
 
 // SubscriptionView is a customer's current subscription as the admin customer page shows it.
@@ -131,9 +134,9 @@ func grantUntil(from int64, d string) (*int64, error) {
 	case "7d":
 		t = t.AddDate(0, 0, 7)
 	case "1m":
-		t = t.AddDate(0, 1, 0)
+		t = addMonths(t, 1)
 	case "3m":
-		t = t.AddDate(0, 3, 0)
+		t = addMonths(t, 3)
 	case "forever":
 		return nil, nil
 	default:
@@ -143,16 +146,35 @@ func grantUntil(from int64, d string) (*int64, error) {
 	return &v, nil
 }
 
+// addMonths is t plus n months, clamped to the last day of the target month (31 Jan + 1 month = 28 or 29 Feb).
+func addMonths(t time.Time, n int) time.Time {
+	y, m, d := t.Date()
+	first := time.Date(y, m+time.Month(n), 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+	last := first.AddDate(0, 1, -1).Day()
+	if d > last {
+		d = last
+	}
+	return first.AddDate(0, 0, d-1)
+}
+
+var prague = func() *time.Location {
+	loc, err := time.LoadLocation("Europe/Prague")
+	if err != nil {
+		panic("Europe/Prague: " + err.Error()) // embedded by time/tzdata: cannot happen
+	}
+	return loc
+}()
+
 var durationLabels = map[string]string{"7d": "7 days free", "1m": "1 month free", "3m": "3 months free", "forever": "free without end"}
 
-// untilLabel is "until 2026-12-11" (UTC date).
+// untilLabel is "until 2026-12-11" (a Prague date).
 func untilLabel(until int64) string {
-	return "until " + time.UnixMilli(until).UTC().Format("2006-01-02")
+	return "until " + time.UnixMilli(until).In(prague).Format("2006-01-02")
 }
 
 // GrantFreeTime gives userID free time, audited (subscription.granted): an entitled Free subscription is extended from
-// its end on its plan (ErrPlanDiffers when in.PlanID names another, ErrNothingToGrant when it has no end and the grant
-// has one); without an entitled subscription a Free one starts on in.PlanID (required), ending the old row. A paid
+// its end on its plan (ErrPlanDiffers when in.PlanID names another, ErrNothingToGrant when it has no end, whatever the
+// grant, "forever" included); without an entitled subscription a Free one starts on in.PlanID (required), ending the old row. A paid
 // subscription is refused (ErrPaidSubscription) until Phase 4.
 func (s *Service) GrantFreeTime(a Actor, userID int64, in GrantInput) (*SubscriptionView, error) {
 	if err := checkText(&in.Note, 500, "note"); err != nil {
@@ -166,7 +188,7 @@ func (s *Service) GrantFreeTime(a Actor, userID int64, in GrantInput) (*Subscrip
 		return nil, err
 	}
 	defer tx.Rollback()
-	email, err := s.userEmail(tx, userID)
+	email, err := s.checkTarget(tx, a, userID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +262,18 @@ func (s *Service) GrantFreeTime(a Actor, userID int64, in GrantInput) (*Subscrip
 		return nil, err
 	}
 	s.conns.AccessChanged(userID)
-	return s.Subscription(userID)
+	return s.committedSubscription(userID)
+}
+
+// committedSubscription reads userID's subscription after a committed change: a failed read is logged and the change
+// still reported done (nil view), since an error would invite a retry that repeats it.
+func (s *Service) committedSubscription(userID int64) (*SubscriptionView, error) {
+	v, err := s.Subscription(userID)
+	if err != nil {
+		log.Error().Err(err).Int64("user", userID).Msg("subscription read after a committed change failed")
+		return nil, nil
+	}
+	return v, nil
 }
 
 // endSubscription ends subscription id now in state (expired or cancelled), with an "ended" event.
@@ -263,7 +296,7 @@ func (s *Service) RemoveFreeTime(a Actor, userID int64, note string) error {
 		return err
 	}
 	defer tx.Rollback()
-	email, err := s.userEmail(tx, userID)
+	email, err := s.checkTarget(tx, a, userID, false)
 	if err != nil {
 		return err
 	}
@@ -309,7 +342,7 @@ func (s *Service) ChangePlan(a Actor, userID, planID int64, note string) (*Subsc
 		return nil, err
 	}
 	defer tx.Rollback()
-	email, err := s.userEmail(tx, userID)
+	email, err := s.checkTarget(tx, a, userID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -359,5 +392,5 @@ func (s *Service) ChangePlan(a Actor, userID, planID int64, note string) (*Subsc
 		return nil, err
 	}
 	s.conns.AccessChanged(userID)
-	return s.Subscription(userID)
+	return s.committedSubscription(userID)
 }
