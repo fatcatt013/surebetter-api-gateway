@@ -165,3 +165,22 @@ func (s *Service) handleListCustomers(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, list)
 }
+
+func (s *Service) handleAddNote(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Body string `json:"body"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	n, err := s.AddNote(ActorOf(r), id, in.Body)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, n)
+}

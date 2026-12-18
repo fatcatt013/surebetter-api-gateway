@@ -3,6 +3,7 @@ package accounts
 import (
 	"database/sql"
 	"strings"
+	"unicode/utf8"
 )
 
 // CustomerRow is one account in the admin customers list.
@@ -96,4 +97,69 @@ func (s *Service) ListCustomers(q, status string) ([]CustomerRow, error) {
 		}
 	}
 	return out, nil
+}
+
+// NoteView is one internal note on a customer.
+type NoteView struct {
+	ID          int64  `json:"id"`
+	AuthorEmail string `json:"author_email"`
+	Body        string `json:"body"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// AddNote adds staff member a's note (1–2000 characters) to userID, audited (note.added, the start of the note).
+// Like every staff action on a user, a note on a staff member needs an Owner (checkTarget).
+func (s *Service) AddNote(a Actor, userID int64, body string) (NoteView, error) {
+	body = strings.TrimSpace(body)
+	if n := utf8.RuneCountInString(body); n < 1 || n > 2000 {
+		return NoteView{}, &FieldError{Field: "body"}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return NoteView{}, err
+	}
+	defer tx.Rollback()
+	email, err := s.checkTarget(tx, a, userID, true)
+	if err != nil {
+		return NoteView{}, err
+	}
+	now := s.nowMs()
+	res, err := tx.Exec(`INSERT INTO customer_notes (user_id, author_id, body, created_at) VALUES (?, ?, ?, ?)`, userID, a.ID, body, now)
+	if err != nil {
+		return NoteView{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return NoteView{}, err
+	}
+	excerpt := body
+	if r := []rune(body); len(r) > 120 {
+		excerpt = string(r[:120]) + "…"
+	}
+	if err := s.writeAudit(tx, a.entry("note.added", "user", userID, email, excerpt)); err != nil {
+		return NoteView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return NoteView{}, err
+	}
+	return NoteView{ID: id, AuthorEmail: a.Email, Body: body, CreatedAt: now}, nil
+}
+
+// notes is userID's notes, newest first.
+func (s *Service) notes(userID int64) ([]NoteView, error) {
+	rows, err := s.db.Query(`SELECT n.id, COALESCE(u.email, ''), n.body, n.created_at FROM customer_notes n
+		LEFT JOIN users u ON u.id = n.author_id WHERE n.user_id = ? ORDER BY n.created_at DESC, n.id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []NoteView{}
+	for rows.Next() {
+		var n NoteView
+		if err := rows.Scan(&n.ID, &n.AuthorEmail, &n.Body, &n.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
