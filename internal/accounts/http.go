@@ -247,6 +247,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, ErrDisabled):
 		writeErr(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrPlanRequired):
+		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrNotFound):
 		writeErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrCodeRevoked), errors.Is(err, ErrNotViewable):

@@ -193,6 +193,14 @@ func (s *Service) handleCreateCode(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
+	need := EntExtension
+	if in.Kind == KindBot {
+		need = EntBots
+	}
+	if !principal(r).Ent.Has(need) {
+		writeServiceError(w, ErrPlanRequired)
+		return
+	}
 	c, err := s.CreateCode(principal(r).UserID, in.Name, in.Kind)
 	if err != nil {
 		writeServiceError(w, err)

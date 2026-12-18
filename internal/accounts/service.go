@@ -62,6 +62,7 @@ var (
 	ErrUnknownKey         = errors.New("unknown_key")
 	ErrBadValue           = errors.New("invalid_value")
 	ErrTooLarge           = errors.New("too_large")
+	ErrPlanRequired       = errors.New("plan_required")
 	ErrBadName            = errors.New("invalid_name")
 	ErrBadRole            = errors.New("invalid_role")
 	ErrBadKind            = errors.New("bad_kind")
@@ -134,15 +135,24 @@ func (s *Service) RedeemTicket(t string) (Principal, bool) {
 	return p, true
 }
 
-// StillValid reports whether p's user exists and is enabled, its session (if any) still exists
-// and its extension code (if any) is not revoked.
+// StillValid reports whether p's user exists and is enabled, its session (if any) still exists, its extension code (if
+// any) is not revoked, and an extension code's account still has the extension entitlement.
 func (s *Service) StillValid(p Principal) bool {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM users u WHERE u.id = ? AND u.disabled_at IS NULL
 		AND (? = 0 OR EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = u.id))
 		AND (? = 0 OR EXISTS (SELECT 1 FROM extension_codes WHERE id = ? AND user_id = u.id AND revoked_at IS NULL))`,
 		p.UserID, p.SessionID, p.SessionID, p.CodeID, p.CodeID).Scan(&n)
-	return err == nil && n > 0
+	if err != nil || n == 0 {
+		return false
+	}
+	if p.CodeID != 0 {
+		ent, err := s.Entitlements(p.UserID)
+		if err != nil || !codeAllowed(p.CodeKind, ent) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) nowMs() int64 { return s.now().UnixMilli() }

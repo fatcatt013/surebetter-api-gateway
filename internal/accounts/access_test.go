@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -60,5 +61,52 @@ func TestHTTP_MeCarriesEntitlementsAndStaffRole(t *testing.T) {
 	code, b = a.call(newClient(), "POST", "/api/auth/login", map[string]string{"email": "u@example.com", "password": testPassword}, nil)
 	if code != 200 || fmt.Sprint(obj(t, b)["entitlements"]) != "[]" {
 		t.Fatalf("login without a plan: %d %s", code, b)
+	}
+}
+
+func TestCodes_FollowThePlan(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	p, token := mustUser(t, s, "u@example.com", RoleUser)
+	ck := map[string]string{"Cookie": CookieName + "=" + token}
+	create := func(kind string) (int, NewExtCode) {
+		t.Helper()
+		code, b := a.call(newClient(), "POST", "/api/me/extension-codes", map[string]string{"kind": kind}, ck)
+		var c NewExtCode
+		json.Unmarshal(b, &c)
+		return code, c
+	}
+	if code, _ := create(KindExtension); code != 201 {
+		t.Fatalf("pro: extension code %d", code)
+	}
+	code, bot := create(KindBot)
+	if code != 201 {
+		t.Fatalf("pro: bot code %d", code)
+	}
+	setPlanForTest(t, s, p.UserID, "live", nil) // extension, no bots
+	if code, b := a.call(newClient(), "POST", "/api/me/extension-codes", map[string]string{"kind": KindBot}, ck); code != 403 || obj(t, b)["error"] != "plan_required" {
+		t.Fatalf("live: bot code %d %s", code, b)
+	}
+	code, ext := create(KindExtension)
+	if code != 201 {
+		t.Fatalf("live: extension code %d", code)
+	}
+	// A bot code still authenticates: its surfaces check bots themselves (cmd/gateway).
+	if _, ok, err := s.AuthenticateCode(bot.Code); !ok || err != nil {
+		t.Fatalf("bot code without bots: %v %v", ok, err)
+	}
+	tk := s.IssueTicket(Principal{UserID: p.UserID, CodeID: ext.ID, CodeKind: KindExtension})
+	setPlanForTest(t, s, p.UserID, "", nil)
+	if _, ok, err := s.AuthenticateCode(ext.Code); ok || err != nil {
+		t.Fatalf("extension code without extension: %v %v", ok, err)
+	}
+	if code, _ := a.call(newClient(), "GET", "/api/auth/me", nil, map[string]string{"Authorization": "Bearer " + ext.Code}); code != 401 {
+		t.Fatalf("me with the extension code: %d", code)
+	}
+	if _, ok := s.RedeemTicket(tk); ok {
+		t.Fatal("an extension ticket redeemed without extension")
+	}
+	if code, b := a.call(newClient(), "POST", "/api/me/extension-codes", map[string]string{"kind": KindExtension}, ck); code != 403 || obj(t, b)["error"] != "plan_required" {
+		t.Fatalf("no plan: extension code %d %s", code, b)
 	}
 }

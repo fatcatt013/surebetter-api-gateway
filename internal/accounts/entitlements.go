@@ -186,3 +186,8 @@ func (s *Service) fillAccess(p *Principal) error {
 	p.StaffRole, p.Ent = staff, ent
 	return nil
 }
+
+// codeAllowed: an extension code authenticates only while its account has the extension entitlement. A bot code always
+// authenticates: its surfaces (the bot socket, the remote agent socket, /api/me/bot*) check bots in cmd/gateway, so an
+// agent whose account lost bots mid-order can still report what it placed.
+func codeAllowed(kind string, ent Entitlements) bool { return kind == KindBot || ent.Has(EntExtension) }
