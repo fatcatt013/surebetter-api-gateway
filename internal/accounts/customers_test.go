@@ -3,6 +3,7 @@ package accounts
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,5 +50,40 @@ func TestCustomers_ListWithStatus(t *testing.T) {
 	}
 	if code, b := api.call(newClient(), "GET", "/api/admin/customers?status=sleeping", nil, support); code != 400 || obj(t, b)["field"] != "status" {
 		t.Fatalf("bad status: %d %s", code, b)
+	}
+}
+
+func TestCustomers_Notes(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	custID, cust := staffUser(t, s, "cust@example.com", "")
+	path := "/api/admin/customers/" + itoa(custID) + "/notes"
+	if code, _ := api.call(newClient(), "POST", path, map[string]any{"body": "x"}, cust); code != 403 {
+		t.Fatalf("customer: %d", code)
+	}
+	if code, b := api.call(newClient(), "POST", path, map[string]any{"body": "  "}, support); code != 400 || obj(t, b)["field"] != "body" {
+		t.Fatalf("empty: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "POST", path, map[string]any{"body": strings.Repeat("x", 2001)}, support); code != 400 {
+		t.Fatalf("too long: %d %s", code, b)
+	}
+	code, b := api.call(newClient(), "POST", path, map[string]any{"body": "Called about a refund"}, support)
+	if m := obj(t, b); code != 201 || m["author_email"] != "support@example.com" || m["body"] != "Called about a refund" {
+		t.Fatalf("note: %d %s", code, b)
+	}
+	clk.advance(time.Minute)
+	api.call(newClient(), "POST", path, map[string]any{"body": "Second"}, support)
+	notes, err := s.notes(custID)
+	if err != nil || len(notes) != 2 || notes[0].Body != "Second" {
+		t.Fatalf("notes newest first: %+v %v", notes, err)
+	}
+	if got := staffAudit(t, s); !strings.HasPrefix(got, "support@example.com:note.added:cust@example.com:Called about a refund:185.62.40.xx") {
+		t.Fatalf("audit: %s", got)
+	}
+	// A staff member's notes follow the one rule: only an Owner writes on staff.
+	adminID, _ := staffUser(t, s, "admin@example.com", StaffAdmin)
+	if code, _ := api.call(newClient(), "POST", "/api/admin/customers/"+itoa(adminID)+"/notes", map[string]any{"body": "x"}, support); code != 403 {
+		t.Fatalf("note on staff by support: %d", code)
 	}
 }
