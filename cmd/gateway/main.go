@@ -533,25 +533,31 @@ func (h *StateHub[T]) evictStale(prematchTTL, liveTTL time.Duration) []PatchOp {
 }
 
 // BroadcastPatch sends a JSON Patch delta to all connected clients: one payload per feed class combination present
-// (opsFor), marshalled once each; a client whose classes get no op gets nothing.
+// (opsFor), marshalled once each; a client whose classes get no op gets nothing, and a client of feed 0 (no feed) gets
+// nothing. The marshalling runs outside h.mu so a big batch never blocks Register/Unregister.
 func (h *StateHub[T]) BroadcastPatch(ops []PatchOp) {
 	if len(ops) == 0 {
 		return
 	}
+	var present [feedAll + 1]bool
+	h.mu.RLock()
+	for client := range h.clients {
+		present[client.feed&feedAll] = true
+	}
+	h.mu.RUnlock()
 	var payloads [feedAll + 1][]byte
-	var built [feedAll + 1]bool
+	for f := uint8(1); f <= feedAll; f++ {
+		if present[f] {
+			payloads[f] = patchPayload(opsFor(ops, f))
+		}
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for client := range h.clients {
-		f := client.feed
-		if f == 0 || f > feedAll {
-			f = feedAll
-		}
-		if !built[f] {
-			built[f] = true
-			payloads[f] = patchPayload(opsFor(ops, f))
-		}
-		payload := payloads[f]
+		// A client that registered after the first pass has no payload built: it is skipped, not served late. It
+		// registered after these ops were applied to the state (Apply comes before Broadcast) and takes its snapshot
+		// after registering, so that snapshot already contains them.
+		payload := payloads[client.feed&feedAll]
 		if payload == nil {
 			continue
 		}
@@ -587,6 +593,10 @@ func (h *StateHub[T]) Snapshot() []byte {
 // SnapshotFor is the snapshot of feed f: every item for feedAll (Snapshot), else the items of that one class, cached
 // per class for SnapshotCacheMs like Snapshot.
 func (h *StateHub[T]) SnapshotFor(f uint8) []byte {
+	f &= feedAll
+	if f == 0 {
+		return []byte("{}")
+	}
 	if f != feedPrematch && f != feedLive {
 		return h.Snapshot()
 	}
@@ -618,7 +628,7 @@ type Client struct {
 	bot       bool                  // the user's bot socket (/ws?bot=1): gets orders, never bot/botEvent messages
 	secure    bool                  // the upgrade request was secure (secureRequest): a bot socket that is not gets no login
 	ip        string                // the upgrade request's client IP (nginx's X-Real-IP): one of an agent's IPs for the IP check
-	feed      uint8                 // the feed classes it receives (feedPrematch, feedLive, feedAll); 0 = no feed (feed-off and bot sockets)
+	feed      uint8                 // the feed classes it receives (feedPrematch, feedLive, feedAll); always set explicitly at registration; 0 = no feed (nothing is broadcast to it, SnapshotFor gives {})
 	need      accounts.Entitlements // what it needs to stay open (needOf); connRegistry.AccessChanged closes it without
 }
 
