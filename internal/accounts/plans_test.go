@@ -146,3 +146,47 @@ func TestPlans_EditAppliesEntitlementsToSubscribers(t *testing.T) {
 		t.Fatalf("unknown plan: %d %s", code, b)
 	}
 }
+
+func TestPlans_ArchiveRestoreReorder(t *testing.T) {
+	s, _, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, admin := staffUser(t, s, "admin@example.com", StaffAdmin)
+	ids := map[string]int64{}
+	for _, slug := range []string{"prematch", "live", "pro"} {
+		ids[slug], _ = planIDBySlug(s.db, slug)
+	}
+	code, b := api.call(newClient(), "POST", "/api/admin/plans/"+itoa(ids["live"])+"/archive", map[string]any{}, admin)
+	if code != 200 || obj(t, b)["archived_at"] == nil || obj(t, b)["most_popular"] != false {
+		t.Fatalf("archive: %d %s", code, b)
+	}
+	list, _ := s.ListPlans()
+	if list[2].Slug != "live" {
+		t.Fatalf("archived plan not last: %v", list)
+	}
+	if code, _ := api.call(newClient(), "PUT", "/api/admin/plans/"+itoa(ids["live"]), map[string]any{"name": "Live", "price_monthly": 1, "entitlements": []string{"bots"}}, admin); code != 409 {
+		t.Fatalf("edit archived: %d", code)
+	}
+	order := []int64{ids["pro"], ids["prematch"]}
+	if code, b := api.call(newClient(), "PUT", "/api/admin/plans/order", map[string]any{"ids": []int64{ids["pro"]}}, admin); code != 400 || obj(t, b)["field"] != "ids" {
+		t.Fatalf("partial order: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "PUT", "/api/admin/plans/order", map[string]any{"ids": order}, admin); code != 204 {
+		t.Fatalf("order: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "POST", "/api/admin/plans/"+itoa(ids["live"])+"/restore", map[string]any{}, admin); code != 200 || obj(t, b)["archived_at"] != nil {
+		t.Fatalf("restore: %d %s", code, b)
+	}
+	list, _ = s.ListPlans()
+	var got []string
+	for _, p := range list {
+		got = append(got, p.Slug)
+	}
+	if !slices.Equal(got, []string{"pro", "prematch", "live"}) {
+		t.Fatalf("order after restore: %v", got)
+	}
+	var actions string
+	s.db.QueryRow(`SELECT group_concat(action, ' ') FROM (SELECT action FROM audit_log WHERE actor_kind = 'staff' ORDER BY id)`).Scan(&actions)
+	if actions != "plan.archived plan.reordered plan.restored" {
+		t.Fatalf("audit: %s", actions)
+	}
+}

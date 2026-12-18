@@ -49,6 +49,9 @@ func (s *Service) Handler() http.Handler {
 	staff(PermCustomersView, "GET /api/admin/plans", s.handleListPlans)
 	staff(PermPlans, "POST /api/admin/plans", s.handleCreatePlan)
 	staff(PermPlans, "PUT /api/admin/plans/{id}", s.handleUpdatePlan)
+	staff(PermPlans, "PUT /api/admin/plans/order", s.handleReorderPlans) // more specific than plans/{id}
+	staff(PermPlans, "POST /api/admin/plans/{id}/archive", s.handleArchivePlan(true))
+	staff(PermPlans, "POST /api/admin/plans/{id}/restore", s.handleArchivePlan(false))
 	return CSRF(mux)
 }
 
