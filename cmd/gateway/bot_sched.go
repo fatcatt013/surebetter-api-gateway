@@ -1133,12 +1133,24 @@ func (b *botHub) pauseIDLocked(userID int64) string {
 	return id
 }
 
+// quietPause reports whether a pause with this reason is quiet towards the agents: a plan-end pause
+// (planPauseReason) sends them no {"type":"pause"}, neither at the pause nor on a socket's first
+// status, so what already runs at an agent (orders past the gateway, a standalone late cashout)
+// finishes (owner 2026-12-18). Derived from the stored reason, so it survives a gateway restart.
+func quietPause(reason string) bool { return reason == planPauseReason }
+
 // pauseLocked pauses userID with reason: the setting is saved, every waiting order ends stopped ·
 // "Paused", and each protocol-2 agent socket gets {"type":"pause"} (the agent stops the pairs that
-// have not committed). New orders are refused while paused. Settings that could not be read are
-// not overwritten: the pause is kept in memory (memPause) until they can. b.mu must be held.
+// have not committed), except for a quiet pause (quietPause: no message, no pause id). New orders
+// are refused while paused. Settings that could not be read are not overwritten: the pause is kept
+// in memory (memPause) until they can. b.mu must be held.
 func (b *botHub) pauseLocked(userID int64, reason string, fx *effects) {
-	b.pauseIDs[userID] = newOrderID() // a new pause: a new id (its re-sends keep it)
+	quiet := quietPause(reason)
+	if quiet {
+		delete(b.pauseIDs, userID) // no pause reached the agents: a later one is new to them
+	} else {
+		b.pauseIDs[userID] = newOrderID() // a new pause: a new id (its re-sends keep it)
+	}
 	if st, ok := b.settings[userID]; ok {
 		st.Paused, st.PausedReason = true, reason
 		b.saveSettingsLocked(userID, st, fx)
@@ -1150,12 +1162,12 @@ func (b *botHub) pauseLocked(userID int64, reason string, fx *effects) {
 		b.endLocked(o, "stopped", "Paused", true, fx)
 	}
 	for codeID, p := range b.agents[userID] {
-		if p.proto >= botProto {
+		if p.proto >= botProto && !quiet {
 			sendPauseLocked(userID, codeID, p, b.pauseIDs[userID])
 		}
 	}
 	fx.notify(userID)
-	log.Warn().Int64("user", userID).Str("reason", reason).Msg("bots paused")
+	log.Warn().Int64("user", userID).Str("reason", reason).Bool("quiet", quiet).Msg("bots paused")
 }
 
 // sendPauseLocked sends {"type":"pause","id"} to the agent's socket; a socket that does not take it

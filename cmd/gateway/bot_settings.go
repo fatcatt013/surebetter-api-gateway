@@ -156,8 +156,9 @@ func (b *botHub) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	accounts.WriteJSON(w, http.StatusOK, settingsView(st))
 }
 
-// handlePutSettings changes the user's settings. paused:true (when not paused) pauses with reason
-// "Paused" (waiting orders end, agents get {"type":"pause"}); paused:false clears the reason. A
+// handlePutSettings changes the user's settings. paused:true (when not paused, or over a quiet
+// plan-end pause) pauses with reason "Paused" (waiting orders end, agents get {"type":"pause"});
+// paused:false clears the reason. A
 // change is saved, tells the app ({"type":"bot"}) and retries the waiting orders.
 func (b *botHub) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var in botSettingsIn
@@ -178,7 +179,8 @@ func (b *botHub) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		accounts.WriteError(w, http.StatusBadRequest, "bad_settings")
 		return
 	}
-	pausing := in.Paused != nil && *in.Paused && !old.Paused
+	// A pause over a quiet one (a plan end) is a real pause: the agents get it (today's behaviour).
+	pausing := in.Paused != nil && *in.Paused && (!old.Paused || quietPause(old.PausedReason))
 	if in.Paused != nil && !*in.Paused {
 		st.Paused, st.PausedReason = false, ""
 		delete(b.pauseIDs, userID) // resumed: the next pause is a new one

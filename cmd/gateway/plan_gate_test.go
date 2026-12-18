@@ -272,8 +272,9 @@ func TestPlan_ChangeRecyclesTheFeedAndClosesWhatWasLost(t *testing.T) {
 	expectNoMessage(t, stateOnly, "the state-only socket needs no plan")
 }
 
-// Losing bots pauses the user's bots (today's pause, reason Plan ended) and leaves the agent's socket open: it keeps
-// posting its status and events (architecture note 7). A second plan change without bots mints no new pause.
+// Losing bots pauses the user's bots (reason Plan ended) quietly: no {"type":"pause"} goes to the agent (what it runs
+// finishes, owner 2026-12-18), and the agent's socket stays open: it keeps posting its status and events (architecture
+// note 7). A second plan change without bots changes nothing.
 func TestPlan_LosingBotsPausesAndTheBotSocketStaysOpen(t *testing.T) {
 	srv, svc, db, reg, bots, _ := newPlanServer(t)
 	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
@@ -284,23 +285,19 @@ func TestPlan_LosingBotsPausesAndTheBotSocketStaysOpen(t *testing.T) {
 
 	setPlan(t, db, uid, "live") // arbs kept, bots lost
 	reg.AccessChanged(uid)
-	m := readJSON(t, bot)
-	for m["type"] != "pause" { // other bot messages may come first; readJSON fails the test after 5 s without one
-		m = readJSON(t, bot)
-	}
 	bots.mu.Lock()
 	st, id := bots.settings[uid], bots.pauseIDs[uid]
 	bots.mu.Unlock()
-	if !st.Paused || st.PausedReason != planPauseReason || m["id"] != id {
-		t.Fatalf("settings: paused %v reason %q; pause id %v, hub %q", st.Paused, st.PausedReason, m["id"], id)
+	if !st.Paused || st.PausedReason != planPauseReason || id != "" {
+		t.Fatalf("settings: paused %v reason %q; pause id %q (want none: no pause was sent)", st.Paused, st.PausedReason, id)
 	}
 
 	reg.AccessChanged(uid) // again: already paused, the same pause
 	bots.mu.Lock()
-	again := bots.pauseIDs[uid]
+	st = bots.settings[uid]
 	bots.mu.Unlock()
-	if again != id {
-		t.Fatalf("a second plan change minted a new pause id: %q, was %q", again, id)
+	if !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("a second plan change: paused %v reason %q", st.Paused, st.PausedReason)
 	}
 	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
 		t.Fatalf("agent status after the plan lost bots: %d %s (its bot socket must stay open)", s, b)
@@ -314,7 +311,7 @@ func TestPlan_LosingBotsPausesAndTheBotSocketStaysOpen(t *testing.T) {
 }
 
 // A user with a bot code is paused when the plan loses bots even with no agent connected; the agent's socket then
-// opens without bots and gets the pause (the same id) on its first protocol-2 status.
+// opens without bots and gets no pause on its first protocol-2 status (a plan-end pause is quiet towards agents).
 func TestPlan_LosingBotsPausesAnAgentThatIsNotConnected(t *testing.T) {
 	srv, svc, db, reg, bots, _ := newPlanServer(t)
 	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
@@ -323,24 +320,18 @@ func TestPlan_LosingBotsPausesAnAgentThatIsNotConnected(t *testing.T) {
 	setPlan(t, db, uid, "live")
 	reg.AccessChanged(uid)
 	bots.mu.Lock()
-	st, id := bots.settingsLocked(uid), bots.pauseIDs[uid]
+	st := bots.settingsLocked(uid)
 	bots.mu.Unlock()
-	if !st.Paused || st.PausedReason != planPauseReason || id == "" {
-		t.Fatalf("no agent connected: paused %v reason %q id %q", st.Paused, st.PausedReason, id)
+	if !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("no agent connected: paused %v reason %q", st.Paused, st.PausedReason)
 	}
-	if stored, err := svc.BotSettings(uid); err != nil || !stored.Paused {
+	if stored, err := svc.BotSettings(uid); err != nil || !stored.Paused || stored.PausedReason != planPauseReason {
 		t.Fatalf("stored settings: %+v %v", stored, err)
 	}
 
 	app := appSocket(t, srv, tok)
 	bot := startBot(t, srv, code, app)
-	m := readJSON(t, bot)
-	for m["type"] != "pause" {
-		m = readJSON(t, bot)
-	}
-	if m["id"] != id {
-		t.Fatalf("pause on the first status: id %v, want %q", m["id"], id)
-	}
+	expectNoMessage(t, bot, "the agent's first status while plan-paused")
 }
 
 // A user without a bot code has no agent to stop: losing bots leaves their settings alone.
@@ -370,15 +361,15 @@ func TestPlan_PlanPauseInMemoryIsNotRepeated(t *testing.T) {
 	bots.mu.Lock()
 	id, reason := bots.pauseIDs[uid], bots.memPause[uid]
 	bots.mu.Unlock()
-	if id == "" || reason != planPauseReason {
-		t.Fatalf("first plan pause: id %q, memPause %q", id, reason)
+	if id != "" || reason != planPauseReason {
+		t.Fatalf("first plan pause: id %q (want none), memPause %q", id, reason)
 	}
 	bots.planPause(uid)
 	bots.mu.Lock()
-	again := bots.pauseIDs[uid]
+	again, reason := bots.pauseIDs[uid], bots.memPause[uid]
 	bots.mu.Unlock()
-	if again != id {
-		t.Fatalf("a repeated plan pause minted a new id: %q, was %q", again, id)
+	if again != "" || reason != planPauseReason {
+		t.Fatalf("a repeated plan pause: id %q, memPause %q", again, reason)
 	}
 }
 
@@ -473,9 +464,7 @@ func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
 	if s != 204 {
 		t.Fatalf("agent status after bots were lost in the window: %d %s (its bot socket must stay open)", s, b)
 	}
-	if m := readJSON(t, bot); m["type"] != "pause" {
-		t.Fatalf("bot socket's first message after its first protocol-2 status: %v", m)
-	}
+	expectNoMessage(t, bot, "the bot socket after its first protocol-2 status while plan-paused")
 	bots.mu.Lock()
 	st := bots.settings[uid]
 	bots.mu.Unlock()
@@ -523,18 +512,18 @@ func TestPlan_SweepReassertsTheBotPause(t *testing.T) {
 	st, id := bots.settingsLocked(lostID), bots.pauseIDs[lostID]
 	proPaused := bots.settingsLocked(proID).Paused
 	bots.mu.Unlock()
-	if !st.Paused || st.PausedReason != planPauseReason || id == "" {
+	if !st.Paused || st.PausedReason != planPauseReason || id != "" {
 		t.Fatalf("lost: paused %v reason %q id %q", st.Paused, st.PausedReason, id)
 	}
 	if proPaused {
 		t.Fatal("a Pro user was paused")
 	}
-	svc.SweepOnce() // idempotent: no new pause id
+	svc.SweepOnce() // idempotent
 	bots.mu.Lock()
-	again := bots.pauseIDs[lostID]
+	again, st := bots.pauseIDs[lostID], bots.settingsLocked(lostID)
 	bots.mu.Unlock()
-	if again != id {
-		t.Fatalf("pause id changed %q -> %q", id, again)
+	if again != "" || !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("second sweep: id %q paused %v reason %q", again, st.Paused, st.PausedReason)
 	}
 }
 
@@ -604,5 +593,91 @@ func TestPlan_HTTPSurfacesNeedTheirEntitlement(t *testing.T) {
 	setPlan(t, db, uid, "")
 	if s, _ := request(t, srv, "GET", "/api/me/telegram", tok, "", nil); s != 403 {
 		t.Errorf("no plan /api/me/telegram: %d", s)
+	}
+}
+
+// A plan-end pause lets what runs at the agent finish (owner 2026-12-18): the user is paused as by any pause (the
+// waiting order ends stopped · Paused, a new order is refused with bots_paused), but no {"type":"pause"} reaches the
+// agent, neither at the pause nor on a reconnecting socket's first status, also after the settings are read again as
+// after a gateway restart. A manual pause later is today's pause: sent, and re-sent with the same id.
+func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	addPlan(t, db, "arbsonly", "arbs_prematch", "arbs_live") // the app's feed socket keeps its classes
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	app := appSocket(t, srv, tok)
+	code := newCode(t, srv, tok, "bot")
+	withBoot := p2Status(bootA, win("tipsport", 1, "idle"), win("betano", 1, "idle"))
+	bot := startAgentWith(t, srv, code, withBoot, app)
+	running := placeOrder(t, srv, tok, "arb-1", bot, app)
+	waiting := postOrderOK(t, srv, tok, tipBetOrder("arb-2"))
+	expectEvent(t, app, waiting.OrderID, "waiting", "")
+	expectBot(t, app, "on the waiting order")
+	// quiet checks that the agent's socket gets nothing; the timed-out read closes it, so the agent is gone after.
+	quiet := func(what string) {
+		t.Helper()
+		expectNoMessage(t, bot, what)
+		expectBot(t, app, "on agent disconnect")
+	}
+
+	setPlan(t, db, uid, "arbsonly") // bots lost
+	reg.AccessChanged(uid)
+	expectEvent(t, app, waiting.OrderID, "stopped", "Paused")
+	expectBot(t, app, "on the plan pause")
+	quiet("the agent at a plan-end pause")
+	bots.mu.Lock() // GET /api/me/bot needs bots: read the hub
+	st, id, nRunning := bots.settingsLocked(uid), bots.pauseIDs[uid], len(bots.ordersLocked(uid, orderRunning))
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason || id != "" || nRunning != 1 {
+		t.Fatalf("after the plan pause: paused %v reason %q id %q running %d", st.Paused, st.PausedReason, id, nRunning)
+	}
+	if stored, err := svc.BotSettings(uid); err != nil || !stored.Paused || stored.PausedReason != planPauseReason {
+		t.Fatalf("stored settings: %+v %v", stored, err)
+	}
+
+	// A reconnecting agent (the same process, its order still running) gets no pause on its first status.
+	bot = startAgentWith(t, srv, code, withBoot, app)
+	quiet("a reconnecting agent while plan-paused")
+	// The running order finishes and reports.
+	if s, b := postEvent(t, srv, code, `{"order_id":"`+running.OrderID+`","event":"stopped","reason":"odds dropped"}`); s != 204 {
+		t.Fatalf("final event while plan-paused: %d %s", s, b)
+	}
+	expectEvent(t, app, running.OrderID, "stopped", "odds dropped")
+	expectBot(t, app, "after the final event")
+
+	// As after a gateway restart: the settings and pause ids are read again from the database.
+	bots.mu.Lock()
+	delete(bots.settings, uid)
+	delete(bots.pauseIDs, uid)
+	bots.mu.Unlock()
+	bot = startAgentWith(t, srv, code, withBoot, app)
+	quiet("a reconnecting agent while plan-paused, after a restart")
+
+	// The plan includes bots again, the user is still paused: app orders are refused.
+	setPlan(t, db, uid, "pro")
+	reg.AccessChanged(uid)
+	if s, b := postOrder(t, srv, tok, tipBetOrder("arb-3")); s != 409 || !strings.Contains(b, `"bots_paused"`) {
+		t.Fatalf("order while plan-paused: %d %s", s, b)
+	}
+	// A manual pause over the plan-end pause is today's pause: sent, and re-sent with the same id.
+	bot = startAgentWith(t, srv, code, withBoot, app)
+	if s, b := putSettings(t, srv, tok, `{"paused":true}`); s != 200 || !strings.Contains(b, `"pausedReason":"Paused"`) {
+		t.Fatalf("manual pause while plan-paused: %d %s", s, b)
+	}
+	m := readJSON(t, bot)
+	id, _ = m["id"].(string)
+	if m["type"] != "pause" || len(id) != 16 {
+		t.Fatalf("agent got %v, want a pause with an id", m)
+	}
+	bot.Close(websocket.StatusNormalClosure, "")
+	bot = dialBot(t, srv, code) // the app's notices of the pause are unread: wait for the socket by its status
+	var s int
+	var b string
+	waitFor(t, func() bool { s, b = postStatus(t, srv, code, withBoot); return s != 409 }, "the bot socket attached")
+	if s != 204 {
+		t.Fatalf("status: %d %s", s, b)
+	}
+	if m := readJSON(t, bot); m["type"] != "pause" || m["id"] != id {
+		t.Fatalf("re-sent pause %v, want id %s", m, id)
 	}
 }

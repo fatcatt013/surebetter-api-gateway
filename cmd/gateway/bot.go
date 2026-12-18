@@ -89,7 +89,8 @@ type botHub struct {
 	// next successful read applies it to the real settings and stores them.
 	memPause map[int64]string
 	// pauseIDs holds each paused user's pause id (protocol 13, {"type":"pause","id"}): new at each pause
-	// (pauseLocked), the same when the pause is sent again to a socket's first status, dropped on resume. An agent
+	// (pauseLocked; none for a quiet plan-end pause, which is never sent), the same when the pause is sent again to a
+	// socket's first status, dropped on resume. An agent
 	// stops a standalone cashout only on an id it has not seen (a re-sent pause after a reconnect never ends it).
 	// In memory only: after a gateway restart a re-sent pause gets a new id (the agent then counts it as new).
 	pauseIDs map[int64]string

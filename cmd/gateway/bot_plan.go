@@ -5,13 +5,16 @@ import "github.com/rs/zerolog/log"
 // planPauseReason is the pause reason when the account's plan no longer includes bots.
 const planPauseReason = "Plan ended"
 
-// planPause pauses userID's bots because their plan has no bots entitlement: today's pause (pauseLocked: the setting
-// saved, waiting orders end, each protocol-2 agent gets {"type":"pause","id"}; an agent connecting later gets it on its
-// first protocol-2 status), whether or not an agent is connected. Only a user with a bot code (a user without one has
-// no agent to stop), and only once: a user paused already, also in memory while the settings are unreadable
-// (memPause), is left as is, so repeated plan changes never mint new pause ids. The agent's sockets stay open
-// (architecture note 7: it must keep reporting what it placed). The owner resumes by hand once the plan includes bots
-// again. Call it without b.mu (connRegistry.AccessChanged).
+// planPause pauses userID's bots because their plan has no bots entitlement, whether or not an agent is connected. It
+// is a quiet pause (pauseLocked with planPauseReason, quietPause): the setting is saved, waiting orders end, the app
+// is told and new orders (app and auto) are refused, but no {"type":"pause"} goes to the agents, neither now nor on a
+// socket's first protocol-2 status while this pause lasts (decided from the stored reason, so also after a gateway
+// restart): what already runs at an agent, orders past the gateway and a protocol-13 standalone late cashout, finishes
+// (owner 2026-12-18). Only a user with a bot code (a user without one has no agent), and only once: a user paused
+// already (any reason; a loud pause stays loud), also in memory while the settings are unreadable (memPause), is left
+// as is. The agent's sockets stay open (architecture note 7: it must keep reporting what it placed). A manual pause
+// over it is today's pause (sent, re-sent); the owner resumes by hand once the plan includes bots again. Call it
+// without b.mu (connRegistry.AccessChanged).
 func (b *botHub) planPause(userID int64) {
 	if b.acc != nil {
 		has, err := b.acc.HasBotCode(userID)
