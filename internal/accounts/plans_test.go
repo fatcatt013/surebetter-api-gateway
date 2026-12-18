@@ -190,3 +190,92 @@ func TestPlans_ArchiveRestoreReorder(t *testing.T) {
 		t.Fatalf("audit: %s", actions)
 	}
 }
+
+// Counts and MRR follow the effective state, not the stored one.
+func TestPlans_CountsUseEffectiveState(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	now := clk.now().UnixMilli()
+	day := int64(24 * 60 * 60 * 1000)
+	type row struct {
+		state       string
+		period      any
+		price       any
+		end, cancel any
+	}
+	rows := []row{
+		{"past_due", "monthly", 990, now - 100*day, nil},       // beyond grace: expired
+		{"active", "monthly", 590, now + 30*day, now + 10*day}, // cancels: paying
+		{"trialing", "monthly", 99, now + 5*day, now + 3*day},  // effective cancels: paying
+		{"free", nil, nil, now - day, nil},                     // past its end: expired
+		{"free", nil, nil, nil, nil},                           // subscriber, no MRR
+		{"trialing", "monthly", 99, now + 5*day, nil},          // trialing, no MRR
+		{"past_due", "quarterly", 2520, now - 1000, nil},       // within grace: paying, 2520/3
+	}
+	for i, r := range rows {
+		u, _ := mustUser(t, s, fmt.Sprintf("c%d@example.com", i), RoleUser)
+		if _, err := s.db.Exec(`UPDATE subscriptions SET plan_id = (SELECT id FROM plans WHERE slug = 'prematch'), state = ?, period = ?,
+			price = ?, current_period_end = ?, cancel_at = ? WHERE user_id = ? AND ended_at IS NULL`,
+			r.state, r.period, r.price, r.end, r.cancel, u.UserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := s.ListPlans()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := planRow(list[0]); got != "prematch:1:false:990:2520:5:1:1529:[arbs_prematch value_bets extension telegram_alerts]" {
+		t.Fatalf("counts: %s", got)
+	}
+}
+
+// A committed edit is a success whatever fails after it, and its subscribers are told.
+func TestPlans_CommittedEditSurvivesLaterFailure(t *testing.T) {
+	s, _, rec := newTestService(t)
+	sub, _ := mustUser(t, s, "sub@example.com", RoleUser)
+	proID, _ := planIDBySlug(s.db, "pro")
+	if _, err := s.db.Exec(`DROP TABLE settings`); err != nil { // the counts read after the commit now fail
+		t.Fatal(err)
+	}
+	in := PlanInput{Name: "Pro", PriceMonthly: 3990, Entitlements: []string{"arbs_prematch"}}
+	if _, err := s.UpdatePlan(Actor{}, proID, in); err != nil {
+		t.Fatalf("committed edit returned an error: %v", err)
+	}
+	var name string
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM plan_entitlements WHERE plan_id = ?`, proID).Scan(&name); err != nil || name != "1" {
+		t.Fatalf("edit not stored: %q %v", name, err)
+	}
+	rec.mu.Lock()
+	access := slices.Clone(rec.access)
+	rec.mu.Unlock()
+	if !slices.Contains(access, sub.UserID) {
+		t.Fatalf("AccessChanged not called: %v", access)
+	}
+}
+
+// A quarterly price already sold through the provider cannot be dropped by an edit.
+func TestPlans_QuarterlyWithProviderItemStays(t *testing.T) {
+	s, _, _ := newTestService(t)
+	liveID, _ := planIDBySlug(s.db, "live")
+	proID, _ := planIDBySlug(s.db, "pro")
+	if _, err := s.db.Exec(`UPDATE plan_prices SET provider_item_id = 'item_q' WHERE plan_id = ? AND period = 'quarterly'`, liveID); err != nil {
+		t.Fatal(err)
+	}
+	in := PlanInput{Name: "Live", PriceMonthly: 1990, Entitlements: []string{"arbs_live"}}
+	var fe *FieldError
+	if _, err := s.UpdatePlan(Actor{}, liveID, in); !errors.As(err, &fe) || fe.Field != "price_quarterly" {
+		t.Fatalf("want FieldError price_quarterly, got %v", err)
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM plan_prices WHERE plan_id = ? AND period = 'quarterly'`, liveID).Scan(&n)
+	if n != 1 {
+		t.Fatalf("quarterly row lost: %d", n)
+	}
+	in.Name = "Pro"
+	if _, err := s.UpdatePlan(Actor{}, proID, in); err != nil {
+		t.Fatalf("no provider item: %v", err)
+	}
+	s.db.QueryRow(`SELECT COUNT(*) FROM plan_prices WHERE plan_id = ? AND period = 'quarterly'`, proID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("quarterly row kept: %d", n)
+	}
+}

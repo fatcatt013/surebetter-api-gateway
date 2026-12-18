@@ -4,8 +4,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/rs/zerolog/log"
 )
 
 // PlanView is a plan as the admin Plans screen shows it.
@@ -31,11 +34,7 @@ const planSelect = `SELECT p.id, p.slug, p.name, p.visibility, p.sort_order, p.m
 	(SELECT amount FROM plan_prices WHERE plan_id = p.id AND period = 'monthly'),
 	(SELECT amount FROM plan_prices WHERE plan_id = p.id AND period = 'quarterly'),
 	(SELECT group_concat(key) FROM plan_entitlements WHERE plan_id = p.id),
-	p.archived_at,
-	(SELECT COUNT(*) FROM subscriptions s WHERE s.plan_id = p.id AND s.ended_at IS NULL AND s.state IN ('trialing', 'active', 'past_due', 'free')),
-	(SELECT COUNT(*) FROM subscriptions s WHERE s.plan_id = p.id AND s.ended_at IS NULL AND s.state = 'trialing'),
-	(SELECT COALESCE(SUM(CASE s.period WHEN 'monthly' THEN s.price WHEN 'quarterly' THEN CAST(ROUND(s.price / 3.0) AS INTEGER) ELSE 0 END), 0)
-		FROM subscriptions s WHERE s.plan_id = p.id AND s.ended_at IS NULL AND s.state IN ('active', 'past_due'))
+	p.archived_at
 	FROM plans p`
 
 type scanner interface{ Scan(dest ...any) error }
@@ -45,7 +44,7 @@ func scanPlan(sc scanner) (PlanView, error) {
 	var monthly, quarterly, archived sql.NullInt64
 	var keys sql.NullString
 	if err := sc.Scan(&p.ID, &p.Slug, &p.Name, &p.Visibility, &p.SortOrder, &p.MostPopular, &p.TrialDays, &p.TrialPrice,
-		&monthly, &quarterly, &keys, &archived, &p.Subscribers, &p.Trialing, &p.MRR); err != nil {
+		&monthly, &quarterly, &keys, &archived); err != nil {
 		return p, err
 	}
 	p.PriceMonthly = monthly.Int64
@@ -66,20 +65,106 @@ func (s *Service) ListPlans() ([]PlanView, error) {
 	for rows.Next() {
 		p, err := scanPlan(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	counts, err := planCounts(s.db, s.nowMs())
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		counts.apply(&out[i])
+	}
+	return out, nil
+}
+
+// rowsQuerier is a *sql.DB or *sql.Tx that can also read several rows.
+type rowsQuerier interface {
+	querier
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+type planTally struct {
+	subscribers, trialing int
+	mrr                   int64
+}
+
+type planTallies map[int64]planTally
+
+func (t planTallies) apply(p *PlanView) {
+	c := t[p.ID]
+	p.Subscribers, p.Trialing, p.MRR = c.subscribers, c.trialing, c.mrr
+}
+
+// planCounts tallies every plan's current subscriptions by their EFFECTIVE state (the one definition access uses, grace
+// from the grace_days setting): subscribers = entitled states (trialing, active, past due, cancels, free); trialing
+// apart; MRR = active, past due and cancels at the monthly price (quarterly: ROUND(price / 3)), never trials or Free.
+func planCounts(q rowsQuerier, now int64) (planTallies, error) {
+	var grace sql.NullString
+	if err := q.QueryRow(`SELECT value FROM settings WHERE key = 'grace_days'`).Scan(&grace); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	g := graceOf(grace.String)
+	rows, err := q.Query(`SELECT plan_id, state, period, price, current_period_end, cancel_at FROM subscriptions WHERE ended_at IS NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := planTallies{}
+	for rows.Next() {
+		var planID int64
+		var state string
+		var period sql.NullString
+		var price, end, cancel sql.NullInt64
+		if err := rows.Scan(&planID, &state, &period, &price, &end, &cancel); err != nil {
+			return nil, err
+		}
+		eff := effectiveState(state, end, cancel, now, g)
+		if !entitledState(eff) {
+			continue
+		}
+		c := out[planID]
+		c.subscribers++
+		switch eff {
+		case StateTrialing:
+			c.trialing++
+		case StateActive, StatePastDue, StateCancels:
+			switch period.String {
+			case "monthly":
+				c.mrr += price.Int64
+			case "quarterly":
+				c.mrr += int64(math.Round(float64(price.Int64) / 3))
+			}
+		}
+		out[planID] = c
 	}
 	return out, rows.Err()
 }
 
 // planByID is one plan (ErrNotFound when there is none).
-func (s *Service) planByID(q querier, id int64) (PlanView, error) {
+func (s *Service) planByID(q rowsQuerier, id int64) (PlanView, error) {
 	p, err := scanPlan(q.QueryRow(planSelect+` WHERE p.id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return p, err
+	}
+	counts, err := planCounts(q, s.nowMs())
+	if err != nil {
+		return p, err
+	}
+	counts.apply(&p)
+	return p, nil
 }
 
 // maxPlanPrice caps a plan price (whole Kč).
@@ -214,8 +299,21 @@ func writePlanDetails(q querier, id int64, in PlanInput, ents Entitlements) erro
 		if _, err := q.Exec(upsert, id, "quarterly", *in.PriceQuarterly); err != nil {
 			return err
 		}
-	} else if _, err := q.Exec(`DELETE FROM plan_prices WHERE plan_id = ? AND period = 'quarterly'`, id); err != nil {
-		return err
+	} else {
+		// Not sold quarterly. plan_prices has no "not sold" flag, so a quarterly row the payment provider already
+		// knows (provider_item_id set) cannot be dropped without losing that link: refuse, the plan is archived
+		// instead (FieldError "price_quarterly"). A row without a provider item is just deleted.
+		var item string
+		err := q.QueryRow(`SELECT provider_item_id FROM plan_prices WHERE plan_id = ? AND period = 'quarterly'`, id).Scan(&item)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if item != "" {
+			return &FieldError{Field: "price_quarterly"}
+		}
+		if _, err := q.Exec(`DELETE FROM plan_prices WHERE plan_id = ? AND period = 'quarterly'`, id); err != nil {
+			return err
+		}
 	}
 	if _, err := q.Exec(`DELETE FROM plan_entitlements WHERE plan_id = ?`, id); err != nil {
 		return err
@@ -315,24 +413,31 @@ func (s *Service) UpdatePlan(a Actor, id int64, in PlanInput) (PlanView, error) 
 	if err := s.writeAudit(tx, a.entry("plan.updated", "plan", id, in.Name, planSummary(in, ents))); err != nil {
 		return PlanView{}, err
 	}
+	// The subscribers are read before the commit (one connection: never s.db inside the transaction).
+	var users []int64
+	if parseEntitlements(oldKeys.String) != ents {
+		if users, err = planSubscribers(tx, id); err != nil {
+			return PlanView{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return PlanView{}, err
 	}
-	if parseEntitlements(oldKeys.String) != ents {
-		users, err := s.planSubscribers(id)
-		if err != nil {
-			return PlanView{}, err
-		}
-		for _, u := range users {
-			s.conns.AccessChanged(u)
-		}
+	// The edit is committed: whatever fails from here on is logged, never returned, and the subscribers are told.
+	for _, u := range users {
+		s.conns.AccessChanged(u)
 	}
-	return s.planByID(s.db, id)
+	p, err := s.planByID(s.db, id)
+	if err != nil {
+		log.Error().Err(err).Int64("plan", id).Msg("plan edited, reading it back failed")
+		return PlanView{ID: id, Name: in.Name}, nil
+	}
+	return p, nil
 }
 
 // planSubscribers is the users with a current subscription on plan id.
-func (s *Service) planSubscribers(id int64) ([]int64, error) {
-	rows, err := s.db.Query(`SELECT user_id FROM subscriptions WHERE plan_id = ? AND ended_at IS NULL`, id)
+func planSubscribers(q rowsQuerier, id int64) ([]int64, error) {
+	rows, err := q.Query(`SELECT user_id FROM subscriptions WHERE plan_id = ? AND ended_at IS NULL`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +498,12 @@ func (s *Service) SetPlanArchived(a Actor, id int64, archive bool) (PlanView, er
 // ReorderPlans sets the order of the offered (not archived) plans: ids must list each of them once (FieldError "ids"
 // otherwise). Audited (plan.reordered, the names in their new order).
 func (s *Service) ReorderPlans(a Actor, ids []int64) error {
-	rows, err := s.db.Query(`SELECT id, name FROM plans WHERE archived_at IS NULL`)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id, name FROM plans WHERE archived_at IS NULL`)
 	if err != nil {
 		return err
 	}
@@ -422,11 +532,6 @@ func (s *Service) ReorderPlans(a Actor, ids []int64) error {
 	if len(ids) != len(names) {
 		return &FieldError{Field: "ids"}
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	for i, id := range ids {
 		if _, err := tx.Exec(`UPDATE plans SET sort_order = ? WHERE id = ?`, i+1, id); err != nil {
 			return err
