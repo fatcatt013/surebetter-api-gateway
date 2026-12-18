@@ -329,5 +329,8 @@ func (s *Service) AuthenticateCode(code string) (Principal, bool, error) {
 		}
 	}
 	p.Onboarded = onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, false, err
+	}
 	return p, true, nil
 }

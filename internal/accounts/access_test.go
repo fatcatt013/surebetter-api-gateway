@@ -1,0 +1,64 @@
+package accounts
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+const allKeys = "[arbs_prematch arbs_live value_bets extension telegram_alerts bots statistics]"
+
+func TestAccess_FollowsTheCurrentSubscription(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	p, _ := mustUser(t, s, "u@example.com", RoleUser)
+	check := func(want Entitlements, what string) {
+		t.Helper()
+		if got, err := s.Entitlements(p.UserID); err != nil || got != want {
+			t.Fatalf("%s: %v (err %v), want %v", what, got.Keys(), err, want.Keys())
+		}
+	}
+	check(EntAll, "free pro")
+	setPlanForTest(t, s, p.UserID, "prematch", nil)
+	check(EntArbsPrematch|EntValueBets|EntExtension|EntTelegramAlerts, "prematch")
+	until := clk.now().Add(time.Hour).UnixMilli()
+	setPlanForTest(t, s, p.UserID, "live", &until)
+	check(EntArbsPrematch|EntArbsLive|EntValueBets|EntExtension|EntTelegramAlerts, "live for an hour")
+	clk.advance(2 * time.Hour)
+	check(0, "free time over")
+	setPlanForTest(t, s, p.UserID, "", nil)
+	check(0, "no plan")
+	if got, err := s.Entitlements(999); err != nil || got != 0 {
+		t.Fatalf("unknown user: %v %v", got, err)
+	}
+}
+
+func TestHTTP_MeCarriesEntitlementsAndStaffRole(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	c := newClient()
+	inv, _ := s.CreateInvite(0, RoleAdmin)
+	code, b := a.call(c, "POST", "/api/auth/register", map[string]string{"code": inv.Code, "email": "a@example.com", "password": testPassword}, nil)
+	if m := obj(t, b); code != 200 || m["role"] != "admin" || m["staff_role"] != "admin" || fmt.Sprint(m["entitlements"]) != allKeys {
+		t.Fatalf("register: %d %s", code, b)
+	}
+	if code, b := a.call(c, "GET", "/api/auth/me", nil, nil); obj(t, b)["staff_role"] != "admin" || fmt.Sprint(obj(t, b)["entitlements"]) != allKeys {
+		t.Fatalf("me: %d %s", code, b)
+	}
+	p, token := mustUser(t, s, "u@example.com", RoleUser)
+	ck := map[string]string{"Cookie": CookieName + "=" + token}
+	code, b = a.call(newClient(), "GET", "/api/auth/me", nil, ck)
+	if m := obj(t, b); code != 200 || m["role"] != "user" || m["onboarded"] != false || fmt.Sprint(m["entitlements"]) != allKeys {
+		t.Fatalf("user me: %d %s", code, b)
+	}
+	if _, ok := obj(t, b)["staff_role"]; ok {
+		t.Fatalf("a customer has no staff_role: %s", b)
+	}
+	setPlanForTest(t, s, p.UserID, "", nil)
+	if code, b := a.call(newClient(), "GET", "/api/auth/me", nil, ck); code != 200 || fmt.Sprint(obj(t, b)["entitlements"]) != "[]" {
+		t.Fatalf("me without a plan: %d %s", code, b)
+	}
+	code, b = a.call(newClient(), "POST", "/api/auth/login", map[string]string{"email": "u@example.com", "password": testPassword}, nil)
+	if code != 200 || fmt.Sprint(obj(t, b)["entitlements"]) != "[]" {
+		t.Fatalf("login without a plan: %d %s", code, b)
+	}
+}

@@ -84,7 +84,11 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 	if err := tx.Commit(); err != nil {
 		return Principal{}, "", err
 	}
-	return Principal{UserID: uid, Email: email, Role: inv.role, SessionID: sid}, token, nil
+	p := Principal{UserID: uid, Email: email, Role: inv.role, SessionID: sid}
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, "", err
+	}
+	return p, token, nil
 }
 
 // UserInfo is one row of the admin user list.

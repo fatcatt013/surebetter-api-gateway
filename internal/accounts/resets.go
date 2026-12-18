@@ -144,5 +144,8 @@ func (s *Service) ResetPassword(ip, code, password string) (Principal, string, e
 	s.conns.CloseUser(uid) // the new session has no sockets yet; extension sockets reconnect with a ticket
 	p.SessionID = sid
 	p.Onboarded = onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, "", err
+	}
 	return p, token, nil
 }

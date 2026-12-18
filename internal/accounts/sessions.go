@@ -65,6 +65,9 @@ func (s *Service) Login(ip, email, password string) (Principal, string, error) {
 	}
 	p.SessionID = sid
 	p.Onboarded = onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, "", err
+	}
 	return p, token, nil
 }
 
@@ -113,6 +116,9 @@ func (s *Service) AuthenticateSession(token string) (Principal, bool, error) {
 		}
 	}
 	p.Onboarded = onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, false, err
+	}
 	return p, true, nil
 }
 

@@ -56,3 +56,23 @@ func (r *recConns) NotifyState(user int64, key string, except string) {
 	r.states = append(r.states, fmt.Sprintf("%d:%s:%s", user, key, except))
 	r.mu.Unlock()
 }
+
+// setPlanForTest ends userID's current subscription and, unless slug is "", starts a Free one on that plan until until
+// (nil = without end). Phase 1a has no admin API for it (1b adds one).
+func setPlanForTest(t *testing.T, s *Service, userID int64, slug string, until *int64) {
+	t.Helper()
+	if _, err := s.db.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = ? WHERE user_id = ? AND ended_at IS NULL`,
+		s.nowMs(), userID); err != nil {
+		t.Fatal(err)
+	}
+	if slug == "" {
+		return
+	}
+	id, err := planIDBySlug(s.db, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.startFreeSubscription(s.db, userID, id, until, SourceAdminGrant, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+}

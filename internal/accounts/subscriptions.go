@@ -2,8 +2,8 @@ package accounts
 
 import (
 	"database/sql"
-	"errors"
 	"encoding/json"
+	"errors"
 )
 
 // Subscription sources (subscriptions.source).

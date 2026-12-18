@@ -3,6 +3,7 @@ package accounts
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -146,4 +147,42 @@ func graceOf(v string) time.Duration {
 		n = DefaultGraceDays
 	}
 	return time.Duration(n) * 24 * time.Hour
+}
+
+// access reads userID's staff role and active entitlements now, in one query: the current subscription's effective
+// state (grace from the grace_days setting) and its plan's keys. An unknown user or no current subscription has none.
+func (s *Service) access(q querier, userID int64) (string, Entitlements, error) {
+	var staff, state, keys, grace sql.NullString
+	var periodEnd, cancelAt sql.NullInt64
+	err := q.QueryRow(`SELECT u.staff_role, s.state, s.current_period_end, s.cancel_at,
+			(SELECT group_concat(e.key) FROM plan_entitlements e WHERE e.plan_id = s.plan_id),
+			(SELECT value FROM settings WHERE key = 'grace_days')
+		FROM users u LEFT JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL
+		WHERE u.id = ?`, userID).Scan(&staff, &state, &periodEnd, &cancelAt, &keys, &grace)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if !state.Valid || !entitledState(effectiveState(state.String, periodEnd, cancelAt, s.nowMs(), graceOf(grace.String))) {
+		return staff.String, 0, nil
+	}
+	return staff.String, parseEntitlements(keys.String), nil
+}
+
+// Entitlements is userID's active entitlements now.
+func (s *Service) Entitlements(userID int64) (Entitlements, error) {
+	_, ent, err := s.access(s.db, userID)
+	return ent, err
+}
+
+// fillAccess sets p's StaffRole and Ent. It reads s.db: never call it while a transaction is open (one connection).
+func (s *Service) fillAccess(p *Principal) error {
+	staff, ent, err := s.access(s.db, p.UserID)
+	if err != nil {
+		return err
+	}
+	p.StaffRole, p.Ent = staff, ent
+	return nil
 }
