@@ -95,12 +95,12 @@ func (s *Service) setupNewAccount(tx querier, userID int64, inv inviteRow, now i
 	return err
 }
 
-// endReason is the audit detail of a subscription the sweep ends.
-func endReason(stored string, periodEnd, cancelAt sql.NullInt64) string {
+// endReason is the audit detail of a subscription the sweep ends; it mirrors effectiveState's expired branches.
+func endReason(stored string, periodEnd, cancelAt sql.NullInt64, now int64) string {
 	switch {
 	case stored == StateFree:
 		return "Free time ended"
-	case cancelAt.Valid && (!periodEnd.Valid || periodEnd.Int64 > cancelAt.Int64):
+	case cancelAt.Valid && now >= cancelAt.Int64:
 		return "Cancelled at period end"
 	case !periodEnd.Valid:
 		return "No period end"
@@ -110,8 +110,8 @@ func endReason(stored string, periodEnd, cancelAt sql.NullInt64) string {
 
 // ExpireDue ends every current subscription whose effective state is no longer entitled (free time over, a cancel
 // reached, the grace period passed, a paid row without a period end): state expired, ended_at now, an "expired" event
-// and a system audit row, one transaction each. It tells the socket layer (AccessChanged) about each user after the
-// commits and returns them.
+// and a system audit row, one transaction each. A row that fails is logged and skipped (the errors are joined and
+// returned); AccessChanged runs after the commits for every user whose expiry committed, and those users are returned.
 func (s *Service) ExpireDue() ([]int64, error) {
 	now := s.nowMs()
 	var graceRaw sql.NullString
@@ -120,13 +120,13 @@ func (s *Service) ExpireDue() ([]int64, error) {
 	}
 	grace := graceOf(graceRaw.String)
 	type due struct {
-		id, userID int64
-		email      string
-		reason     string
+		id, userID, updatedAt int64
+		email                 string
+		reason                string
 	}
 	var list []due
 	// Free rows without end or cancel are never due; a paid row is checked even without a period end (expired).
-	rows, err := s.db.Query(`SELECT s.id, s.user_id, s.state, s.current_period_end, s.cancel_at, u.email
+	rows, err := s.db.Query(`SELECT s.id, s.user_id, s.state, s.current_period_end, s.cancel_at, s.updated_at, u.email
 		FROM subscriptions s JOIN users u ON u.id = s.user_id
 		WHERE s.ended_at IS NULL AND (s.current_period_end IS NOT NULL OR s.cancel_at IS NOT NULL
 			OR s.state NOT IN ('free', 'expired', 'cancelled'))`)
@@ -137,23 +137,30 @@ func (s *Service) ExpireDue() ([]int64, error) {
 		var d due
 		var state string
 		var end, cancelAt sql.NullInt64
-		if err := rows.Scan(&d.id, &d.userID, &state, &end, &cancelAt, &d.email); err != nil {
+		if err := rows.Scan(&d.id, &d.userID, &state, &end, &cancelAt, &d.updatedAt, &d.email); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		if !entitledState(effectiveState(state, end, cancelAt, now, grace)) {
-			d.reason = endReason(state, end, cancelAt)
+			d.reason = endReason(state, end, cancelAt, now)
 			list = append(list, d)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	var users []int64
+	var errs []error
 	for _, d := range list {
-		ended, err := s.expireOne(d.id, d.userID, d.email, d.reason)
+		ended, err := s.expireOne(d.id, d.userID, d.email, d.reason, d.updatedAt)
 		if err != nil {
-			return users, err
+			log.Error().Err(err).Int64("subscription", d.id).Int64("user", d.userID).Msg("subscription expiry failed")
+			errs = append(errs, err)
+			continue
 		}
 		if ended {
 			users = append(users, d.userID)
@@ -162,18 +169,19 @@ func (s *Service) ExpireDue() ([]int64, error) {
 	for _, u := range users {
 		s.conns.AccessChanged(u)
 	}
-	return users, nil
+	return users, errors.Join(errs...)
 }
 
-// expireOne ends subscription id (false when it ended meanwhile).
-func (s *Service) expireOne(id, userID int64, email, reason string) (bool, error) {
+// expireOne ends subscription id (false when it ended or changed since the scan: updated_at no longer seen).
+func (s *Service) expireOne(id, userID int64, email, reason string, seenUpdatedAt int64) (bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
-	res, err := tx.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL`, now, now, id)
+	res, err := tx.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = ?, updated_at = ?
+		WHERE id = ? AND ended_at IS NULL AND updated_at = ?`, now, now, id, seenUpdatedAt)
 	if err != nil {
 		return false, err
 	}
@@ -191,38 +199,44 @@ func (s *Service) expireOne(id, userID int64, email, reason string) (bool, error
 }
 
 // BotPauseCandidates lists the users who have a bot code (not revoked), are not paused in the stored bot settings and
-// whose current entitlements lack bots: the ones whose pause may have been lost (a read that gave up after its
-// retries, an in-memory pause lost on restart). One query for the candidates, then one entitlement read each (few).
+// whose current subscription gives no bots (none, not entitled by effectiveState, or a plan without the bots key):
+// the ones whose pause may have been lost (a read that gave up after its retries, an in-memory pause lost on
+// restart). One query; the grace setting is read once and the decision made in Go like access(). An unreadable row is
+// logged and skipped.
 func (s *Service) BotPauseCandidates() ([]int64, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT c.user_id FROM extension_codes c
-		LEFT JOIN bot_settings b ON b.user_id = c.user_id
-		WHERE c.kind = ? AND c.revoked_at IS NULL AND COALESCE(b.paused, 0) = 0`, KindBot)
+	var graceRaw sql.NullString
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'grace_days'`).Scan(&graceRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	grace := graceOf(graceRaw.String)
+	now := s.nowMs()
+	rows, err := s.db.Query(`SELECT u.id, s.state, s.current_period_end, s.cancel_at,
+			EXISTS (SELECT 1 FROM plan_entitlements e WHERE e.plan_id = s.plan_id AND e.key = 'bots')
+		FROM users u
+		LEFT JOIN bot_settings b ON b.user_id = u.id
+		LEFT JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL
+		WHERE COALESCE(b.paused, 0) = 0
+			AND EXISTS (SELECT 1 FROM extension_codes c WHERE c.user_id = u.id AND c.kind = ? AND c.revoked_at IS NULL)`, KindBot)
 	if err != nil {
 		return nil, err
 	}
-	var ids []int64
+	defer rows.Close()
+	var out []int64
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
+		var state sql.NullString
+		var end, cancelAt sql.NullInt64
+		var hasBots sql.NullBool
+		if err := rows.Scan(&id, &state, &end, &cancelAt, &hasBots); err != nil {
+			log.Error().Err(err).Msg("bot pause candidates: unreadable row skipped")
+			continue
 		}
-		ids = append(ids, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	var out []int64
-	for _, id := range ids {
-		ent, err := s.Entitlements(id)
-		if err != nil {
-			return out, err
-		}
-		if !ent.Has(EntBots) {
+		entitled := state.Valid && entitledState(effectiveState(state.String, end, cancelAt, now, grace))
+		if !entitled || !hasBots.Bool {
 			out = append(out, id)
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ReassertBotPauses calls AccessChanged (the idempotent plan pause) for every BotPauseCandidates user.
@@ -239,6 +253,7 @@ func (s *Service) ReassertBotPauses() ([]int64, error) {
 func (s *Service) RunSubscriptionSweep(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	s.SweepOnce()
 	for {
 		select {
 		case <-ctx.Done():
@@ -261,6 +276,6 @@ func (s *Service) SweepOnce() {
 	if users, err := s.ReassertBotPauses(); err != nil {
 		log.Error().Err(err).Msg("bot pause re-assert failed")
 	} else if len(users) > 0 {
-		log.Info().Int("users", len(users)).Msg("bot pause re-asserted (plan without bots)")
+		log.Debug().Int("users", len(users)).Msg("bot pause re-assert checked (plan without bots)")
 	}
 }

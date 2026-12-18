@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -152,5 +153,175 @@ func TestBotPauseCandidates(t *testing.T) {
 	got, err := s.BotPauseCandidates()
 	if err != nil || len(got) != 1 || got[0] != noBots.UserID {
 		t.Fatalf("candidates %v %v, want [%d]", got, err, noBots.UserID)
+	}
+}
+
+// A row whose expiry fails does not stop the pass or skip AccessChanged for the rows already committed.
+func TestExpireDue_BadRowDoesNotStopThePass(t *testing.T) {
+	s, clk, rec := newTestService(t)
+	a, _ := mustUser(t, s, "a@example.com", RoleUser)
+	bad, _ := mustUser(t, s, "bad@example.com", RoleUser)
+	c, _ := mustUser(t, s, "c@example.com", RoleUser)
+	until := clk.now().Add(time.Hour).UnixMilli()
+	for _, u := range []Principal{a, bad, c} {
+		setPlanForTest(t, s, u.UserID, "live", &until)
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`CREATE TRIGGER fail_expiry BEFORE INSERT ON subscription_events
+		WHEN NEW.kind = 'expired' AND NEW.user_id = %d BEGIN SELECT RAISE(ABORT, 'boom'); END`, bad.UserID)); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(2 * time.Hour)
+	users, err := s.ExpireDue()
+	if err == nil {
+		t.Fatal("want the per-row error returned")
+	}
+	if len(users) != 2 {
+		t.Fatalf("users %v, want a and c", users)
+	}
+	rec.mu.Lock()
+	access := append([]int64(nil), rec.access...)
+	rec.mu.Unlock()
+	if len(access) != 2 {
+		t.Fatalf("AccessChanged %v, want 2 users", access)
+	}
+	var ended int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND ended_at IS NULL`, bad.UserID).Scan(&ended); err != nil || ended != 1 {
+		t.Fatalf("bad row should stay current: %d %v", ended, err)
+	}
+}
+
+func TestEndReason(t *testing.T) {
+	v := func(n int64) sql.NullInt64 { return sql.NullInt64{Int64: n, Valid: true} }
+	none := sql.NullInt64{}
+	cases := []struct {
+		name        string
+		stored      string
+		end, cancel sql.NullInt64
+		want        string
+	}{
+		{"free", StateFree, v(5), none, "Free time ended"},
+		{"usual cancel", StateActive, v(100), v(100), "Cancelled at period end"},
+		{"cancel before end", StateActive, v(200), v(100), "Cancelled at period end"},
+		{"no period end", StateActive, none, none, "No period end"},
+		{"grace over", StateActive, v(100), none, "Grace period ended"},
+		{"cancel later than end, grace over", StateActive, v(100), v(100 + 1_000_000_000), "Grace period ended"},
+	}
+	now := int64(100 + 1_000_000)
+	for _, c := range cases {
+		if got := endReason(c.stored, c.end, c.cancel, now); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// expireOne skips a row that changed since the scan (renewed: updated_at moved).
+func TestExpireOne_SkipsRowChangedSinceScan(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	u, _ := mustUser(t, s, "chg@example.com", RoleUser)
+	until := clk.now().Add(time.Hour).UnixMilli()
+	setPlanForTest(t, s, u.UserID, "live", &until)
+	var id int64
+	var upd int64
+	if err := s.db.QueryRow(`SELECT id, updated_at FROM subscriptions WHERE user_id = ? AND ended_at IS NULL`, u.UserID).Scan(&id, &upd); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(2 * time.Hour)
+	// renewed after the scan
+	if _, err := s.db.Exec(`UPDATE subscriptions SET current_period_end = NULL, updated_at = updated_at + 1 WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := s.expireOne(id, u.UserID, "chg@example.com", "Free time ended", upd)
+	if err != nil || ended {
+		t.Fatalf("ended %v err %v, want skipped", ended, err)
+	}
+	var cur int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE id = ? AND ended_at IS NULL`, id).Scan(&cur); err != nil || cur != 1 {
+		t.Fatalf("row ended: %d %v", cur, err)
+	}
+}
+
+func TestExpireDue_GracePath(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	u, _ := mustUser(t, s, "grace@example.com", RoleUser)
+	end := clk.now().Add(time.Hour).UnixMilli()
+	if _, err := s.db.Exec(`UPDATE subscriptions SET state = 'active', current_period_end = ?, cancel_at = NULL WHERE user_id = ? AND ended_at IS NULL`, end, u.UserID); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Hour + 24*time.Hour) // inside the 5-day grace
+	if users, err := s.ExpireDue(); err != nil || len(users) != 0 {
+		t.Fatalf("inside grace: %v %v", users, err)
+	}
+	clk.advance(5 * 24 * time.Hour)
+	users, err := s.ExpireDue()
+	if err != nil || len(users) != 1 {
+		t.Fatalf("past grace: %v %v", users, err)
+	}
+	var detail string
+	if err := s.db.QueryRow(`SELECT detail FROM audit_log WHERE action = 'subscription.expired'`).Scan(&detail); err != nil || detail != "Grace period ended" {
+		t.Fatalf("detail %q %v", detail, err)
+	}
+}
+
+// RunSubscriptionSweep sweeps at once, not after the first tick.
+func TestRunSubscriptionSweep_FirstPassAtStart(t *testing.T) {
+	s, clk, rec := newTestService(t)
+	u, _ := mustUser(t, s, "first@example.com", RoleUser)
+	until := clk.now().Add(time.Hour).UnixMilli()
+	setPlanForTest(t, s, u.UserID, "live", &until)
+	clk.advance(2 * time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunSubscriptionSweep(ctx, time.Hour); close(done) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rec.mu.Lock()
+		n := len(rec.access)
+		rec.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no pass at start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+// Two bot codes count once; a paid row past its grace but not yet swept counts as without bots.
+func TestBotPauseCandidates_DistinctAndUnsweptExpired(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	two, _ := mustUser(t, s, "two@example.com", RoleUser)
+	stale, _ := mustUser(t, s, "stale@example.com", RoleUser)
+	ok, _ := mustUser(t, s, "ok@example.com", RoleUser)
+	for _, u := range []Principal{two, stale, ok} {
+		if _, err := s.CreateCode(u.UserID, "bot", KindBot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CreateCode(two.UserID, "bot2", KindBot); err != nil {
+		t.Fatal(err)
+	}
+	setPlanForTest(t, s, two.UserID, "live", nil)
+	end := clk.now().Add(time.Hour).UnixMilli()
+	for _, u := range []int64{stale.UserID, ok.UserID} {
+		if _, err := s.db.Exec(`UPDATE subscriptions SET state = 'active', current_period_end = ? WHERE user_id = ? AND ended_at IS NULL`, end, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.advance(30 * 24 * time.Hour)
+	if _, err := s.db.Exec(`UPDATE subscriptions SET current_period_end = ? WHERE user_id = ?`, clk.now().Add(time.Hour).UnixMilli(), ok.UserID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.BotPauseCandidates()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("candidates %v %v", got, err)
+	}
+	want := map[int64]bool{two.UserID: true, stale.UserID: true}
+	for _, id := range got {
+		if !want[id] {
+			t.Fatalf("unexpected %d in %v", id, got)
+		}
 	}
 }

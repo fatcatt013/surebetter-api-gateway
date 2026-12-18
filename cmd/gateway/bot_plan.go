@@ -29,6 +29,7 @@ func (b *botHub) planPause(userID int64) {
 	fx := &effects{}
 	if !b.settingsLocked(userID).Paused { // the cached settings, else the in-memory pause (memPause)
 		b.pauseLocked(userID, planPauseReason, fx)
+		log.Info().Int64("user", userID).Msg("bot pause applied (plan without bots)")
 	}
 	b.release(fx)
 }
