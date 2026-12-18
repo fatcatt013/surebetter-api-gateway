@@ -2,7 +2,9 @@ package accounts
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -46,5 +48,101 @@ func TestPlans_ListWithCounts(t *testing.T) {
 	}
 	if code, _ := a.call(newClient(), "GET", "/api/admin/plans", nil, cust); code != 403 {
 		t.Fatalf("customer: %d", code)
+	}
+}
+
+func weekendInput() PlanInput {
+	q := int64(1500)
+	return PlanInput{Name: "Weekend Pro", PriceMonthly: 590, PriceQuarterly: &q, TrialDays: 10, TrialPrice: 49,
+		Entitlements: []string{"arbs_prematch", "bots"}}
+}
+
+func TestPlans_CreateValidatesAndMakesSlugs(t *testing.T) {
+	s, _, _ := newTestService(t)
+	ownerID, _ := staffUser(t, s, "owner@example.com", StaffOwner)
+	a := Actor{ID: ownerID, Email: "owner@example.com", Role: StaffOwner, IP: "10.0.0.xx"}
+	for field, edit := range map[string]func(*PlanInput){
+		"name":            func(in *PlanInput) { in.Name = "  " },
+		"visibility":      func(in *PlanInput) { in.Visibility = "secret" },
+		"price_monthly":   func(in *PlanInput) { in.PriceMonthly = 0 },
+		"price_quarterly": func(in *PlanInput) { z := int64(0); in.PriceQuarterly = &z },
+		"trial_days":      func(in *PlanInput) { in.TrialDays = 7 },
+		"trial_price":     func(in *PlanInput) { in.TrialPrice = 591 },
+		"entitlements":    func(in *PlanInput) { in.Entitlements = []string{"everything"} },
+	} {
+		in := weekendInput()
+		edit(&in)
+		var fe *FieldError
+		if _, err := s.CreatePlan(a, in); !errors.As(err, &fe) || fe.Field != field {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+	p, err := s.CreatePlan(a, weekendInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := planRow(p); got != "weekend-pro:4:false:590:1500:0:0:0:[arbs_prematch bots]" || p.Visibility != "public" || p.TrialDays != 10 {
+		t.Fatalf("created %s %+v", got, p)
+	}
+	in := weekendInput()
+	in.MostPopular = true
+	p2, err := s.CreatePlan(a, in)
+	if err != nil || p2.Slug != "weekend-pro-2" || !p2.MostPopular {
+		t.Fatalf("second: %+v %v", p2, err)
+	}
+	list, _ := s.ListPlans()
+	var popular []string
+	for _, p := range list {
+		if p.MostPopular {
+			popular = append(popular, p.Slug)
+		}
+	}
+	if !slices.Equal(popular, []string{"weekend-pro-2"}) {
+		t.Fatalf("most popular: %v", popular)
+	}
+	if got := staffAudit(t, s); got != "owner@example.com:plan.created:Weekend Pro:590 Kč/month · 1500 Kč/quarter · trial 10 days for 49 Kč · arbs_prematch, bots:10.0.0.xx | "+
+		"owner@example.com:plan.created:Weekend Pro:590 Kč/month · 1500 Kč/quarter · trial 10 days for 49 Kč · most popular · arbs_prematch, bots:10.0.0.xx" {
+		t.Fatalf("audit: %s", got)
+	}
+}
+
+func TestSlugify_FoldsCzechLetters(t *testing.T) {
+	for in, want := range map[string]string{"Živě": "zive", "Předplatné Pro": "predplatne-pro", "Weekend Pro": "weekend-pro", "!!!": "plan"} {
+		if got := slugify(in); got != want {
+			t.Errorf("slugify(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPlans_EditAppliesEntitlementsToSubscribers(t *testing.T) {
+	s, _, rec := newTestService(t)
+	api := newAPI(t, s)
+	_, admin := staffUser(t, s, "admin@example.com", StaffAdmin)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	sub, _ := mustUser(t, s, "sub@example.com", RoleUser) // Free Pro since Register
+	proID, _ := planIDBySlug(s.db, "pro")
+	body := map[string]any{"name": "Pro", "price_monthly": 4490, "price_quarterly": nil, "entitlements": []string{"arbs_prematch", "arbs_live"}}
+	if code, _ := api.call(newClient(), "PUT", "/api/admin/plans/"+itoa(proID), body, support); code != 403 {
+		t.Fatalf("support edit: %d", code)
+	}
+	code, b := api.call(newClient(), "PUT", "/api/admin/plans/"+itoa(proID), body, admin)
+	var p PlanView
+	if code != 200 || json.Unmarshal(b, &p) != nil || planRow(p) != "pro:3:false:4490:-:3:0:0:[arbs_prematch arbs_live]" {
+		t.Fatalf("edit: %d %s", code, b)
+	}
+	if ent, _ := s.Entitlements(sub.UserID); ent != EntArbsPrematch|EntArbsLive {
+		t.Fatalf("subscriber entitlements: %v", ent.Keys())
+	}
+	rec.mu.Lock()
+	access := slices.Clone(rec.access)
+	rec.mu.Unlock()
+	if !slices.Contains(access, sub.UserID) {
+		t.Fatalf("AccessChanged not called for the subscriber: %v", access)
+	}
+	if code, b := api.call(newClient(), "POST", "/api/admin/plans", map[string]any{"name": "X", "price_monthly": 1, "entitlements": []string{"bots"}}, admin); code != 201 || obj(t, b)["slug"] != "x" {
+		t.Fatalf("create over HTTP: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "PUT", "/api/admin/plans/999", body, admin); code != 404 {
+		t.Fatalf("unknown plan: %d %s", code, b)
 	}
 }

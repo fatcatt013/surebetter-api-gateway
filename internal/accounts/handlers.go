@@ -47,6 +47,8 @@ func (s *Service) Handler() http.Handler {
 	staff(PermResets, "POST /api/admin/users/{id}/reset", s.handleCreateReset)
 	// Phase 1b admin API (admin_handlers.go); later tasks add their routes below this line.
 	staff(PermCustomersView, "GET /api/admin/plans", s.handleListPlans)
+	staff(PermPlans, "POST /api/admin/plans", s.handleCreatePlan)
+	staff(PermPlans, "PUT /api/admin/plans/{id}", s.handleUpdatePlan)
 	return CSRF(mux)
 }
 
