@@ -325,3 +325,72 @@ func TestBotPauseCandidates_DistinctAndUnsweptExpired(t *testing.T) {
 		}
 	}
 }
+
+func TestRepairMissingSubscriptions(t *testing.T) {
+	s, _, _ := newTestService(t)
+	lost, _ := mustUser(t, s, "lost@example.com", RoleUser)
+	ended, _ := mustUser(t, s, "ended@example.com", RoleUser)
+	ok, _ := mustUser(t, s, "ok@example.com", RoleUser)
+	gone, _ := mustUser(t, s, "gone@example.com", RoleUser)
+	setPlanForTest(t, s, ended.UserID, "", nil) // free time removed: an ended row stays
+	for _, id := range []int64{lost.UserID, gone.UserID} {
+		if _, err := s.db.Exec(`DELETE FROM subscription_events WHERE user_id = ?; DELETE FROM subscriptions WHERE user_id = ?`, id, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE users SET deleted_at = 1 WHERE id = ?`, gone.UserID); err != nil {
+		t.Fatal(err)
+	}
+	count := func(uid int64) (n int) {
+		s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ?`, uid).Scan(&n)
+		return
+	}
+	n, err := s.RepairMissingSubscriptions()
+	if err != nil || n != 1 {
+		t.Fatalf("repaired %d, %v", n, err)
+	}
+	var slug, state, source string
+	var end sql.NullInt64
+	if err := s.db.QueryRow(`SELECT p.slug, s.state, s.source, s.current_period_end FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+		WHERE s.user_id = ? AND s.ended_at IS NULL`, lost.UserID).Scan(&slug, &state, &source, &end); err != nil ||
+		slug != "pro" || state != StateFree || source != SourceInvite || end.Valid {
+		t.Fatalf("row: %s %s %s %v %v", slug, state, source, end, err)
+	}
+	var ev, au int
+	s.db.QueryRow(`SELECT COUNT(*) FROM subscription_events WHERE user_id = ? AND kind = 'created'`, lost.UserID).Scan(&ev)
+	s.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action = 'subscription.repaired' AND target_id = ? AND actor_kind = 'system'`, lost.UserID).Scan(&au)
+	if ev != 1 || au != 1 {
+		t.Fatalf("events %d audit %d", ev, au)
+	}
+	if count(ended.UserID) != 1 || count(ok.UserID) != 1 || count(gone.UserID) != 0 {
+		t.Fatalf("others touched: ended %d ok %d deleted %d", count(ended.UserID), count(ok.UserID), count(gone.UserID))
+	}
+	if n, err := s.RepairMissingSubscriptions(); err != nil || n != 0 || count(lost.UserID) != 1 {
+		t.Fatalf("second run: %d %v", n, err)
+	}
+}
+
+func TestRunSubscriptionSweep_RepairsAtStart(t *testing.T) {
+	s, _, _ := newTestService(t)
+	lost, _ := mustUser(t, s, "lost@example.com", RoleUser)
+	if _, err := s.db.Exec(`DELETE FROM subscription_events WHERE user_id = ?; DELETE FROM subscriptions WHERE user_id = ?`, lost.UserID, lost.UserID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunSubscriptionSweep(ctx, time.Hour); close(done) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var n int
+		s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ?`, lost.UserID).Scan(&n)
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("not repaired at start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
