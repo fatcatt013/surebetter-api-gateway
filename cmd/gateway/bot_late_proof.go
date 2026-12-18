@@ -30,6 +30,16 @@ import (
 //     outcome_unknown.
 // Never for a dry run or a prematch order, never while the user's Dry run is on, never once the owner checked the order
 // or set a leg by hand (the "One leg placed" alert says so: hintLateCashout). The bots' pause is left on.
+//
+// Nothing placed (protocol 17, lateAloneProto; owner 2026-12-18 after order 0154f503): `not_placed_late` whose legs leave
+// no played leg placed: the one leg the order's final event reported placed (pressed, unconfirmed) is proven not placed,
+// and every other played leg was already reported not placed by that final event (never pressed). The order ends
+// stopped ("Not placed late · …", counted stake 0) and checked, every played leg's ledger row not_placed (bot), its
+// "Outcome unknown" alert resolved, a "Stopped" info alert raised, and the auto pause this order alone raised (its
+// "Outcome unknown" or "Stuck order" trigger, no other order joined: autoUnpauseOwnLocked) lifted. The bots' own pause
+// (Pause on outcome unknown) stays for the owner's Resume: it names no orders, so another order's doubt may hold it.
+// The same agent's lone pressed leg found instead is `confirmed_late` (bot_late.go): one leg placed alone, whose
+// standalone cashout this file's check allows as after not_placed_late.
 
 const (
 	eventNotPlacedLate = "not_placed_late"
@@ -45,6 +55,10 @@ const (
 	// history's order assumed) and reports the same protocol and version as later 12s, so a gateway taking 12 could arm
 	// it. Protocol 13 is the hardened proof (owner review 2026-12-06).
 	lateProofProto = 13
+	// lateAloneProto is the lowest agent protocol whose late events about a lone pressed leg (every other leg never
+	// pressed) the gateway takes: confirmed_late with legs left not placed (one leg placed alone) and not_placed_late
+	// with no leg placed (nothing placed). Older agents never watch such an order; from them both stay refused (400).
+	lateAloneProto = 17
 	// lateReasonMax caps the agent's part of a late reason (characters).
 	lateReasonMax = 300
 )
@@ -104,6 +118,83 @@ func (b *botHub) lateProofAgentLocked(userID, codeID int64) bool {
 	return p != nil && p.proto >= lateProofProto
 }
 
+// lateAloneAgentLocked: codeID's agent speaks lateAloneProto or later. b.mu must be held.
+func (b *botHub) lateAloneAgentLocked(userID, codeID int64) bool {
+	p := b.presenceLocked(userID, codeID)
+	return p != nil && p.proto >= lateAloneProto
+}
+
+// lateLegsOf sorts the played legs a late event reports not placed (final, after applyFinalLegs) by what the order's
+// final event had reported for them (stored): never pressed (reported not placed then: no late proof made it so), or
+// proven (reported placed then, or not reported). Rule 5's released leg is neither.
+func lateLegsOf(stored, final []storedLeg) (never, proven []int) {
+	for i, l := range final {
+		if l.Released || (l.Placed != nil && *l.Placed) {
+			continue
+		}
+		if i < len(stored) && stored[i].Placed != nil && !*stored[i].Placed {
+			never = append(never, i)
+		} else {
+			proven = append(proven, i)
+		}
+	}
+	return never, proven
+}
+
+// lateAloneLegsLocked checks a confirmed_late's legs (final) against the order's stored ones: the played legs it leaves
+// not placed must all have been reported not placed by the order's final event (never pressed); then (protocol 17) the
+// agent must speak lateAloneProto, at least one played leg must be placed and no leg may have been set by hand. Returns
+// those never-pressed legs (nil: every played leg placed, the protocol-9 confirmation). errNotAllPlaced, errUnknownOrder
+// (a leg the owner set). b.mu and b.dbMu must be held.
+func (b *botHub) lateAloneLegsLocked(userID, codeID int64, row accounts.BotOrderRow, stored, final []storedLeg) ([]int, error) {
+	never, proven := lateLegsOf(stored, final)
+	if len(proven) > 0 {
+		return nil, errNotAllPlaced
+	}
+	if len(never) == 0 {
+		return nil, nil
+	}
+	placed := 0
+	for _, l := range final {
+		if !l.Released && l.Placed != nil && *l.Placed {
+			placed++
+		}
+	}
+	if !b.lateAloneAgentLocked(userID, codeID) || placed == 0 {
+		return nil, errNotAllPlaced
+	}
+	if manual, err := b.manualLegLocked(userID, row.ID, len(final)); err != nil {
+		return nil, err
+	} else if manual {
+		return nil, errUnknownOrder // the owner set a leg: never overridden
+	}
+	return never, nil
+}
+
+// oneLegPlacedLocked tells of o (row), left one-sided by a late event (o.reason its new reason): the app gets botEvent
+// outcome_unknown with it and {"type":"bot"}, the auto day the change, its "Outcome unknown" (and stuck) alerts are
+// resolved and a "One leg placed" attention alert raised (with hintLateCashout on a live order: the agent then tries
+// the placed leg's cashout). b.mu must be held; it is released.
+func (b *botHub) oneLegPlacedLocked(o *botOrder, row accounts.BotOrderRow, bookmaker string, fx *effects) {
+	userID := o.userID
+	b.relayLocked(fx, o, botEventMsg{Event: "outcome_unknown", Bookmaker: bookmaker, Reason: o.reason})
+	fx.notify(userID)
+	b.trackLateLocked(row, o, "outcome_unknown")
+	b.release(fx)
+	b.resolveOrderAlerts(userID, row.ID) // its "Outcome unknown" (and stuck) alerts: the outcome is known now
+	b.mu.Lock()
+	fx = &effects{}
+	if b.alerts != nil {
+		detail := joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), o.reason)
+		if o.info.IsLive || o.info.Live {
+			detail = joinDetail(detail, hintLateCashout)
+		}
+		b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: row.CodeID, OrderID: row.ID,
+			Title: titleOneLegPlaced, Detail: detail}, nil, fx)
+	}
+	b.release(fx)
+}
+
 // notPlacedLate applies codeID's not_placed_late for in.OrderID (see the top of the file). nil also when applied before
 // (a repeated post). errOldAgent: the agent is older than lateProofProto (13); errNotLive: a prematch order; errNotOneSided:
 // the legs do not leave exactly one played leg not placed; errUnknownOrder: unknown, another user's or agent's, still
@@ -130,18 +221,19 @@ func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 		b.release(fx)
 		return err
 	}
-	b.relayLocked(fx, o, botEventMsg{Event: "outcome_unknown", Bookmaker: in.Bookmaker, Reason: o.reason})
-	fx.notify(userID)
-	b.trackLateLocked(row, o, "outcome_unknown")
-	b.release(fx)
-	b.resolveOrderAlerts(userID, row.ID) // its "Outcome unknown" (and stuck) alerts: the outcome is known now
-	b.mu.Lock()
-	fx = &effects{}
-	if b.alerts != nil {
-		b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: row.CodeID, OrderID: row.ID,
-			Title: titleOneLegPlaced, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), o.reason, hintLateCashout)}, nil, fx)
+	if o.state == "stopped" { // nothing placed
+		b.relayLocked(fx, o, botEventMsg{Event: "stopped", Bookmaker: in.Bookmaker, Reason: o.reason})
+		fx.notify(userID)
+		b.trackLateLocked(row, o, "stopped")
+		b.alertOrderEndLocked(o, "stopped", o.reason, false, fx) // the "Stopped" info alert
+		b.sendRoutineLocked(userID, row.CodeID)                  // checked: the agent clears the windows' needs-check flag
+		b.autoUnpauseOwnLocked(o, []string{unknownPauseReason(o.id), stuckPauseReason(o.id)}, "the order was proven nothing placed", fx)
+		b.release(fx)
+		b.resolveOrderAlerts(userID, row.ID) // its "Outcome unknown" alert: nothing is left open
+		log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", o.reason).Msg("bot order: proven nothing placed late")
+		return nil
 	}
-	b.release(fx)
+	b.oneLegPlacedLocked(o, row, in.Bookmaker, fx)
 	log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", o.reason).Msg("bot order: a leg proven not placed late")
 	return nil
 }
@@ -155,7 +247,7 @@ func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*bo
 		return nil, row, err
 	case !found || row.CodeID != codeID || row.DryRun:
 		return nil, row, errUnknownOrder
-	case row.State == "outcome_unknown" && strings.HasPrefix(row.Reason, reasonNotPlacedLate):
+	case (row.State == "outcome_unknown" || row.State == "stopped") && strings.HasPrefix(row.Reason, reasonNotPlacedLate):
 		return nil, row, nil // posted again
 	case row.State != "outcome_unknown" || row.CheckedAt != 0:
 		return nil, row, errUnknownOrder
@@ -166,20 +258,22 @@ func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*bo
 	}
 	stored := append([]storedLeg(nil), o.legs...)
 	o.applyFinalLegs(in.Event, in.Legs)
-	notLeg, played := -1, 0
-	for i, l := range o.legs {
-		if l.Released {
-			continue
-		}
-		played++
-		if l.Placed == nil || !*l.Placed {
-			if notLeg >= 0 {
-				return nil, row, errNotOneSided
-			}
-			notLeg = i
+	never, proven := lateLegsOf(stored, o.legs)
+	played := 0
+	for _, l := range o.legs {
+		if !l.Released {
+			played++
 		}
 	}
-	if notLeg < 0 || played < 2 {
+	if played < 2 {
+		return nil, row, errNotOneSided
+	}
+	nothing := false
+	switch {
+	case len(never) == 0 && len(proven) == 1: // one leg proven not placed, the other placed (protocol 12/13)
+	case len(proven) == 1 && len(never)+1 == played && b.lateAloneAgentLocked(userID, codeID): // nothing placed (protocol 17)
+		nothing = true
+	default:
 		return nil, row, errNotOneSided
 	}
 	if manual, err := b.manualLegLocked(userID, row.ID, len(o.legs)); err != nil {
@@ -189,6 +283,24 @@ func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*bo
 	}
 	o.reason = withPart(reasonNotPlacedLate, in.Reason)
 	now := b.now().UnixMilli()
+	if nothing {
+		var legs []accounts.BotLedgerLeg
+		for _, i := range append(proven, never...) {
+			l := ledgerLeg(row.ID, userID, row.CodeID, row.Source, o.info, i, stored[i], orderPlacedAt(row))
+			l.UpdatedAt = now
+			legs = append(legs, l)
+		}
+		o.state = "stopped"
+		ok, err := b.acc.EndBotOrderNothingPlacedLate(userID, row.ID, o.reason, o.legsJSON(), now, legs)
+		switch {
+		case err != nil:
+			return nil, row, err
+		case !ok:
+			return nil, row, errUnknownOrder
+		}
+		return o, row, nil
+	}
+	notLeg := proven[0]
 	leg := ledgerLeg(row.ID, userID, row.CodeID, row.Source, o.info, notLeg, stored[notLeg], orderPlacedAt(row))
 	leg.UpdatedAt = now
 	ok, err := b.acc.MarkBotOrderNotPlacedLate(userID, row.ID, o.reason, o.legsJSON(), now, leg)
@@ -212,6 +324,13 @@ func (b *botHub) trackLateLocked(row accounts.BotOrderRow, o *botOrder, state st
 	d.replaceRec(row.CreatedAt, recOfRow(r)) // not_placed_late's leg is stored placed:false as well
 }
 
+// lateAloneReason: an order's reason after a late event left one bet alone: "Not placed late · …" (the other leg proven
+// not placed, protocol 12) or "Confirmed late · …" on an order still outcome_unknown (a lone pressed leg found while
+// every other leg was never pressed, protocol 17; a full confirmation makes it placed).
+func lateAloneReason(reason string) bool {
+	return strings.HasPrefix(reason, reasonNotPlacedLate) || strings.HasPrefix(reason, reasonConfirmedLate)
+}
+
 // lateCashoutRowLocked reads userID's order for the standalone cashout of codeID's agent: its row and why it may not be
 // cashed out ("" = it may). errUnknownOrder: no such order of that agent, or a dry run. b.dbMu must be held.
 func (b *botHub) lateCashoutRowLocked(userID, codeID int64, orderID string) (accounts.BotOrderRow, string, error) {
@@ -221,7 +340,7 @@ func (b *botHub) lateCashoutRowLocked(userID, codeID int64, orderID string) (acc
 		return row, "", err
 	case !found || row.CodeID != codeID || row.DryRun:
 		return row, "", errUnknownOrder
-	case row.State != "outcome_unknown" || !strings.HasPrefix(row.Reason, reasonNotPlacedLate):
+	case row.State != "outcome_unknown" || !lateAloneReason(row.Reason):
 		return row, "the order is " + strings.ReplaceAll(row.State, "_", " ") + ", not a leg proven not placed", nil
 	case row.CheckedAt != 0:
 		return row, "the order was checked", nil
@@ -280,7 +399,7 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, why string, in botEventIn) (*botOrder, error) {
 	part := capLate(in.Reason)
 	switch {
-	case why != "" && in.Event == eventCashedOutLate && row.State == "cashed_out" && strings.HasPrefix(row.Reason, reasonNotPlacedLate):
+	case why != "" && in.Event == eventCashedOutLate && row.State == "cashed_out" && lateAloneReason(row.Reason):
 		return nil, nil // posted again
 	case why != "":
 		return nil, errUnknownOrder
@@ -365,9 +484,12 @@ func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (
 	if dry {
 		return lateCashoutView{Why: "the bots are in dry run"}, nil
 	}
-	_, legs := orderInfoOf(row)
+	info, legs := orderInfoOf(row)
 	if n >= len(legs) {
 		return lateCashoutView{Why: "no such leg"}, nil
+	}
+	if !info.IsLive && !info.Live {
+		return lateCashoutView{Why: "a prematch order"}, nil // a lone leg confirmed late on a prematch order: the owner decides
 	}
 	ledger := make([]*accounts.BotLedgerLeg, len(legs))
 	for i := range legs {

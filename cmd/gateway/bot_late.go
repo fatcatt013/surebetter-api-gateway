@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,13 @@ import (
 // ticket's odds, a ticket id when it showed one). The order becomes placed (checked: its needs-check windows clear),
 // its ledger legs placed (the booking applies once both are), its "Outcome unknown" alert resolved, and the app told
 // (botEvent "placed" with the reason, then {"type":"bot"}). The bots' pause is left on: the owner resumes.
+//
+// A lone pressed leg (protocol 17, lateAloneProto; owner 2026-12-18 after order 0154f503): the leg's ticket found while
+// every other leg the agent played was never pressed (reported not placed in the order's final event, and again in the
+// late event's legs). The found bet stands alone: the order stays outcome_unknown, its reason "Confirmed late · …", the
+// found leg's ledger row open (the ticket's odds and id), every never-pressed leg's not_placed (result source bot), its
+// "Outcome unknown" alert resolved into a "One leg placed" one; the agent then runs the found leg's standalone cashout
+// as after not_placed_late (bot_late_proof.go: lateCashoutRowLocked takes both reasons). Not checked, the pauses left on.
 
 // eventConfirmedLate is the agent's late confirmation event (not in botEvents: the order has left memory).
 const eventConfirmedLate = "confirmed_late"
@@ -70,6 +78,11 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 		b.release(fx)
 		return err
 	}
+	if o.state == "outcome_unknown" { // a lone pressed leg: the found bet stands alone
+		b.oneLegPlacedLocked(o, row, in.Bookmaker, fx)
+		log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", reason).Msg("bot order confirmed late: one leg placed alone")
+		return nil
+	}
 	b.relayLocked(fx, o, botEventMsg{Event: "placed", Bookmaker: in.Bookmaker, Reason: reason})
 	fx.notify(userID)
 	b.alertOrderEndLocked(o, "placed", reason, false, fx) // the "Placed" info alert
@@ -94,7 +107,7 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 		return nil, row, "", err
 	case !found || row.CodeID != codeID || row.DryRun:
 		return nil, row, "", errUnknownOrder
-	case row.State == "placed" && strings.HasPrefix(row.Reason, reasonConfirmedLate):
+	case (row.State == "placed" || row.State == "outcome_unknown") && strings.HasPrefix(row.Reason, reasonConfirmedLate):
 		return nil, row, "", nil // posted again (the agent's queue after a lost answer)
 	case row.State != "outcome_unknown" || row.CheckedAt != 0: // the owner checked it: their decision stands
 		return nil, row, "", errUnknownOrder
@@ -103,9 +116,14 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 	o := &botOrder{id: row.ID, userID: userID, codeID: row.CodeID, arbKey: row.ArbKey, state: "placed", stake: row.Stake, info: info,
 		legs: legs, flow: row.FlowJSON, source: rowSource(row.Source), eventID: row.EventID, accepted: true,
 		created: time.UnixMilli(row.CreatedAt), sent: time.UnixMilli(row.SentAt)}
+	stored := append([]storedLeg(nil), o.legs...)
 	o.applyFinalLegs(in.Event, in.Legs)
+	never, err := b.lateAloneLegsLocked(userID, codeID, row, stored, o.legs)
+	if err != nil {
+		return nil, row, "", err
+	}
 	for i, l := range o.legs {
-		if l.Released {
+		if l.Released || slices.Contains(never, i) {
 			continue
 		}
 		if l.Placed == nil || !*l.Placed {
@@ -126,6 +144,21 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 	}
 	reason := lateReason(in.Reason)
 	ledger := placedLedgerLegs(row.ID, userID, row.CodeID, row.Source, info, o.legs, orderPlacedAt(row)) // placed at the order's end
+	if len(never) > 0 {
+		o.state, o.reason = "outcome_unknown", reason
+		var notPlacedLegs []accounts.BotLedgerLeg
+		for _, i := range never {
+			notPlacedLegs = append(notPlacedLegs, ledgerLeg(row.ID, userID, row.CodeID, row.Source, info, i, o.legs[i], orderPlacedAt(row)))
+		}
+		ok, err := b.acc.ConfirmBotOrderLateAlone(userID, row.ID, reason, o.legsJSON(), b.now().UnixMilli(), ledger, notPlacedLegs)
+		switch {
+		case err != nil:
+			return nil, row, "", err
+		case !ok:
+			return nil, row, "", errUnknownOrder
+		}
+		return o, row, reason, nil
+	}
 	ok, err := b.acc.ConfirmBotOrderLate(userID, row.ID, reason, o.legsJSON(), o.countedStake("placed"), b.now().UnixMilli(), ledger)
 	switch {
 	case err != nil:

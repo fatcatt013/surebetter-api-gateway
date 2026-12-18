@@ -317,8 +317,17 @@ func (s *Service) ConfirmBotOrderLate(userID int64, id, reason, legsJSON string,
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if err := insertLedgerLegs(tx, ledger); err != nil {
+	if err := placedLateLegs(tx, userID, at, ledger); err != nil {
 		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// placedLateLegs inserts each of ledger (a stored leg kept), and a stored open leg that is not manual takes its stake
+// and odds (the site may have taken higher odds) and its ticket id when it has none.
+func placedLateLegs(tx *sql.Tx, userID, at int64, ledger []BotLedgerLeg) error {
+	if err := insertLedgerLegs(tx, ledger); err != nil {
+		return err
 	}
 	for _, l := range ledger {
 		var ticket any
@@ -328,8 +337,76 @@ func (s *Service) ConfirmBotOrderLate(userID int64, id, reason, legsJSON string,
 		if _, err := tx.Exec(`UPDATE bot_ledger_legs SET stake = ?, odds = ?, ticket_id = COALESCE(ticket_id, ?), updated_at = ?
 			WHERE order_id = ? AND leg = ? AND user_id = ? AND result = 'open' AND result_source <> 'manual'`,
 			l.Stake, l.Odds, ticket, at, l.OrderID, l.Leg, userID); err != nil {
-			return false, err
+			return err
 		}
+	}
+	return nil
+}
+
+// notPlacedLateLegs makes each of legs (inserted when missing) not_placed: no payout, settled at `at`, result source
+// bot. A manual leg (result source manual, result not open) is left as it is.
+func notPlacedLateLegs(tx *sql.Tx, userID, at int64, legs []BotLedgerLeg) error {
+	if err := insertLedgerLegs(tx, legs); err != nil {
+		return err
+	}
+	for _, l := range legs {
+		if _, err := tx.Exec(`UPDATE bot_ledger_legs SET result = 'not_placed', payout = NULL, settled_at = ?, result_source = 'bot', updated_at = ?
+			WHERE order_id = ? AND leg = ? AND user_id = ? AND NOT (result_source = 'manual' AND result <> 'open')`,
+			at, at, l.OrderID, l.Leg, userID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ConfirmBotOrderLateAlone, in one transaction: userID's order id, still outcome_unknown and not checked, takes reason
+// and legsJSON (protocol 17: a lone pressed leg found in its bet history while every other leg was never pressed; the
+// state stays outcome_unknown: the found bet stands alone); each of `placed` is written as ConfirmBotOrderLate writes its
+// ledger, each of `notPlaced` becomes not_placed (result source bot; a manual leg kept). false (nothing written): the
+// order is not outcome_unknown, is checked, or is not userID's.
+func (s *Service) ConfirmBotOrderLateAlone(userID int64, id, reason, legsJSON string, at int64, placed, notPlaced []BotLedgerLeg) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE bot_orders SET reason = ?, legs_json = ?
+		WHERE id = ? AND user_id = ? AND state = 'outcome_unknown' AND checked_at = 0`, reason, legsJSON, id, userID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := placedLateLegs(tx, userID, at, placed); err != nil {
+		return false, err
+	}
+	if err := notPlacedLateLegs(tx, userID, at, notPlaced); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// EndBotOrderNothingPlacedLate, in one transaction: userID's order id, still outcome_unknown and not checked, becomes
+// stopped with reason, legsJSON and a counted stake of 0, checked at `at` (protocol 17: a lone pressed leg proven not
+// placed while every other leg was never pressed: nothing was placed); each of `legs` becomes not_placed (result source
+// bot; a manual leg kept). false (nothing written): the order is not outcome_unknown, is checked, or is not userID's.
+func (s *Service) EndBotOrderNothingPlacedLate(userID int64, id, reason, legsJSON string, at int64, legs []BotLedgerLeg) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE bot_orders SET state = 'stopped', reason = ?, legs_json = ?, stake = 0, checked_at = ?
+		WHERE id = ? AND user_id = ? AND state = 'outcome_unknown' AND checked_at = 0`, reason, legsJSON, at, id, userID)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := notPlacedLateLegs(tx, userID, at, legs); err != nil {
+		return false, err
 	}
 	return true, tx.Commit()
 }
@@ -353,12 +430,7 @@ func (s *Service) MarkBotOrderNotPlacedLate(userID int64, id, reason, legsJSON s
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if err := insertLedgerLegs(tx, []BotLedgerLeg{leg}); err != nil {
-		return false, err
-	}
-	if _, err := tx.Exec(`UPDATE bot_ledger_legs SET result = 'not_placed', payout = NULL, settled_at = ?, result_source = 'bot', updated_at = ?
-		WHERE order_id = ? AND leg = ? AND user_id = ? AND NOT (result_source = 'manual' AND result <> 'open')`,
-		at, at, leg.OrderID, leg.Leg, userID); err != nil {
+	if err := notPlacedLateLegs(tx, userID, at, []BotLedgerLeg{leg}); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

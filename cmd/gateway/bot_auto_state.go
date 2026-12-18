@@ -240,7 +240,7 @@ func (b *botHub) autoOrderEndedLocked(o *botOrder, state, reason string, fx *eff
 	rec := autoRec{state: state, legs: o.legs}
 	switch {
 	case state == "outcome_unknown":
-		b.autoPauseLocked(o.userID, "Outcome unknown · order "+shortID(o.id), o.id, o.codeID, o.dryRun, fx)
+		b.autoPauseLocked(o.userID, unknownPauseReason(o.id), o.id, o.codeID, o.dryRun, fx)
 	case state == "cashed_out":
 		if o.cashoutSettled(state) {
 			b.autoUnpauseStuckLocked(o, fx)
@@ -271,20 +271,29 @@ func (b *botHub) autoStuckLocked(o *botOrder, fx *effects) {
 // stuckPauseReason is the auto pause reason of order id's stuck trigger.
 func stuckPauseReason(id string) string { return "Stuck order · order " + shortID(id) }
 
+// unknownPauseReason is the auto pause reason of order id's outcome_unknown trigger.
+func unknownPauseReason(id string) string { return "Outcome unknown · order " + shortID(id) }
+
 // autoUnpauseStuckLocked ends the auto pause that o's own stuck mode raised, now that o ended in a confirmed cashout
-// with its amount (owner 2026-12-13, order 196aa0a6): only when the pause's reason is o's stuck trigger and o is the
-// only order that paused it. Another order's pause, or one another order joined since, stays for the owner's Resume.
-// As Resume: the reason and ids are cleared, the open "Auto paused" alerts resolved, {"type":"bot"} sent. b.mu must be
-// held.
+// with its amount (owner 2026-12-13, order 196aa0a6): autoUnpauseOwnLocked with o's stuck trigger. b.mu must be held.
 func (b *botHub) autoUnpauseStuckLocked(o *botOrder, fx *effects) {
+	b.autoUnpauseOwnLocked(o, []string{stuckPauseReason(o.id)}, "the stuck order's cashout is confirmed", fx)
+}
+
+// autoUnpauseOwnLocked ends the auto pause that o alone raised, now that o left nothing open (a confirmed stuck
+// cashout; a lone pressed leg proven not placed, owner 2026-12-18 after order 0154f503): only when the pause's reason is
+// one of o's own triggers (reasons) and o is the only order that paused it. Another order's pause, or one another order
+// joined since, stays for the owner's Resume. As Resume: the reason and ids are cleared, the open "Auto paused" alerts
+// resolved, {"type":"bot"} sent. why: the log's. b.mu must be held.
+func (b *botHub) autoUnpauseOwnLocked(o *botOrder, reasons []string, why string, fx *effects) {
 	st, ok := b.settings[o.userID]
-	if !ok || st.AutoPausedReason != stuckPauseReason(o.id) || !slices.Equal(pausedOrdersOf(st.AutoPausedOrders), []string{o.id}) {
+	if !ok || !slices.Contains(reasons, st.AutoPausedReason) || !slices.Equal(pausedOrdersOf(st.AutoPausedOrders), []string{o.id}) {
 		return
 	}
 	st.AutoPausedReason, st.AutoPausedOrders = "", "[]"
 	b.saveSettingsLocked(o.userID, st, fx)
 	fx.notify(o.userID)
-	log.Info().Int64("user", o.userID).Str("order_id", o.id).Msg("bot auto resumed: the stuck order's cashout is confirmed")
+	log.Info().Int64("user", o.userID).Str("order_id", o.id).Msg("bot auto resumed: " + why)
 	if b.acc == nil {
 		return
 	}

@@ -224,3 +224,72 @@ func TestBotBankrollPeriod(t *testing.T) {
 		t.Fatalf("history: %d %v", n, err)
 	}
 }
+
+// A lone pressed leg (protocol 17): proven nothing placed stops and checks the order and makes every leg not_placed
+// (a manual leg kept); found, the order stays outcome_unknown, the found leg open at its ticket's odds and the
+// never-pressed leg not_placed. Neither writes an order that is no longer outcome_unknown or already checked.
+func TestBotLedger_LateAlone(t *testing.T) {
+	s, _, _ := newTestService(t)
+	u, _ := mustUser(t, s, "u@example.com", RoleUser)
+	ins := func(id string) {
+		t.Helper()
+		if err := s.InsertBotOrder(BotOrderRow{ID: id, UserID: u.UserID, ArbKey: "k" + id, State: "outcome_unknown", InfoJSON: `{}`, Stake: 600,
+			LegsJSON: `[{"bookmaker":"fortuna","placed":true},{"bookmaker":"tipsport","placed":false}]`, CreatedAt: 1, OddsDrop: "strict"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InsertBotLedgerLegs([]BotLedgerLeg{ledgerLeg(u.UserID, id, 0)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	byLeg := func(id string) map[int]BotLedgerLeg {
+		legs, _ := s.BotLedgerLegs(u.UserID)
+		out := map[int]BotLedgerLeg{}
+		for _, l := range legs {
+			if l.OrderID == id {
+				out[l.Leg] = l
+			}
+		}
+		return out
+	}
+
+	ins("nothing")
+	if _, err := s.SetBotLedgerResult(u.UserID, "nothing", 0, "lost", nil, nil, "manual", 6000); err != nil {
+		t.Fatal(err)
+	}
+	none := []BotLedgerLeg{ledgerLeg(u.UserID, "nothing", 0), ledgerLeg(u.UserID, "nothing", 1)}
+	if ok, err := s.EndBotOrderNothingPlacedLate(u.UserID, "nothing", "Not placed late · x", `[]`, 7000, none); !ok || err != nil {
+		t.Fatalf("nothing placed: %v %v", ok, err)
+	}
+	row, _, _ := s.BotOrderByID(u.UserID, "nothing")
+	if row.State != "stopped" || row.CheckedAt != 7000 || row.Stake != 0 || row.Reason != "Not placed late · x" {
+		t.Fatalf("order: %+v", row)
+	}
+	if l := byLeg("nothing"); l[0].Result != "lost" || l[0].ResultSource != "manual" || l[1].Result != "not_placed" || l[1].ResultSource != "bot" ||
+		l[1].SettledAt == nil || *l[1].SettledAt != 7000 {
+		t.Fatalf("legs: %+v", l)
+	}
+	if ok, _ := s.EndBotOrderNothingPlacedLate(u.UserID, "nothing", "again", `[]`, 8000, none); ok {
+		t.Fatal("written twice")
+	}
+
+	ins("alone")
+	found := ledgerLeg(u.UserID, "alone", 0)
+	found.Odds, found.TicketID = 2.2, "T-9"
+	if ok, err := s.ConfirmBotOrderLateAlone(u.UserID, "alone", "Confirmed late · y", `[]`, 7000, []BotLedgerLeg{found},
+		[]BotLedgerLeg{ledgerLeg(u.UserID, "alone", 1)}); !ok || err != nil {
+		t.Fatalf("alone: %v %v", ok, err)
+	}
+	row, _, _ = s.BotOrderByID(u.UserID, "alone")
+	if row.State != "outcome_unknown" || row.CheckedAt != 0 || row.Stake != 600 || row.Reason != "Confirmed late · y" {
+		t.Fatalf("order: %+v", row)
+	}
+	if l := byLeg("alone"); l[0].Result != "open" || l[0].Odds != 2.2 || l[0].TicketID != "T-9" || l[1].Result != "not_placed" || l[1].ResultSource != "bot" {
+		t.Fatalf("legs: %+v", l)
+	}
+	if _, err := s.MarkBotOrderChecked(u.UserID, "alone", 7500); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.ConfirmBotOrderLateAlone(u.UserID, "alone", "z", `[]`, 8000, nil, nil); ok {
+		t.Fatal("a checked order written")
+	}
+}
