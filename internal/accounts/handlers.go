@@ -62,6 +62,7 @@ func (s *Service) Handler() http.Handler {
 	staff(PermDisable, "DELETE /api/admin/customers/{id}/codes/{codeId}", s.handleRevokeCustomerCode)
 	staff(PermCustomersView, "GET /api/admin/customers", s.handleListCustomers)
 	staff(PermNotes, "POST /api/admin/customers/{id}/notes", s.handleAddNote)
+	staff(PermCustomersView, "GET /api/admin/audit", s.handleAudit)
 	return CSRF(mux)
 }
 

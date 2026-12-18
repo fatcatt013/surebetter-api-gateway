@@ -2,9 +2,11 @@ package accounts
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestMaskIP(t *testing.T) {
@@ -44,5 +46,71 @@ func TestActorOf(t *testing.T) {
 	}
 	if a != (Actor{ID: id, Email: "admin@example.com", Role: StaffAdmin, IP: "185.62.40.xx"}) {
 		t.Fatalf("actor %+v", a)
+	}
+}
+func auditActions(rows []AuditRow) string {
+	var out []string
+	for _, r := range rows {
+		out = append(out, r.Action)
+	}
+	return fmt.Sprint(out)
+}
+
+func TestAudit_Query(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	_, cust := staffUser(t, s, "cust@example.com", "")
+	start := clk.now().UnixMilli()
+	for _, e := range []AuditEntry{
+		{ActorKind: ActorStaff, ActorID: 1, ActorEmail: "lucie@example.com", Action: "user.password_reset_sent", TargetKind: "user", TargetID: 7, TargetLabel: "petr@example.com"},
+		{ActorKind: ActorSystem, Action: "subscription.expired", TargetKind: "user", TargetID: 7, TargetLabel: "petr@example.com", Detail: "Free time ended"},
+		{ActorKind: ActorWebhook, Action: "payment.failed", TargetKind: "user", TargetID: 8, TargetLabel: "jana@example.com", Detail: "Card declined"},
+		{ActorKind: ActorStaff, ActorID: 1, ActorEmail: "lucie@example.com", Action: "plan.updated", TargetKind: "plan", TargetID: 3, TargetLabel: "Pro"},
+		{ActorKind: ActorStaff, ActorID: 1, ActorEmail: "lucie@example.com", Action: "settings.updated", TargetKind: "settings", TargetLabel: "Grace period"},
+	} {
+		clk.advance(time.Minute)
+		if err := s.writeAudit(s.db, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		f    AuditQuery
+		want string
+	}{
+		{AuditQuery{}, "[settings.updated plan.updated payment.failed subscription.expired user.password_reset_sent]"},
+		{AuditQuery{Group: "accounts"}, "[user.password_reset_sent]"},
+		{AuditQuery{Group: "settings"}, "[settings.updated]"},
+		{AuditQuery{Actor: ActorSystem}, "[subscription.expired]"},
+		{AuditQuery{Target: 7}, "[subscription.expired user.password_reset_sent]"},
+		{AuditQuery{Q: "DECLINED"}, "[payment.failed]"},
+		{AuditQuery{From: start + 2*60_000, To: start + 4*60_000}, "[payment.failed subscription.expired]"},
+		{AuditQuery{Limit: 2}, "[settings.updated plan.updated]"},
+	} {
+		rows, err := s.QueryAudit(c.f)
+		if err != nil || auditActions(rows) != c.want {
+			t.Errorf("%+v: %s %v, want %s", c.f, auditActions(rows), err, c.want)
+		}
+	}
+	code, b := api.call(newClient(), "GET", "/api/admin/audit?limit=2", nil, support)
+	var page struct {
+		Rows       []AuditRow `json:"rows"`
+		NextBefore int64      `json:"next_before"`
+	}
+	if code != 200 || json.Unmarshal(b, &page) != nil || len(page.Rows) != 2 || page.NextBefore != page.Rows[1].ID {
+		t.Fatalf("page 1: %d %s", code, b)
+	}
+	code, b = api.call(newClient(), "GET", fmt.Sprintf("/api/admin/audit?limit=2&before=%d", page.NextBefore), nil, support)
+	if json.Unmarshal(b, &page); code != 200 || auditActions(page.Rows) != "[payment.failed subscription.expired]" {
+		t.Fatalf("page 2: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "GET", "/api/admin/audit?group=money", nil, support); code != 400 || obj(t, b)["field"] != "group" {
+		t.Fatalf("bad group: %d %s", code, b)
+	}
+	if code, b := api.call(newClient(), "GET", "/api/admin/audit?from=yesterday", nil, support); code != 400 || obj(t, b)["error"] != "bad_query" {
+		t.Fatalf("bad from: %d %s", code, b)
+	}
+	if code, _ := api.call(newClient(), "GET", "/api/admin/audit", nil, cust); code != 403 {
+		t.Fatalf("customer: %d", code)
 	}
 }

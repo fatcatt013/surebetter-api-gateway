@@ -184,3 +184,35 @@ func (s *Service) handleAddNote(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, n)
 }
+
+// handleAudit is GET /api/admin/audit?actor=&group=&from=&to=&q=&target=&before=&limit= →
+// {"rows": [...], "next_before": id} (next_before 0 on the last page).
+func (s *Service) handleAudit(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := AuditQuery{Actor: q.Get("actor"), Group: q.Get("group"), Q: q.Get("q")}
+	var limit int64
+	for _, p := range []struct {
+		name string
+		dst  *int64
+	}{{"from", &f.From}, {"to", &f.To}, {"target", &f.Target}, {"before", &f.Before}, {"limit", &limit}} {
+		v, ok := queryInt(w, r, p.name)
+		if !ok {
+			return
+		}
+		*p.dst = v
+	}
+	f.Limit = int(limit)
+	if f.Limit < 1 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	rows, err := s.QueryAudit(f)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	var next int64
+	if len(rows) == f.Limit {
+		next = rows[len(rows)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "next_before": next})
+}

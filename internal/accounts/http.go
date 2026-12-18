@@ -263,6 +263,20 @@ func pathInt(w http.ResponseWriter, r *http.Request, name string) (int64, bool) 
 	return id, true
 }
 
+// queryInt reads query value name as an integer (0 when absent); false (400 bad_query answered) when malformed.
+func queryInt(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_query")
+		return 0, false
+	}
+	return n, true
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
