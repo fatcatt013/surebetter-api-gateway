@@ -87,3 +87,44 @@ func TestCustomers_Notes(t *testing.T) {
 		t.Fatalf("note on staff by support: %d", code)
 	}
 }
+
+func TestCustomers_Detail(t *testing.T) {
+	s, _, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	a := testActor(t, s)
+	custID, _ := staffUser(t, s, "cust@example.com", "")
+	if _, err := s.CreateCode(custID, "Laptop", KindExtension); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ChangePlan(a, custID, planID(t, s, "live"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddNote(a, custID, "VIP"); err != nil {
+		t.Fatal(err)
+	}
+	code, b := api.call(newClient(), "GET", "/api/admin/customers/"+itoa(custID), nil, support)
+	var d CustomerDetail
+	if code != 200 || json.Unmarshal(b, &d) != nil {
+		t.Fatalf("detail: %d %s", code, b)
+	}
+	if d.Email != "cust@example.com" || d.Status != StateFree || d.Subscription == nil || d.Subscription.PlanName != "Live" {
+		t.Fatalf("head: %+v", d)
+	}
+	var kinds []string
+	for _, e := range d.Timeline {
+		kinds = append(kinds, e.Kind+":"+e.ActorEmail)
+	}
+	if fmt.Sprint(kinds) != "[plan_changed:admin@example.com created:]" {
+		t.Fatalf("timeline: %v", kinds)
+	}
+	if len(d.Sessions) != 1 || len(d.Codes) != 1 || d.Codes[0].Name != "Laptop" || d.BotAgents != 0 || len(d.Terms) != 0 {
+		t.Fatalf("sessions %d codes %+v agents %d terms %d", len(d.Sessions), d.Codes, d.BotAgents, len(d.Terms))
+	}
+	if len(d.Notes) != 1 || d.Notes[0].Body != "VIP" || auditActions(d.Activity) != "[note.added subscription.plan_changed]" {
+		t.Fatalf("notes %+v activity %s", d.Notes, auditActions(d.Activity))
+	}
+	if code, _ := api.call(newClient(), "GET", "/api/admin/customers/999", nil, support); code != 404 {
+		t.Fatalf("unknown: %d", code)
+	}
+}
