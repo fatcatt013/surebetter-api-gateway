@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"unicode/utf8"
 )
@@ -160,6 +161,166 @@ func (s *Service) notes(userID int64) ([]NoteView, error) {
 			return nil, err
 		}
 		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// CustomerDetail is the admin customer page: the list row plus subscription, timeline, sessions, codes, bot agents,
+// notes, recent audit rows about the customer and terms accepted.
+type CustomerDetail struct {
+	CustomerRow
+	Subscription *SubscriptionView `json:"subscription"`
+	Timeline     []TimelineEvent   `json:"timeline"`
+	Sessions     []CustomerSession `json:"sessions"`
+	Codes        []CustomerCode    `json:"codes"`
+	BotAgents    int               `json:"bot_agents"`
+	Notes        []NoteView        `json:"notes"`
+	Activity     []AuditRow        `json:"activity"`
+	Terms        []TermsAcceptance `json:"terms"`
+}
+
+// TimelineEvent is one subscription_events row, newest first.
+type TimelineEvent struct {
+	ID         int64           `json:"id"`
+	At         int64           `json:"at"`
+	Kind       string          `json:"kind"`        // created, extended, plan_changed, ended, expired
+	ActorEmail string          `json:"actor_email"` // "" = the system or the customer
+	Detail     json.RawMessage `json:"detail"`
+}
+
+// CustomerSession is one browser session.
+type CustomerSession struct {
+	ID         int64 `json:"id"`
+	CreatedAt  int64 `json:"created_at"`
+	LastSeenAt int64 `json:"last_seen_at"`
+	ExpiresAt  int64 `json:"expires_at"`
+}
+
+// CustomerCode is one extension or bot code (never the code itself).
+type CustomerCode struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Hint       string `json:"hint"`
+	CreatedAt  int64  `json:"created_at"`
+	LastUsedAt *int64 `json:"last_used_at"`
+	RevokedAt  *int64 `json:"revoked_at"`
+}
+
+// TermsAcceptance is one accepted terms version.
+type TermsAcceptance struct {
+	Kind       string `json:"kind"`
+	Version    string `json:"version"`
+	AcceptedAt int64  `json:"accepted_at"`
+}
+
+// Customer is userID's admin page (ErrNotFound for an unknown or deleted user).
+func (s *Service) Customer(userID int64) (CustomerDetail, error) {
+	var d CustomerDetail
+	rows, err := s.customers(` AND u.id = ?`, userID)
+	if err != nil {
+		return d, err
+	}
+	if len(rows) == 0 {
+		return d, ErrNotFound
+	}
+	d.CustomerRow = rows[0]
+	if d.Subscription, err = s.Subscription(userID); err != nil {
+		return d, err
+	}
+	if d.Timeline, err = s.timeline(userID); err != nil {
+		return d, err
+	}
+	if d.Sessions, err = s.customerSessions(userID); err != nil {
+		return d, err
+	}
+	if d.Codes, err = s.customerCodes(userID); err != nil {
+		return d, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM bot_agents WHERE user_id = ?`, userID).Scan(&d.BotAgents); err != nil {
+		return d, err
+	}
+	if d.Notes, err = s.notes(userID); err != nil {
+		return d, err
+	}
+	if d.Activity, err = s.QueryAudit(AuditQuery{Target: userID, Limit: 50}); err != nil {
+		return d, err
+	}
+	d.Terms, err = s.termsAccepted(userID)
+	return d, err
+}
+
+func (s *Service) timeline(userID int64) ([]TimelineEvent, error) {
+	rows, err := s.db.Query(`SELECT e.id, e.at, e.kind, COALESCE(a.email, ''), e.detail_json FROM subscription_events e
+		LEFT JOIN users a ON a.id = e.actor_id WHERE e.user_id = ? ORDER BY e.at DESC, e.id DESC LIMIT 100`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TimelineEvent{}
+	for rows.Next() {
+		var e TimelineEvent
+		var detail string
+		if err := rows.Scan(&e.ID, &e.At, &e.Kind, &e.ActorEmail, &detail); err != nil {
+			return nil, err
+		}
+		e.Detail = json.RawMessage(detail)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) customerSessions(userID int64) ([]CustomerSession, error) {
+	rows, err := s.db.Query(`SELECT id, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CustomerSession{}
+	for rows.Next() {
+		var c CustomerSession
+		if err := rows.Scan(&c.ID, &c.CreatedAt, &c.LastSeenAt, &c.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) customerCodes(userID int64) ([]CustomerCode, error) {
+	rows, err := s.db.Query(`SELECT id, name, kind, hint, created_at, last_used_at, revoked_at FROM extension_codes
+		WHERE user_id = ? ORDER BY created_at DESC, id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CustomerCode{}
+	for rows.Next() {
+		var c CustomerCode
+		var used, revoked sql.NullInt64
+		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Hint, &c.CreatedAt, &used, &revoked); err != nil {
+			return nil, err
+		}
+		c.LastUsedAt, c.RevokedAt = nullable(used), nullable(revoked)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) termsAccepted(userID int64) ([]TermsAcceptance, error) {
+	rows, err := s.db.Query(`SELECT v.kind, v.version, a.accepted_at FROM terms_acceptances a
+		JOIN terms_versions v ON v.id = a.version_id WHERE a.user_id = ? ORDER BY a.accepted_at DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TermsAcceptance{}
+	for rows.Next() {
+		var t TermsAcceptance
+		if err := rows.Scan(&t.Kind, &t.Version, &t.AcceptedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
 	}
 	return out, rows.Err()
 }
