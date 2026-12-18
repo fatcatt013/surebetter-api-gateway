@@ -264,3 +264,79 @@ func TestBot_ResultsOpenAndPost(t *testing.T) {
 		}
 	}
 }
+
+// A ticket taken at higher odds than its leg's (a slip set to accept only higher odds; order 24eace84: 1.97 in the
+// ledger, 2.19 on the ticket): the item's optional odds settle the leg at them and replace the leg's; never lower, never
+// over maxResultOdds; without odds the leg's (stored) odds count.
+func TestBot_ResultsAtHigherOdds(t *testing.T) {
+	srv, svc, bots := newBotServer(t)
+	token := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	userID := userIDOf(t, svc, token)
+	clk := &botClock{t: time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC)}
+	code, _ := liveAgent(t, srv, svc, bots, token, clk)
+	id := postOrderOK(t, srv, token, totalsOrder("arb-h")).OrderID
+	clk.advance(30 * time.Second)
+	placed := `{"order_id":"` + id + `","event":"placed","legs":[{"bookmaker":"tipsport","stake":1000,"odds":2.08,"placed":true},` +
+		`{"bookmaker":"betano","stake":1040,"odds":0,"placed":true}]}`
+	if s, b := postEvent(t, srv, code, placed); s != 204 {
+		t.Fatalf("placed: %d %s", s, b)
+	}
+	settledAt := clk.now().UnixMilli()
+	post := func(result string, payout float64, extra string) string {
+		t.Helper()
+		body := `{"results":[{"orderId":"` + id + `","leg":0,"windowId":"tipsport-1","result":"` + result + `","payout":` +
+			strconv.FormatFloat(payout, 'f', -1, 64) + `,"settledAt":` + strconv.FormatInt(settledAt, 10) + extra + `}]}`
+		s, raw := request(t, srv, "POST", "/api/me/bot/results", "", body, bearer(code))
+		var out struct{ Results []resultStatus }
+		json.Unmarshal([]byte(raw), &out)
+		if s != 200 || len(out.Results) != 1 {
+			t.Fatalf("post: %d %s", s, raw)
+		}
+		return out.Results[0].Status
+	}
+	for _, bad := range []struct {
+		result string
+		payout float64
+		odds   string
+	}{
+		{"won", 2070, `,"odds":2.07`},    // lower than the leg's 2.08
+		{"won", 2190, ``},                // the payout at 2.19 without its odds
+		{"won", 2080, `,"odds":2.19`},    // the payout at the leg's odds, not at the ticket's
+		{"won", 1001000, `,"odds":1001`}, // over maxResultOdds
+	} {
+		if st := post(bad.result, bad.payout, bad.odds); st != "bad_result" {
+			t.Errorf("%s %v %s: %s", bad.result, bad.payout, bad.odds, st)
+		}
+	}
+	if l := ledgerOf(t, svc, userID)[0]; l.Result != "open" || l.Odds != 2.08 {
+		t.Fatalf("refused items changed the leg: %+v", l)
+	}
+	// Equal odds sent: as without them.
+	if st := post("lost", 0, `,"odds":2.08`); st != "ok" {
+		t.Fatalf("equal odds: %s", st)
+	}
+	if l := ledgerOf(t, svc, userID)[0]; l.Result != "lost" || l.Odds != 2.08 {
+		t.Fatalf("equal odds stored: %+v", l)
+	}
+	// The ticket at 2.19 won: stored with its odds and payout (within the 1 Kč slack at 2.19).
+	if st := post("won", 2190, `,"odds":2.19`); st != "ok" {
+		t.Fatalf("higher odds: %s", st)
+	}
+	if l := ledgerOf(t, svc, userID)[0]; l.Result != "won" || *l.Payout != 2190 || l.Odds != 2.19 || l.ResultSource != "bot" {
+		t.Fatalf("stored: %+v", l)
+	}
+	// Posted again, with or without the odds: same (the leg's odds are now 2.19); lower than them now: refused.
+	if st := post("won", 2190, `,"odds":2.19`); st != "same" {
+		t.Fatalf("again: %s", st)
+	}
+	if st := post("won", 2190, ``); st != "same" {
+		t.Fatalf("again without odds: %s", st)
+	}
+	if st := post("won", 2080, `,"odds":2.08`); st != "bad_result" {
+		t.Fatalf("back to lower odds: %s", st)
+	}
+	// A cashout is capped by the win at the ticket's odds.
+	if st := post("cashed_out", 2150, `,"odds":2.19`); st != "ok" {
+		t.Fatalf("cashout under the win at 2.19: %s", st)
+	}
+}

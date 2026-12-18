@@ -98,6 +98,10 @@ type resultItem struct {
 	Payout    *float64 `json:"payout"`
 	SettledAt *int64   `json:"settledAt"`
 	TicketID  string   `json:"ticketId"`
+	// Odds are the ticket's when the site took higher odds than the leg's (a slip set to accept only higher odds; order
+	// 24eace84: 1.97 in the ledger, 2.19 on the ticket). Optional (absent = the leg's): at least the leg's odds, at most
+	// maxResultOdds; the payout is checked against them and they replace the leg's.
+	Odds *float64 `json:"odds"`
 }
 
 // resultsIn is the POST /api/me/bot/results body.
@@ -111,6 +115,9 @@ const resultsMax = 50
 // payoutSlack is how far a reported payout of a won, lost, void or half result may be from the computed one (Kč): the
 // sites round.
 const payoutSlack = 1.0
+
+// maxResultOdds is the highest ticket odds a result may report.
+const maxResultOdds = 1000.0
 
 // botResults are the results an agent may report (never open or not_placed).
 var botResults = map[string]bool{"won": true, "lost": true, "void": true, "half_won": true, "half_lost": true, "cashed_out": true}
@@ -131,25 +138,43 @@ type resultStatus struct {
 	Status  string `json:"status"`
 }
 
-// validResult checks an item against its stored leg l at now: a known result, a finite payout 0–maxKc within
-// payoutSlack of the computed one (cashed_out: at most the win), half results on a voidable leg only, settledAt in
-// (0, now + 5 min].
-func validResult(in resultItem, l accounts.BotLedgerLeg, now int64) bool {
+// resultOdds is the odds an item settles its stored leg l at: the leg's, or the item's own odds (2 decimals) when they
+// are finite, at least the leg's to the cent (never lower: the sites only take a higher price than the bot's) and at
+// most maxResultOdds. false: the item's odds break that.
+func resultOdds(in resultItem, l accounts.BotLedgerLeg) (float64, bool) {
+	if in.Odds == nil {
+		return l.Odds, true
+	}
+	o := *in.Odds
+	if math.IsNaN(o) || math.IsInf(o, 0) || o > maxResultOdds || cents(o) < cents(l.Odds) {
+		return 0, false
+	}
+	return round(o, 2), true
+}
+
+// validResult checks an item against its stored leg l at now and says the odds it settles at (resultOdds): a known
+// result, a finite payout 0–maxKc within payoutSlack of the computed one at those odds (cashed_out: at most the win),
+// half results on a voidable leg only, settledAt in (0, now + 5 min].
+func validResult(in resultItem, l accounts.BotLedgerLeg, now int64) (float64, bool) {
 	if !botResults[in.Result] || in.Payout == nil || in.SettledAt == nil {
-		return false
+		return 0, false
+	}
+	odds, ok := resultOdds(in, l)
+	if !ok {
+		return 0, false
 	}
 	p := *in.Payout
 	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > maxKc || *in.SettledAt <= 0 || *in.SettledAt > now+settleAheadMs {
-		return false
+		return 0, false
 	}
 	if (in.Result == "half_won" || in.Result == "half_lost") && !l.Voidable {
-		return false
+		return 0, false
 	}
 	if in.Result == "cashed_out" {
-		return p <= l.Stake*l.Odds+payoutSlack // a cashout never pays more than the win
+		return odds, p <= l.Stake*odds+payoutSlack // a cashout never pays more than the win
 	}
-	want := legPayout(in.Result, l.Stake, l.Odds, nil)
-	return want != nil && math.Abs(p-*want) <= payoutSlack+1e-9
+	want := legPayout(in.Result, l.Stake, odds, nil)
+	return odds, want != nil && math.Abs(p-*want) <= payoutSlack+1e-9
 }
 
 // applyResult stores one item for userID's agent codeID at now and says how it went. b.dbMu must be held.
@@ -167,7 +192,8 @@ func (b *botHub) applyResult(userID, codeID int64, in resultItem, now int64) (st
 	if l.ResultSource == "manual" && l.Result != "open" {
 		return resultManual, nil
 	}
-	if !validResult(in, l, now) {
+	odds, valid := validResult(in, l, now)
+	if !valid {
 		return resultBad, nil
 	}
 	// A ticket id is one leg's: another than the leg's own, or one another leg of the user holds, is refused.
@@ -185,10 +211,10 @@ func (b *botHub) applyResult(userID, codeID int64, in resultItem, now int64) (st
 		}
 	}
 	payout := round(*in.Payout, 2)
-	if l.ResultSource == "bot" && l.Result == in.Result && l.Payout != nil && cents(*l.Payout) == cents(payout) {
+	if l.ResultSource == "bot" && l.Result == in.Result && l.Payout != nil && cents(*l.Payout) == cents(payout) && cents(odds) == cents(l.Odds) {
 		return resultSame, nil
 	}
-	ok, err := b.acc.SetBotLedgerResultByBot(userID, in.OrderID, in.Leg, in.Result, payout, *in.SettledAt, ticket, now)
+	ok, err := b.acc.SetBotLedgerResultByBot(userID, in.OrderID, in.Leg, in.Result, payout, odds, *in.SettledAt, ticket, now)
 	if err != nil {
 		return "", err
 	}
