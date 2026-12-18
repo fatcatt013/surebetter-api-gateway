@@ -120,6 +120,9 @@ type PatchOp struct {
 	Op    string      `json:"op"` // "replace" | "add" | "remove"
 	Path  string      `json:"path"`
 	Value interface{} `json:"value,omitempty"`
+	// cls is the op's feed class (feedPrematch or feedLive; 0 = every socket) and drop the class its item just left (a
+	// replace whose item changed class: those sockets get a remove instead; opsFor). Never marshalled.
+	cls, drop uint8
 }
 
 // ── ArbOpportunity (mirrors Rust struct from arb-engine) ─────────────────────
@@ -340,6 +343,18 @@ type hubEntry[T any] struct {
 // arbEntry wraps ArbOpportunity with a lastSeen timestamp for eviction tracking.
 type arbEntry = hubEntry[ArbOpportunity]
 
+// classSnapshot is a cached snapshot of one feed class.
+type classSnapshot struct {
+	data []byte
+	at   int64
+}
+
+// dropSnapshotsLocked forgets every cached snapshot. stateMu must be held for writing.
+func (h *StateHub[T]) dropSnapshotsLocked() {
+	h.snapshotCache = nil
+	h.classSnap = [2]classSnapshot{}
+}
+
 // StateHub holds the client set, item state and snapshot cache of one channel.
 type StateHub[T any] struct {
 	spec hubSpec[T]
@@ -349,8 +364,9 @@ type StateHub[T any] struct {
 	state   map[string]hubEntry[T] // current state
 	stateMu sync.RWMutex
 
-	snapshotCache    []byte
+	snapshotCache    []byte // every class (feedAll)
 	snapshotCachedAt int64
+	classSnap        [2]classSnapshot // feedPrematch, feedLive (SnapshotFor)
 
 	cfg       Config
 	connCount atomic.Int64
@@ -442,40 +458,45 @@ func (h *StateHub[T]) Has(key string) bool {
 	return ok
 }
 
-// ApplyOpportunity stores opp under its composite key and returns the patch op to broadcast.
+// ApplyOpportunity stores opp under its composite key and returns the patch op to broadcast, tagged with opp's feed
+// class (and, when the stored item had the other class, that class as drop).
 func (h *StateHub[T]) ApplyOpportunity(opp T) PatchOp {
 	key := h.spec.key(opp)
+	cls := classOf(h.spec.isLive(opp))
+	var drop uint8
 	h.stateMu.Lock()
+	if old, ok := h.state[key]; ok {
+		if oc := classOf(h.spec.isLive(old.opp)); oc != cls {
+			drop = oc
+		}
+	}
 	h.state[key] = hubEntry[T]{opp: opp, lastSeen: time.Now()}
-	h.snapshotCache = nil
+	h.dropSnapshotsLocked()
 	h.stateMu.Unlock()
 	h.onChange(key, opp, false, false)
-	return PatchOp{
-		Op:    "replace",
-		Path:  h.spec.prefix + key,
-		Value: opp,
-	}
+	return PatchOp{Op: "replace", Path: h.spec.prefix + key, Value: opp, cls: cls, drop: drop}
 }
 
 // RemoveOpportunity deletes opp's key from state (if present) and returns the
 // "remove" PatchOp to broadcast. Driven by an explicit removal from the arb-engine
 // (opp.Removed=true) so a vanished/no-longer-valid arb disappears immediately rather
 // than after the eviction TTL. Returns ok=false (and a zero PatchOp) if the key was
-// not in state, so the bridge can skip broadcasting a no-op remove.
+// not in state, so the bridge can skip broadcasting a no-op remove. The op's class is the stored item's (a removal
+// message may carry no sport).
 func (h *StateHub[T]) RemoveOpportunity(opp T) (PatchOp, bool) {
 	key := h.spec.key(opp)
 	h.stateMu.Lock()
-	_, present := h.state[key]
+	old, present := h.state[key]
 	if present {
 		delete(h.state, key)
-		h.snapshotCache = nil
+		h.dropSnapshotsLocked()
 	}
 	h.stateMu.Unlock()
 	if !present {
 		return PatchOp{}, false
 	}
 	h.onChange(key, opp, true, false)
-	return PatchOp{Op: "remove", Path: h.spec.prefix + key}, true
+	return PatchOp{Op: "remove", Path: h.spec.prefix + key, cls: classOf(h.spec.isLive(old.opp))}, true
 }
 
 // evictStale removes Hub state entries not updated within their TTL and returns
@@ -496,13 +517,13 @@ func (h *StateHub[T]) evictStale(prematchTTL, liveTTL time.Duration) []PatchOp {
 		}
 		if time.Since(entry.lastSeen) > ttl {
 			delete(h.state, key)
-			ops = append(ops, PatchOp{Op: "remove", Path: h.spec.prefix + key})
+			ops = append(ops, PatchOp{Op: "remove", Path: h.spec.prefix + key, cls: classOf(h.spec.isLive(entry.opp))})
 			evicted = append(evicted, entry)
 			evictedKeys = append(evictedKeys, key)
 		}
 	}
 	if len(ops) > 0 {
-		h.snapshotCache = nil
+		h.dropSnapshotsLocked()
 	}
 	h.stateMu.Unlock()
 	for i, e := range evicted {
@@ -511,21 +532,29 @@ func (h *StateHub[T]) evictStale(prematchTTL, liveTTL time.Duration) []PatchOp {
 	return ops
 }
 
-// BroadcastPatch sends a JSON Patch delta to all connected clients
+// BroadcastPatch sends a JSON Patch delta to all connected clients: one payload per feed class combination present
+// (opsFor), marshalled once each; a client whose classes get no op gets nothing.
 func (h *StateHub[T]) BroadcastPatch(ops []PatchOp) {
 	if len(ops) == 0 {
 		return
 	}
-	msg := WSMessage{Type: "patch", Ops: ops}
-	payload, err := json.Marshal(msg)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to marshal patch")
-		return
-	}
-
+	var payloads [feedAll + 1][]byte
+	var built [feedAll + 1]bool
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for client := range h.clients {
+		f := client.feed
+		if f == 0 || f > feedAll {
+			f = feedAll
+		}
+		if !built[f] {
+			built[f] = true
+			payloads[f] = patchPayload(opsFor(ops, f))
+		}
+		payload := payloads[f]
+		if payload == nil {
+			continue
+		}
 		select {
 		case client.send <- payload:
 			h.msgSent.Add(1)
@@ -555,16 +584,42 @@ func (h *StateHub[T]) Snapshot() []byte {
 	return data
 }
 
+// SnapshotFor is the snapshot of feed f: every item for feedAll (Snapshot), else the items of that one class, cached
+// per class for SnapshotCacheMs like Snapshot.
+func (h *StateHub[T]) SnapshotFor(f uint8) []byte {
+	if f != feedPrematch && f != feedLive {
+		return h.Snapshot()
+	}
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	now := time.Now().UnixMilli()
+	c := &h.classSnap[f-1]
+	if c.data != nil && now-c.at < h.cfg.SnapshotCacheMs {
+		return c.data
+	}
+	plain := make(map[string]T)
+	for k, e := range h.state {
+		if classOf(h.spec.isLive(e.opp)) == f {
+			plain[k] = e.opp
+		}
+	}
+	data, _ := json.Marshal(plain)
+	c.data, c.at = data, now
+	return data
+}
+
 // ── Client — a single WebSocket connection ───────────────────────────────────
 type Client struct {
 	conn      *websocket.Conn
 	send      chan []byte
-	principal accounts.Principal // zero when AUTH_REQUIRED is off and nobody signed in
-	cid       string             // client id from ?cid=; a state write skips the socket that made it
-	notify    bool               // receives {"type":"state"} messages (the /ws feed only)
-	bot       bool               // the user's bot socket (/ws?bot=1): gets orders, never bot/botEvent messages
-	secure    bool               // the upgrade request was secure (secureRequest): a bot socket that is not gets no login
-	ip        string             // the upgrade request's client IP (nginx's X-Real-IP): one of an agent's IPs for the IP check
+	principal accounts.Principal    // zero when AUTH_REQUIRED is off and nobody signed in
+	cid       string                // client id from ?cid=; a state write skips the socket that made it
+	notify    bool                  // receives {"type":"state"} messages (the /ws feed only)
+	bot       bool                  // the user's bot socket (/ws?bot=1): gets orders, never bot/botEvent messages
+	secure    bool                  // the upgrade request was secure (secureRequest): a bot socket that is not gets no login
+	ip        string                // the upgrade request's client IP (nginx's X-Real-IP): one of an agent's IPs for the IP check
+	feed      uint8                 // the feed classes it receives (feedPrematch, feedLive, feedAll); 0 = no feed (feed-off and bot sockets)
+	need      accounts.Entitlements // what it needs to stay open (needOf); connRegistry.AccessChanged closes it without
 }
 
 func (c *Client) writePump(ctx context.Context) {
