@@ -629,6 +629,7 @@ type Client struct {
 	secure    bool                  // the upgrade request was secure (secureRequest): a bot socket that is not gets no login
 	ip        string                // the upgrade request's client IP (nginx's X-Real-IP): one of an agent's IPs for the IP check
 	feed      uint8                 // the feed classes it receives (feedPrematch, feedLive, feedAll); always set explicitly at registration; 0 = no feed (nothing is broadcast to it, SnapshotFor gives {})
+	ent       accounts.Entitlements // the account's entitlements as last read (connRegistry.mu guards it; add takes the principal's, recheck and AccessChanged refresh it): sendUser's bots filter
 	need      accounts.Entitlements // what it needs to stay open (needOf); connRegistry.AccessChanged closes it without
 }
 

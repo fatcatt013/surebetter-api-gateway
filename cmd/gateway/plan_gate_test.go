@@ -329,8 +329,7 @@ func TestPlan_LosingBotsPausesAnAgentThatIsNotConnected(t *testing.T) {
 		t.Fatalf("stored settings: %+v %v", stored, err)
 	}
 
-	app := appSocket(t, srv, tok)
-	bot := startBot(t, srv, code, app)
+	bot := agentUpQuiet(t, srv, code, tipBetIdle) // the app hears nothing of it: no bots
 	expectNoMessage(t, bot, "the agent's first status while plan-paused")
 }
 
@@ -617,13 +616,10 @@ func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
 	quiet := func(what string) {
 		t.Helper()
 		expectNoMessage(t, bot, what)
-		expectBot(t, app, "on agent disconnect")
 	}
 
 	setPlan(t, db, uid, "arbsonly") // bots lost
 	reg.AccessChanged(uid)
-	expectEvent(t, app, waiting.OrderID, "stopped", "Paused")
-	expectBot(t, app, "on the plan pause")
 	quiet("the agent at a plan-end pause")
 	bots.mu.Lock() // GET /api/me/bot needs bots: read the hub
 	st, id, nRunning := bots.settingsLocked(uid), bots.pauseIDs[uid], len(bots.ordersLocked(uid, orderRunning))
@@ -636,21 +632,19 @@ func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
 	}
 
 	// A reconnecting agent (the same process, its order still running) gets no pause on its first status.
-	bot = startAgentWith(t, srv, code, withBoot, app)
+	bot = agentUpQuiet(t, srv, code, withBoot)
 	quiet("a reconnecting agent while plan-paused")
 	// The running order finishes and reports.
 	if s, b := postEvent(t, srv, code, `{"order_id":"`+running.OrderID+`","event":"stopped","reason":"odds dropped"}`); s != 204 {
 		t.Fatalf("final event while plan-paused: %d %s", s, b)
 	}
-	expectEvent(t, app, running.OrderID, "stopped", "odds dropped")
-	expectBot(t, app, "after the final event")
 
 	// As after a gateway restart: the settings and pause ids are read again from the database.
 	bots.mu.Lock()
 	delete(bots.settings, uid)
 	delete(bots.pauseIDs, uid)
 	bots.mu.Unlock()
-	bot = startAgentWith(t, srv, code, withBoot, app)
+	bot = agentUpQuiet(t, srv, code, withBoot)
 	quiet("a reconnecting agent while plan-paused, after a restart")
 
 	// The plan includes bots again, the user is still paused: app orders are refused.
@@ -660,7 +654,7 @@ func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
 		t.Fatalf("order while plan-paused: %d %s", s, b)
 	}
 	// A manual pause over the plan-end pause is today's pause: sent, and re-sent with the same id.
-	bot = startAgentWith(t, srv, code, withBoot, app)
+	bot = agentUpQuiet(t, srv, code, withBoot)
 	if s, b := putSettings(t, srv, tok, `{"paused":true}`); s != 200 || !strings.Contains(b, `"pausedReason":"Paused"`) {
 		t.Fatalf("manual pause while plan-paused: %d %s", s, b)
 	}
@@ -680,4 +674,67 @@ func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
 	if m := readJSON(t, bot); m["type"] != "pause" || m["id"] != id {
 		t.Fatalf("re-sent pause %v, want id %s", m, id)
 	}
+}
+
+// The bot relays ({"type":"bot"}, botEvent, alert) reach only the user's app sockets whose account has bots (owner
+// 2026-12-18: no bots, nothing bot-related).
+func TestPlan_BotRelaysNeedBots(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	proTok := newUser(t, svc, "pro@example.com", accounts.RoleUser)
+	noTok := newUser(t, svc, "no@example.com", accounts.RoleUser)
+	setPlan(t, db, userIDOf(t, svc, noTok), "prematch")
+	pro, _, err := dial(t, srv, "/ws?feed=0", cookie(proTok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pro.CloseNow()
+	no, _, err := dial(t, srv, "/ws?feed=0", cookie(noTok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer no.CloseNow()
+	for _, p := range []string{`{"type":"botEvent","order_id":"o","event":"sent"}`, `{"type":"alert","alert":{"id":1}}`} {
+		reg.sendUser(userIDOf(t, svc, proTok), []byte(p))
+		reg.sendUser(userIDOf(t, svc, noTok), []byte(p))
+		if m := readMsg(t, pro); m.Type == "" {
+			t.Fatalf("pro got %+v", m)
+		}
+	}
+	bots.changed(userIDOf(t, svc, proTok))
+	bots.changed(userIDOf(t, svc, noTok))
+	if m := readMsg(t, pro); m.Type != "bot" {
+		t.Fatalf("pro got %+v", m)
+	}
+	expectNoMessage(t, no, "a socket without bots")
+}
+
+// A socket's entitlements follow the plan: bots lost stops the relays, bots granted again resumes them.
+func TestPlan_BotRelaysFollowAPlanChange(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	conn, _, err := dial(t, srv, "/ws?feed=0", cookie(tok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	setPlan(t, db, uid, "prematch")
+	reg.AccessChanged(uid)
+	bots.changed(uid)
+	setPlan(t, db, uid, "pro")
+	reg.AccessChanged(uid)
+	bots.changed(uid)
+	if m := readMsg(t, conn); m.Type != "bot" { // only the second one
+		t.Fatalf("got %+v", m)
+	}
+	expectNoMessage(t, conn, "a second relay")
+}
+
+// agentUpQuiet connects code's agent and posts its status without reading the app: for a user whose plan has no bots
+// the app's sockets are told nothing. It waits until the status is taken (the socket attached).
+func agentUpQuiet(t *testing.T, srv *httptest.Server, code, status string) *websocket.Conn {
+	t.Helper()
+	bot := dialBot(t, srv, code)
+	waitFor(t, func() bool { s, _ := postStatus(t, srv, code, status); return s == 204 }, "the bot socket attached")
+	return bot
 }

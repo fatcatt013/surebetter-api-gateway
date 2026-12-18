@@ -15,7 +15,7 @@ import (
 // appChan adds a channel client for the rig's user (like an app socket) and returns a function that drains it: the
 // message types, and the alerts among them.
 func (r *loginRig) appChan() func() ([]string, []botAlert) {
-	c := &Client{principal: accounts.Principal{UserID: r.uid}, send: make(chan []byte, 512), notify: true}
+	c := &Client{principal: accounts.Principal{UserID: r.uid, Ent: accounts.EntBots}, send: make(chan []byte, 512), notify: true}
 	r.bots.reg.add(c)
 	return func() ([]string, []botAlert) {
 		var types []string
