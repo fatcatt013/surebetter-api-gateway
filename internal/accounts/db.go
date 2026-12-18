@@ -493,6 +493,116 @@ var migrations = []string{
 	WHERE json_valid(rules_on) AND json_type(rules_on) = 'array' AND json_array_length(rules_on) < 20
 		AND EXISTS (SELECT 1 FROM json_each(bot_settings.rules_on) WHERE value IN ('totals-over-first', 'btts-yes-first'))
 		AND NOT EXISTS (SELECT 1 FROM json_each(bot_settings.rules_on) WHERE value = 'late-likely-first');`,
+	// 27: self sign-up and subscriptions, Phase 1 (spec 2026-12-18-signup-subscriptions-admin-design.md, "Data"). Users
+	// gain a staff role (owner/admin/support; users.role and its CHECK stay as they are for today's app), email
+	// verification and soft delete. Plans with their prices (whole Kč per period) and entitlement keys; at most one plan
+	// is "most popular". Subscriptions: one current row per user (ended_at NULL), state as stored (the effective state is
+	// computed: entitlements.go), period/price NULL for Free, current_period_end = paid period end, trial end or the end
+	// of free time (NULL = without end), cancel_at = when a cancelled subscription's access ends. subscription_events is
+	// the timeline. audit_log is insert-only (triggers). Terms versions and acceptances, key/value settings (JSON values)
+	// and staff notes per customer.
+	`ALTER TABLE users ADD COLUMN staff_role TEXT CHECK (staff_role IN ('owner', 'admin', 'support'));
+	ALTER TABLE users ADD COLUMN email_verified_at INTEGER;
+	ALTER TABLE users ADD COLUMN deleted_at INTEGER;
+	CREATE TABLE plans (
+		id           INTEGER PRIMARY KEY,
+		slug         TEXT    NOT NULL UNIQUE,
+		name         TEXT    NOT NULL,
+		visibility   TEXT    NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'hidden', 'invite_only')),
+		sort_order   INTEGER NOT NULL DEFAULT 0,
+		most_popular INTEGER NOT NULL DEFAULT 0 CHECK (most_popular IN (0, 1)),
+		trial_days   INTEGER NOT NULL DEFAULT 0 CHECK (trial_days = 0 OR trial_days >= 8),
+		trial_price  INTEGER NOT NULL DEFAULT 0 CHECK (trial_price >= 0),
+		archived_at  INTEGER,
+		created_at   INTEGER NOT NULL,
+		updated_at   INTEGER NOT NULL
+	);
+	CREATE UNIQUE INDEX plans_most_popular ON plans (most_popular) WHERE most_popular = 1;
+	CREATE TABLE plan_prices (
+		plan_id          INTEGER NOT NULL REFERENCES plans (id),
+		period           TEXT    NOT NULL CHECK (period IN ('monthly', 'quarterly')),
+		amount           INTEGER NOT NULL CHECK (amount > 0),
+		provider_item_id TEXT    NOT NULL DEFAULT '',
+		PRIMARY KEY (plan_id, period)
+	);
+	CREATE TABLE plan_entitlements (
+		plan_id INTEGER NOT NULL REFERENCES plans (id),
+		key     TEXT    NOT NULL CHECK (key IN ('arbs_prematch', 'arbs_live', 'value_bets', 'extension', 'telegram_alerts', 'bots', 'statistics')),
+		PRIMARY KEY (plan_id, key)
+	);
+	CREATE TABLE subscriptions (
+		id                 INTEGER PRIMARY KEY,
+		user_id            INTEGER NOT NULL REFERENCES users (id),
+		plan_id            INTEGER NOT NULL REFERENCES plans (id),
+		period             TEXT    CHECK (period IN ('monthly', 'quarterly')),
+		price              INTEGER,
+		state              TEXT    NOT NULL CHECK (state IN ('trialing', 'active', 'past_due', 'free', 'expired', 'cancelled')),
+		source             TEXT    NOT NULL CHECK (source IN ('self', 'invite', 'admin_grant')),
+		started_at         INTEGER NOT NULL,
+		current_period_end INTEGER,
+		cancel_at          INTEGER,
+		trial_end          INTEGER,
+		ended_at           INTEGER,
+		provider_ref       TEXT    NOT NULL DEFAULT '',
+		updated_at         INTEGER NOT NULL
+	);
+	CREATE UNIQUE INDEX subscriptions_current ON subscriptions (user_id) WHERE ended_at IS NULL;
+	CREATE INDEX subscriptions_user ON subscriptions (user_id, id);
+	CREATE TABLE subscription_events (
+		id              INTEGER PRIMARY KEY,
+		subscription_id INTEGER NOT NULL REFERENCES subscriptions (id),
+		user_id         INTEGER NOT NULL REFERENCES users (id),
+		at              INTEGER NOT NULL,
+		kind            TEXT    NOT NULL,
+		actor_id        INTEGER,
+		detail_json     TEXT    NOT NULL DEFAULT '{}'
+	);
+	CREATE INDEX subscription_events_user ON subscription_events (user_id, at);
+	CREATE TABLE audit_log (
+		id           INTEGER PRIMARY KEY,
+		at           INTEGER NOT NULL,
+		actor_kind   TEXT    NOT NULL CHECK (actor_kind IN ('staff', 'system', 'webhook')),
+		actor_id     INTEGER,
+		actor_email  TEXT    NOT NULL DEFAULT '',
+		action       TEXT    NOT NULL,
+		target_kind  TEXT    NOT NULL DEFAULT '',
+		target_id    INTEGER,
+		target_label TEXT    NOT NULL DEFAULT '',
+		detail       TEXT    NOT NULL DEFAULT '',
+		ip           TEXT    NOT NULL DEFAULT ''
+	);
+	CREATE INDEX audit_log_at ON audit_log (at);
+	CREATE INDEX audit_log_target ON audit_log (target_kind, target_id, at);
+	CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is insert-only'); END;
+	CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is insert-only'); END;
+	CREATE TABLE terms_versions (
+		id           INTEGER PRIMARY KEY,
+		kind         TEXT    NOT NULL CHECK (kind IN ('terms', 'privacy', 'withdrawal')),
+		version      TEXT    NOT NULL,
+		url          TEXT    NOT NULL DEFAULT '',
+		published_at INTEGER NOT NULL,
+		UNIQUE (kind, version)
+	);
+	CREATE TABLE terms_acceptances (
+		user_id     INTEGER NOT NULL REFERENCES users (id),
+		version_id  INTEGER NOT NULL REFERENCES terms_versions (id),
+		accepted_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id, version_id)
+	);
+	CREATE TABLE settings (
+		key        TEXT    PRIMARY KEY,
+		value      TEXT    NOT NULL,
+		updated_at INTEGER NOT NULL,
+		updated_by INTEGER
+	);
+	CREATE TABLE customer_notes (
+		id         INTEGER PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users (id),
+		author_id  INTEGER NOT NULL REFERENCES users (id),
+		body       TEXT    NOT NULL,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX customer_notes_user ON customer_notes (user_id, created_at);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
