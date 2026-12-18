@@ -12,3 +12,33 @@ func (s *Service) handleListPlans(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, list)
 }
+
+func (s *Service) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
+	var in PlanInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	p, err := s.CreatePlan(ActorOf(r), in)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Service) handleUpdatePlan(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in PlanInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	p, err := s.UpdatePlan(ActorOf(r), id, in)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
