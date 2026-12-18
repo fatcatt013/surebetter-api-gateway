@@ -44,7 +44,7 @@ func newAlertRig(t *testing.T) *alertRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &Client{principal: accounts.Principal{UserID: uid}, send: make(chan []byte, 256), notify: true}
+	app := &Client{principal: accounts.Principal{UserID: uid, Ent: accounts.EntBots}, send: make(chan []byte, 256), notify: true}
 	reg.add(app)
 	return &alertRig{t: t, b: b, svc: svc, clk: clk, uid: uid, code: code, app: app, out: out, db: db}
 }

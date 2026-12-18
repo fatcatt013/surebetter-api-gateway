@@ -132,9 +132,14 @@ func TestTelegramAlerts_NeedTheTelegramEntitlement(t *testing.T) {
 	if jobs := out.take(); len(jobs) != 0 {
 		t.Fatalf("sent without a plan: %+v", jobs)
 	}
-	setPlan(t, db, uid, "prematch")
+	setPlan(t, db, uid, "prematch") // Telegram alerts but no bots: bot alerts are not sent
+	tg.send(uid, a)
+	if jobs := out.take(); len(jobs) != 0 {
+		t.Fatalf("sent without bots: %+v", jobs)
+	}
+	setPlan(t, db, uid, "pro")
 	tg.send(uid, a)
 	if jobs := out.take(); len(jobs) != 1 {
-		t.Fatalf("prematch includes Telegram alerts: %+v", jobs)
+		t.Fatalf("pro has Telegram alerts and bots: %+v", jobs)
 	}
 }

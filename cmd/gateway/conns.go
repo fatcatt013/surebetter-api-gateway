@@ -40,6 +40,7 @@ func newConnRegistry() *connRegistry {
 
 func (r *connRegistry) add(c *Client) {
 	r.mu.Lock()
+	c.ent = c.principal.Ent
 	r.clients[c] = struct{}{}
 	r.mu.Unlock()
 }
@@ -108,7 +109,8 @@ func (r *connRegistry) NotifyState(userID int64, key string, exceptClient string
 }
 
 // sendUser sends payload to the user's /ws sockets except the bot socket (the app's tabs and the
-// extension). A full send buffer drops the message.
+// extension) whose account has bots (Client.ent, kept current by recheck and AccessChanged; no accounts read, callers may
+// hold the bot hub's lock). A full send buffer drops the message.
 func (r *connRegistry) sendUser(userID int64, payload []byte) {
 	if r == nil || userID == 0 {
 		return
@@ -116,7 +118,7 @@ func (r *connRegistry) sendUser(userID int64, payload []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for c := range r.clients {
-		if !c.notify || c.bot || c.principal.UserID != userID {
+		if !c.notify || c.bot || c.principal.UserID != userID || !c.ent.Has(accounts.EntBots) {
 			continue
 		}
 		select {
@@ -192,6 +194,7 @@ func (r *connRegistry) accessChanged(userID int64, try int) {
 		if c.principal.UserID != userID {
 			continue
 		}
+		c.ent = ent
 		if v, ok := accessVerdictOf(c, ent); ok {
 			hits = append(hits, hit{c, v})
 		}
@@ -219,5 +222,8 @@ func (r *connRegistry) recheck(c *Client) (accessVerdict, bool) {
 		log.Error().Err(err).Int64("user", c.principal.UserID).Msg("plan recheck: entitlements unreadable; socket left open")
 		return accessVerdict{}, false
 	}
+	r.mu.Lock()
+	c.ent = ent
+	r.mu.Unlock()
 	return accessVerdictOf(c, ent)
 }
