@@ -96,7 +96,18 @@ func TestCodes_FollowThePlan(t *testing.T) {
 		t.Fatalf("bot code without bots: %v %v", ok, err)
 	}
 	tk := s.IssueTicket(Principal{UserID: p.UserID, CodeID: ext.ID, CodeKind: KindExtension})
+	botPrincipal := Principal{UserID: p.UserID, CodeID: bot.ID, CodeKind: KindBot}
+	botTk := s.IssueTicket(botPrincipal)
 	setPlanForTest(t, s, p.UserID, "", nil)
+	if !s.StillValid(botPrincipal) {
+		t.Fatal("a bot code stopped being valid without a plan")
+	}
+	if got, ok := s.RedeemTicket(botTk); !ok || got.CodeID != bot.ID {
+		t.Fatalf("a bot ticket did not redeem without a plan: %v %v", got, ok)
+	}
+	if s.StillValid(Principal{UserID: p.UserID, CodeID: ext.ID, CodeKind: KindExtension}) {
+		t.Fatal("an extension code stayed valid without extension")
+	}
 	if _, ok, err := s.AuthenticateCode(ext.Code); ok || err != nil {
 		t.Fatalf("extension code without extension: %v %v", ok, err)
 	}
