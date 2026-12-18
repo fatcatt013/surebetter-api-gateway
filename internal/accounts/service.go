@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -126,6 +128,7 @@ func (s *Service) RedeemTicket(t string) (Principal, bool) {
 		return Principal{}, false
 	}
 	if err := s.fillAccess(&p); err != nil {
+		log.Error().Err(err).Msg("ticket access read failed")
 		return Principal{}, false
 	}
 	return p, true
