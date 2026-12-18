@@ -1,6 +1,9 @@
 package accounts
 
-import "net/http"
+import (
+	"net/http"
+	"strconv"
+)
 
 // The Phase 1b admin API (spec "Admin"). Routes and permissions: handlers.go.
 
@@ -156,14 +159,46 @@ func (s *Service) handleRevokeCustomerCode(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleListCustomers is GET /api/admin/customers?q=&status=&plan_id=&period=&limit=&offset= →
+// {"rows", "total", "counts", "truncated"}.
 func (s *Service) handleListCustomers(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	list, err := s.ListCustomers(q.Get("q"), q.Get("status"))
+	f := CustomerFilter{Q: q.Get("q"), Status: q.Get("status"), Period: q.Get("period")}
+	var planID, offset int64
+	for _, p := range []struct {
+		name string
+		dst  *int64
+	}{{"plan_id", &planID}, {"offset", &offset}} {
+		v, ok := queryInt(w, r, p.name)
+		if !ok {
+			return
+		}
+		*p.dst = v
+	}
+	limit, ok := queryLimit(w, r)
+	if !ok {
+		return
+	}
+	f.PlanID, f.Offset, f.Limit = planID, int(offset), limit
+	page, err := s.ListCustomers(f)
 	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, page)
+}
+
+// queryLimit reads ?limit= (0 when absent): 1 or more, anything below is 400 bad_query; the service clamps above 200.
+func queryLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	if !r.URL.Query().Has("limit") {
+		return 0, true
+	}
+	n, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || n < 1 {
+		writeErr(w, http.StatusBadRequest, "bad_query")
+		return 0, false
+	}
+	return n, true
 }
 
 func (s *Service) handleAddNote(w http.ResponseWriter, r *http.Request) {
@@ -186,33 +221,33 @@ func (s *Service) handleAddNote(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAudit is GET /api/admin/audit?actor=&group=&from=&to=&q=&target=&before=&limit= →
-// {"rows": [...], "next_before": id} (next_before 0 on the last page).
+// {"rows": [...], "next_before": id} (next_before 0 on the last page; limit 1–200, default 50, above 200 clamped).
 func (s *Service) handleAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := AuditQuery{Actor: q.Get("actor"), Group: q.Get("group"), Q: q.Get("q")}
-	var limit int64
 	for _, p := range []struct {
 		name string
 		dst  *int64
-	}{{"from", &f.From}, {"to", &f.To}, {"target", &f.Target}, {"before", &f.Before}, {"limit", &limit}} {
+	}{{"from", &f.From}, {"to", &f.To}, {"target", &f.Target}, {"before", &f.Before}} {
 		v, ok := queryInt(w, r, p.name)
 		if !ok {
 			return
 		}
 		*p.dst = v
 	}
-	f.Limit = int(limit)
-	if f.Limit < 1 || f.Limit > 200 {
-		f.Limit = 50
+	if f.From > 0 && f.To > 0 && f.From > f.To {
+		writeErr(w, http.StatusBadRequest, "bad_query")
+		return
 	}
-	rows, err := s.QueryAudit(f)
+	limit, ok := queryLimit(w, r)
+	if !ok {
+		return
+	}
+	f.Limit = limit
+	rows, next, err := s.QueryAuditPage(f)
 	if err != nil {
 		writeServiceError(w, err)
 		return
-	}
-	var next int64
-	if len(rows) == f.Limit {
-		next = rows[len(rows)-1].ID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "next_before": next})
 }

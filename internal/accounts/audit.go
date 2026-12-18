@@ -115,20 +115,27 @@ var auditGroups = map[string][]string{
 	"settings":      {"settings.", "team.", "terms."},
 }
 
-// QueryAudit returns the rows matching f, newest first.
+// QueryAudit returns the rows matching f, newest first (at most Limit).
 func (s *Service) QueryAudit(f AuditQuery) ([]AuditRow, error) {
+	rows, _, err := s.QueryAuditPage(f)
+	return rows, err
+}
+
+// QueryAuditPage is QueryAudit plus nextBefore: the id to pass as Before for the next page, 0 when no further row
+// matches (it fetches Limit+1 rows to know).
+func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int64, err error) {
 	where := []string{"1 = 1"}
 	var args []any
 	if f.Actor != "" {
 		if f.Actor != ActorStaff && f.Actor != ActorSystem && f.Actor != ActorWebhook {
-			return nil, &FieldError{Field: "actor"}
+			return nil, 0, &FieldError{Field: "actor"}
 		}
 		where, args = append(where, "actor_kind = ?"), append(args, f.Actor)
 	}
 	if f.Group != "" {
 		prefixes, ok := auditGroups[f.Group]
 		if !ok {
-			return nil, &FieldError{Field: "group"}
+			return nil, 0, &FieldError{Field: "group"}
 		}
 		var or []string
 		for _, p := range prefixes {
@@ -152,25 +159,35 @@ func (s *Service) QueryAudit(f AuditQuery) ([]AuditRow, error) {
 		where = append(where, "instr(lower(actor_email || ' ' || action || ' ' || target_label || ' ' || detail), lower(?)) > 0")
 		args = append(args, q)
 	}
+	if f.From > 0 && f.To > 0 && f.From > f.To {
+		return nil, 0, &FieldError{Field: "from"}
+	}
 	if f.Limit < 1 || f.Limit > 200 {
 		f.Limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, at, actor_kind, actor_id, actor_email, action, target_kind, target_id, target_label, detail, ip
-		FROM audit_log WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit)...)
+	r, err := s.db.Query(`SELECT id, at, actor_kind, actor_id, actor_email, action, target_kind, target_id, target_label, detail, ip
+		FROM audit_log WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit+1)...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	defer rows.Close()
+	defer r.Close()
 	out := []AuditRow{}
-	for rows.Next() {
+	for r.Next() {
 		var a AuditRow
 		var actor, target sql.NullInt64
-		if err := rows.Scan(&a.ID, &a.At, &a.ActorKind, &actor, &a.ActorEmail, &a.Action, &a.TargetKind, &target,
+		if err := r.Scan(&a.ID, &a.At, &a.ActorKind, &actor, &a.ActorEmail, &a.Action, &a.TargetKind, &target,
 			&a.TargetLabel, &a.Detail, &a.IP); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		a.ActorID, a.TargetID = nullable(actor), nullable(target)
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := r.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(out) > f.Limit {
+		out = out[:f.Limit]
+		nextBefore = out[len(out)-1].ID
+	}
+	return out, nextBefore, nil
 }

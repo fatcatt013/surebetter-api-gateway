@@ -32,10 +32,11 @@ func TestCustomers_ListWithStatus(t *testing.T) {
 	if _, err := s.db.Exec(`INSERT INTO users (email, password_hash, role, created_at) VALUES ('raw@example.com', 'x', 'user', ?)`, clk.now().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	list, err := s.ListCustomers("", "")
+	pg, err := s.ListCustomers(CustomerFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	list := pg.Rows
 	want := []string{"raw@example.com::none", "gone@example.com::expired", "live@example.com:Live:free", "support@example.com:Pro:free"}
 	if got := customerRows(list); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("list %v\nwant %v", got, want)
@@ -45,7 +46,8 @@ func TestCustomers_ListWithStatus(t *testing.T) {
 	}
 	clk.advance(2 * time.Hour) // live's free time is over, not yet swept
 	code, b := api.call(newClient(), "GET", "/api/admin/customers?q=LIVE&status=expired", nil, support)
-	if code != 200 || json.Unmarshal(b, &list) != nil || fmt.Sprint(customerRows(list)) != "[live@example.com:Live:expired]" {
+	var page CustomerPage
+	if code != 200 || json.Unmarshal(b, &page) != nil || fmt.Sprint(customerRows(page.Rows)) != "[live@example.com:Live:expired]" || page.Total != 1 {
 		t.Fatalf("filtered: %d %s", code, b)
 	}
 	if code, b := api.call(newClient(), "GET", "/api/admin/customers?status=sleeping", nil, support); code != 400 || obj(t, b)["field"] != "status" {
@@ -126,5 +128,112 @@ func TestCustomers_Detail(t *testing.T) {
 	}
 	if code, _ := api.call(newClient(), "GET", "/api/admin/customers/999", nil, support); code != 404 {
 		t.Fatalf("unknown: %d", code)
+	}
+}
+
+func TestCustomers_PagingCountsFilters(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	var ids []int64
+	for _, e := range []string{"a@example.com", "b@example.com", "c@example.com", "d@example.com"} {
+		clk.advance(time.Minute)
+		u, _ := mustUser(t, s, e, RoleUser)
+		ids = append(ids, u.UserID)
+	}
+	end := clk.now().Add(time.Hour).UnixMilli()
+	setPlanForTest(t, s, ids[0], "live", &end)
+	setPlanForTest(t, s, ids[1], "live", &end)
+	setPlanForTest(t, s, ids[2], "", nil)
+	// a pays 500 per month, b 1000 per quarter, d 400 per month.
+	setPlanForTest(t, s, ids[3], "live", &end)
+	setPlanForTest(t, s, ids[0], "pro", &end)
+	for _, p := range []struct {
+		id     int64
+		period string
+		price  int64
+	}{{ids[0], "monthly", 500}, {ids[1], "quarterly", 1000}, {ids[3], "monthly", 400}} {
+		if _, err := s.db.Exec(`UPDATE subscriptions SET state = 'active', period = ?, price = ?, current_period_end = ? WHERE user_id = ? AND ended_at IS NULL`,
+			p.period, p.price, clk.now().Add(24*time.Hour).UnixMilli(), p.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(qs string) CustomerPage {
+		t.Helper()
+		code, b := api.call(newClient(), "GET", "/api/admin/customers"+qs, nil, support)
+		var pg CustomerPage
+		if code != 200 || json.Unmarshal(b, &pg) != nil {
+			t.Fatalf("%s: %d %s", qs, code, b)
+		}
+		return pg
+	}
+	pg := get("?limit=2")
+	if len(pg.Rows) != 2 || pg.Total < 5 || !pg.Truncated || pg.Rows[0].Email != "d@example.com" {
+		t.Fatalf("page 1: %+v", pg)
+	}
+	if pg.Counts["all"] != pg.Total || pg.Counts[StateActive] != 3 || pg.Counts[StateExpired] != 1 {
+		t.Fatalf("counts: %v", pg.Counts)
+	}
+	if rows := get("?limit=2&offset=2").Rows; len(rows) != 2 || rows[0].Email != "b@example.com" {
+		t.Fatalf("page 2: %+v", rows)
+	}
+	last := get("?limit=200&offset=" + itoa(int64(pg.Total-1)))
+	if len(last.Rows) != 1 || last.Truncated {
+		t.Fatalf("last: %+v", last)
+	}
+	// MRR: 500, ROUND(1000 / 3) = 333, 400 (the shared rule), none for the expired one.
+	byMail := map[string]int64{}
+	for _, c := range get("").Rows {
+		byMail[c.Email] = c.MRR
+	}
+	if byMail["a@example.com"] != 500 || byMail["b@example.com"] != 333 || byMail["d@example.com"] != 400 || byMail["c@example.com"] != 0 {
+		t.Fatalf("mrr: %v", byMail)
+	}
+	// Status filter narrows the rows and total, the counts stay for the chips.
+	pg = get("?status=active&limit=1")
+	if pg.Total != 3 || len(pg.Rows) != 1 || pg.Counts[StateExpired] != 1 {
+		t.Fatalf("status: %+v", pg)
+	}
+	if pg = get("?period=quarterly"); pg.Total != 1 || pg.Rows[0].Email != "b@example.com" {
+		t.Fatalf("period: %+v", pg)
+	}
+	if pg = get("?plan_id=" + itoa(planID(t, s, "live"))); pg.Total != 2 {
+		t.Fatalf("plan: %+v", pg)
+	}
+	// A whole number also matches the user id.
+	if pg = get("?q=" + itoa(ids[2])); len(pg.Rows) == 0 || pg.Rows[0].ID != ids[2] && pg.Rows[len(pg.Rows)-1].ID != ids[2] {
+		t.Fatalf("id: %+v", pg)
+	}
+	for _, qs := range []string{"?limit=0", "?limit=-1", "?limit=x", "?offset=-1", "?plan_id=x"} {
+		if code, b := api.call(newClient(), "GET", "/api/admin/customers"+qs, nil, support); code != 400 || obj(t, b)["error"] != "bad_query" {
+			t.Fatalf("%s: %d %s", qs, code, b)
+		}
+	}
+	if code, b := api.call(newClient(), "GET", "/api/admin/customers?period=weekly", nil, support); code != 400 || obj(t, b)["field"] != "period" {
+		t.Fatalf("period: %d %s", code, b)
+	}
+}
+
+func TestCustomers_DetailPlanNamesAndLiveSessions(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	a := testActor(t, s)
+	custID, _ := staffUser(t, s, "cust@example.com", "")
+	if _, err := s.db.Exec(`INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES ('dead', ?, 1, 1, ?)`,
+		custID, clk.now().UnixMilli()-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ChangePlan(a, custID, planID(t, s, "live"), ""); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Customer(custID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var det map[string]any
+	if json.Unmarshal(d.Timeline[0].Detail, &det) != nil || d.Timeline[0].Kind != "plan_changed" || det["from_name"] != "Pro" || det["to_name"] != "Live" {
+		t.Fatalf("timeline: %+v %v", d.Timeline[0], det)
+	}
+	if len(d.Sessions) != 1 {
+		t.Fatalf("expired session listed: %+v", d.Sessions)
 	}
 }

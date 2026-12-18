@@ -110,6 +110,20 @@ func TestAudit_Query(t *testing.T) {
 	if code, b := api.call(newClient(), "GET", "/api/admin/audit?from=yesterday", nil, support); code != 400 || obj(t, b)["error"] != "bad_query" {
 		t.Fatalf("bad from: %d %s", code, b)
 	}
+	for _, qs := range []string{"limit=0", "limit=-3", "from=200&to=100"} {
+		if code, b := api.call(newClient(), "GET", "/api/admin/audit?"+qs, nil, support); code != 400 || obj(t, b)["error"] != "bad_query" {
+			t.Fatalf("%s: %d %s", qs, code, b)
+		}
+	}
+	// Exactly the last page: 5 rows in pages of 5 have no next_before; 4 in pages of 4 have one.
+	code, b = api.call(newClient(), "GET", "/api/admin/audit?limit=5", nil, support)
+	if json.Unmarshal(b, &page); code != 200 || len(page.Rows) != 5 || page.NextBefore != 0 {
+		t.Fatalf("exact page: %d %s", code, b)
+	}
+	code, b = api.call(newClient(), "GET", "/api/admin/audit?limit=999", nil, support)
+	if json.Unmarshal(b, &page); code != 200 || len(page.Rows) != 5 || page.NextBefore != 0 {
+		t.Fatalf("clamped: %d %s", code, b)
+	}
 	if code, _ := api.call(newClient(), "GET", "/api/admin/audit", nil, cust); code != 403 {
 		t.Fatalf("customer: %d", code)
 	}

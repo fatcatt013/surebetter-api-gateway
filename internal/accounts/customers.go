@@ -3,6 +3,7 @@ package accounts
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -23,6 +24,7 @@ type CustomerRow struct {
 	Price            *int64  `json:"price"`
 	CurrentPeriodEnd *int64  `json:"current_period_end"`
 	CancelAt         *int64  `json:"cancel_at"`
+	MRR              int64   `json:"mrr"` // the monthly amount the row contributes (planCounts' rule)
 }
 
 const customerSelect = `SELECT u.id, u.email, u.staff_role, u.created_at, u.last_seen_at, u.disabled_at,
@@ -60,6 +62,7 @@ func (s *Service) customers(where string, args ...any) ([]CustomerRow, error) {
 		switch {
 		case state.Valid:
 			c.Status = effectiveState(state.String, end, cancelAt, now, grace)
+			c.MRR = monthlyAmount(c.Status, period.String, price.Int64)
 		case last.Valid:
 			c.Status = last.String
 		default:
@@ -73,31 +76,79 @@ func (s *Service) customers(where string, args ...any) ([]CustomerRow, error) {
 var customerStatuses = map[string]bool{StateTrialing: true, StateActive: true, StateCancels: true, StatePastDue: true,
 	StateFree: true, StateExpired: true, StateCancelled: true, StateNone: true}
 
-const maxCustomers = 1000
+const (
+	defaultCustomerLimit = 50
+	maxCustomerLimit     = 200
+)
 
-// ListCustomers lists accounts, newest first (at most 1000): q filters by email (part, any case), status by the
-// effective status ("" = all).
-func (s *Service) ListCustomers(q, status string) ([]CustomerRow, error) {
-	if status != "" && !customerStatuses[status] {
-		return nil, &FieldError{Field: "status"}
+// CustomerFilter is the admin customers list's query. Limit 0 = 50 (otherwise 1–200, larger is clamped).
+type CustomerFilter struct {
+	Q      string // part of the email (any case); a whole number also matches the user id
+	Status string // effective status, "" = all
+	PlanID int64  // the current subscription's plan, 0 = any
+	Period string // monthly or quarterly, "" = any
+	Limit  int
+	Offset int
+}
+
+// CustomerPage is one page of the customers list. Total counts the customers matching every filter before paging;
+// Counts is per effective status (plus "all") over the customers matching q, plan and period but NOT the status, for
+// the chips; Truncated: more rows follow this page.
+type CustomerPage struct {
+	Rows      []CustomerRow  `json:"rows"`
+	Total     int            `json:"total"`
+	Counts    map[string]int `json:"counts"`
+	Truncated bool           `json:"truncated"`
+}
+
+// ListCustomers lists accounts, newest first. The effective status is computed in Go, so the status filter, the
+// counts and the paging all run in the one pass over the rows matching the SQL filters.
+func (s *Service) ListCustomers(f CustomerFilter) (CustomerPage, error) {
+	if f.Status != "" && !customerStatuses[f.Status] {
+		return CustomerPage{}, &FieldError{Field: "status"}
 	}
-	q = strings.TrimSpace(q)
-	const filter = ` AND (? = '' OR instr(lower(u.email), lower(?)) > 0) ORDER BY u.created_at DESC, u.id DESC`
-	if status == "" {
-		return s.customers(filter+` LIMIT 1000`, q, q)
+	if f.Period != "" && f.Period != "monthly" && f.Period != "quarterly" {
+		return CustomerPage{}, &FieldError{Field: "period"}
 	}
-	// The effective status is computed in Go, so the status filter runs before the cap.
-	list, err := s.customers(filter, q, q)
+	if f.Limit < 1 {
+		f.Limit = defaultCustomerLimit
+	}
+	if f.Limit > maxCustomerLimit {
+		f.Limit = maxCustomerLimit
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	q := strings.TrimSpace(f.Q)
+	id := int64(-1)
+	if n, err := strconv.ParseInt(q, 10, 64); err == nil && n > 0 {
+		id = n
+	}
+	where := ` AND (? = '' OR instr(lower(u.email), lower(?)) > 0 OR u.id = ?)`
+	args := []any{q, q, id}
+	if f.PlanID > 0 {
+		where, args = where+` AND s.plan_id = ?`, append(args, f.PlanID)
+	}
+	if f.Period != "" {
+		where, args = where+` AND s.period = ?`, append(args, f.Period)
+	}
+	list, err := s.customers(where+` ORDER BY u.created_at DESC, u.id DESC`, args...)
 	if err != nil {
-		return nil, err
+		return CustomerPage{}, err
 	}
-	out := []CustomerRow{}
+	page := CustomerPage{Rows: []CustomerRow{}, Counts: map[string]int{"all": len(list)}}
 	for _, c := range list {
-		if c.Status == status && len(out) < maxCustomers {
-			out = append(out, c)
+		page.Counts[c.Status]++
+		if f.Status != "" && c.Status != f.Status {
+			continue
 		}
+		if page.Total >= f.Offset && len(page.Rows) < f.Limit {
+			page.Rows = append(page.Rows, c)
+		}
+		page.Total++
 	}
-	return out, nil
+	page.Truncated = f.Offset+len(page.Rows) < page.Total
+	return page, nil
 }
 
 // NoteView is one internal note on a customer.
@@ -188,7 +239,8 @@ type TimelineEvent struct {
 	Detail     json.RawMessage `json:"detail"`
 }
 
-// CustomerSession is one browser session.
+// CustomerSession is one browser session. The mockup also shows the session's device, browser and IP; those need a
+// sessions migration (columns written at sign-in) and come in a later phase.
 type CustomerSession struct {
 	ID         int64 `json:"id"`
 	CreatedAt  int64 `json:"created_at"`
@@ -267,11 +319,41 @@ func (s *Service) timeline(userID int64) ([]TimelineEvent, error) {
 		e.Detail = json.RawMessage(detail)
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close() // one connection: the name lookups below need it
+	for i := range out {
+		if out[i].Kind == "plan_changed" {
+			out[i].Detail = s.withPlanNames(out[i].Detail)
+		}
+	}
+	return out, nil
+}
+
+// withPlanNames adds from_name and to_name (archived plans keep their names) to a plan_changed detail; a detail that
+// does not parse is returned as it is.
+func (s *Service) withPlanNames(raw json.RawMessage) json.RawMessage {
+	var d map[string]any
+	if json.Unmarshal(raw, &d) != nil {
+		return raw
+	}
+	for _, k := range []string{"from", "to"} {
+		if id, ok := d[k].(float64); ok {
+			if n, err := planName(s.db, int64(id)); err == nil {
+				d[k+"_name"] = n
+			}
+		}
+	}
+	out, err := json.Marshal(d)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func (s *Service) customerSessions(userID int64) ([]CustomerSession, error) {
-	rows, err := s.db.Query(`SELECT id, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC`, userID)
+	rows, err := s.db.Query(`SELECT id, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC`, userID, s.nowMs())
 	if err != nil {
 		return nil, err
 	}
