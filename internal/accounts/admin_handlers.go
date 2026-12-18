@@ -264,3 +264,46 @@ func (s *Service) handleCustomer(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, d)
 }
+
+func (s *Service) handleListTeam(w http.ResponseWriter, r *http.Request) {
+	team, err := s.ListTeam()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, team)
+}
+
+func (s *Service) handleAddTeamMember(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Email string `json:"email"`
+		Role  string `json:"role"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	m, err := s.AddTeamMember(ActorOf(r), in.Email, in.Role)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Service) handleSetStaffRole(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Role string `json:"role"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if err := s.SetStaffRole(ActorOf(r), id, in.Role); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

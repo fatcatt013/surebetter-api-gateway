@@ -134,6 +134,10 @@ func (s *Service) SetDisabled(adminID, userID int64, disabled bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	var staffRole sql.NullString
+	if err := tx.QueryRow(`SELECT staff_role FROM users WHERE id = ?`, userID).Scan(&staffRole); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	// Disabling keeps the first disable time; enabling clears it.
 	res, err := tx.Exec(`UPDATE users SET disabled_at = CASE WHEN ? THEN COALESCE(disabled_at, ?) ELSE NULL END WHERE id = ?`,
 		disabled, s.nowMs(), userID)
@@ -144,6 +148,16 @@ func (s *Service) SetDisabled(adminID, userID int64, disabled bool) error {
 		return ErrNotFound
 	}
 	if disabled {
+		if staffRole.String == StaffOwner {
+			// At least one enabled Owner must remain (checked in this transaction).
+			var owners int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE staff_role = 'owner' AND disabled_at IS NULL AND deleted_at IS NULL`).Scan(&owners); err != nil {
+				return err
+			}
+			if owners == 0 {
+				return ErrLastOwner
+			}
+		}
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
