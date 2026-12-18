@@ -78,3 +78,105 @@ func TestMigrate_27BillingSchema(t *testing.T) {
 		}
 	}
 }
+
+// billingCounts summarises the seeded and cut-over rows: plans / prices / entitlements / subscriptions / events /
+// audit rows / settings / owners.
+func billingCounts(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM plans) || '/' || (SELECT COUNT(*) FROM plan_prices) || '/' ||
+		(SELECT COUNT(*) FROM plan_entitlements) || '/' || (SELECT COUNT(*) FROM subscriptions) || '/' ||
+		(SELECT COUNT(*) FROM subscription_events) || '/' || (SELECT COUNT(*) FROM audit_log) || '/' ||
+		(SELECT COUNT(*) FROM settings) || '/' || (SELECT COUNT(*) FROM users WHERE staff_role = 'owner')`).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestMigrate_28CutOverEveryAccount(t *testing.T) {
+	path := v26DB(t,
+		`INSERT INTO users (id, email, password_hash, role, created_at) VALUES (1, 'owner@example.com', 'x', 'admin', 5)`,
+		`INSERT INTO users (id, email, password_hash, role, created_at) VALUES (2, 'u@example.com', 'x', 'user', 6)`,
+		`INSERT INTO users (id, email, password_hash, role, created_at, disabled_at) VALUES (3, 'off@example.com', 'x', 'user', 7, 9)`)
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	defer db.Close()
+	if got := billingCounts(t, db); got != "3/6/16/3/3/4/3/1" {
+		t.Fatalf("counts = %s, want 3/6/16/3/3/4/3/1", got)
+	}
+	var plans string
+	if err := db.QueryRow(`SELECT group_concat(row, ' | ') FROM (SELECT p.slug || ':' || p.name || ':' || p.sort_order || ':' ||
+		p.most_popular || ':' || p.trial_days || ':' || p.trial_price || ':' || p.visibility || ':' ||
+		(SELECT amount FROM plan_prices WHERE plan_id = p.id AND period = 'monthly') || ':' ||
+		(SELECT amount FROM plan_prices WHERE plan_id = p.id AND period = 'quarterly') || ':' ||
+		(SELECT group_concat(key) FROM (SELECT key FROM plan_entitlements WHERE plan_id = p.id ORDER BY key)) AS row
+		FROM plans p ORDER BY p.sort_order)`).Scan(&plans); err != nil {
+		t.Fatal(err)
+	}
+	want := "prematch:Prematch:1:0:8:99:public:990:2520:arbs_prematch,extension,telegram_alerts,value_bets | " +
+		"live:Live:2:1:0:0:public:1990:5070:arbs_live,arbs_prematch,extension,telegram_alerts,value_bets | " +
+		"pro:Pro:3:0:0:0:public:3990:10170:arbs_live,arbs_prematch,bots,extension,statistics,telegram_alerts,value_bets"
+	if plans != want {
+		t.Fatalf("plans:\n%s\nwant\n%s", plans, want)
+	}
+	rows, err := db.Query(`SELECT u.id, COALESCE(u.staff_role, ''), u.email_verified_at, p.slug, s.state, s.source,
+		s.current_period_end IS NULL, s.period IS NULL, s.price IS NULL
+		FROM users u JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL JOIN plans p ON p.id = s.plan_id ORDER BY u.id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var id, verified int64
+		var staff, slug, state, source string
+		var noEnd, noPeriod, noPrice bool
+		if err := rows.Scan(&id, &staff, &verified, &slug, &state, &source, &noEnd, &noPeriod, &noPrice); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, strings.Join([]string{staff, slug, state, source}, ":"))
+		if !noEnd || !noPeriod || !noPrice || verified != 4+id {
+			t.Errorf("user %d: no end %v, no period %v, no price %v, verified %d", id, noEnd, noPeriod, noPrice, verified)
+		}
+	}
+	rows.Close()
+	if s := strings.Join(got, " "); s != "owner:pro:free:admin_grant :pro:free:admin_grant :pro:free:admin_grant" {
+		t.Fatalf("accounts: %s", s)
+	}
+	var audit string
+	if err := db.QueryRow(`SELECT group_concat(actor_kind || ':' || action || ':' || target_id || ':' || target_label, ' | ')
+		FROM (SELECT * FROM audit_log ORDER BY action, target_id)`).Scan(&audit); err != nil {
+		t.Fatal(err)
+	}
+	if audit != "system:subscription.granted:1:owner@example.com | system:subscription.granted:2:u@example.com | "+
+		"system:subscription.granted:3:off@example.com | system:team.role_changed:1:owner@example.com" {
+		t.Fatalf("audit: %s", audit)
+	}
+	var settings string
+	if err := db.QueryRow(`SELECT group_concat(key || '=' || value, ' ') FROM (SELECT * FROM settings ORDER BY key)`).Scan(&settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings != `grace_days=5 require_2fa=[] signup_mode="invite_only"` {
+		t.Fatalf("settings: %s", settings)
+	}
+
+	// Re-running the cut-over changes nothing.
+	if _, err := db.Exec(migrations[27]); err != nil {
+		t.Fatalf("re-run: %v", err)
+	}
+	if got := billingCounts(t, db); got != "3/6/16/3/3/4/3/1" {
+		t.Fatalf("counts after a re-run = %s", got)
+	}
+}
+
+func TestMigrate_28FreshDatabase(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "accounts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := billingCounts(t, db); got != "3/6/16/0/0/0/3/0" {
+		t.Fatalf("fresh counts = %s, want 3/6/16/0/0/0/3/0", got)
+	}
+}

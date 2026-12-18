@@ -603,6 +603,65 @@ var migrations = []string{
 		created_at INTEGER NOT NULL
 	);
 	CREATE INDEX customer_notes_user ON customer_notes (user_id, created_at);`,
+	// 28: the launch plans (owner 2026-12-18: Prematch 990, Live 1 990, Pro 3 990 Kč a month, quarterly -15 %; an 8-day
+	// Prematch trial for 99 Kč; Live most popular; entitlements as the mockup's plan cards), the settings' defaults
+	// (sign-ups invite only, grace 5 days, no 2FA required), and the cut-over: every existing account gets a Free
+	// subscription without end on Pro (source admin_grant, a "created" event, a system audit row), its email counts as
+	// verified, and every admin becomes owner (audited). Every statement is idempotent: running it again changes
+	// nothing (billing_migrate_test.go). Back up accounts.db before deploying it.
+	`INSERT OR IGNORE INTO plans (slug, name, visibility, sort_order, most_popular, trial_days, trial_price, created_at, updated_at) VALUES
+		('prematch', 'Prematch', 'public', 1, 0, 8, 99, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+		('live', 'Live', 'public', 2, 1, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+		('pro', 'Pro', 'public', 3, 0, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+	INSERT OR IGNORE INTO plan_prices (plan_id, period, amount)
+		SELECT p.id, v.period, v.amount FROM plans p JOIN (
+			SELECT 'prematch' AS slug, 'monthly' AS period, 990 AS amount UNION ALL
+			SELECT 'prematch', 'quarterly', 2520 UNION ALL
+			SELECT 'live', 'monthly', 1990 UNION ALL
+			SELECT 'live', 'quarterly', 5070 UNION ALL
+			SELECT 'pro', 'monthly', 3990 UNION ALL
+			SELECT 'pro', 'quarterly', 10170) v ON v.slug = p.slug;
+	INSERT OR IGNORE INTO plan_entitlements (plan_id, key)
+		SELECT p.id, v.key FROM plans p JOIN (
+			SELECT 'prematch' AS slug, 'arbs_prematch' AS key UNION ALL
+			SELECT 'prematch', 'value_bets' UNION ALL
+			SELECT 'prematch', 'extension' UNION ALL
+			SELECT 'prematch', 'telegram_alerts' UNION ALL
+			SELECT 'live', 'arbs_prematch' UNION ALL
+			SELECT 'live', 'arbs_live' UNION ALL
+			SELECT 'live', 'value_bets' UNION ALL
+			SELECT 'live', 'extension' UNION ALL
+			SELECT 'live', 'telegram_alerts' UNION ALL
+			SELECT 'pro', 'arbs_prematch' UNION ALL
+			SELECT 'pro', 'arbs_live' UNION ALL
+			SELECT 'pro', 'value_bets' UNION ALL
+			SELECT 'pro', 'extension' UNION ALL
+			SELECT 'pro', 'telegram_alerts' UNION ALL
+			SELECT 'pro', 'bots' UNION ALL
+			SELECT 'pro', 'statistics') v ON v.slug = p.slug;
+	INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
+		('signup_mode', '"invite_only"', CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+		('grace_days', '5', CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+		('require_2fa', '[]', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+	UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL;
+	UPDATE users SET staff_role = 'owner' WHERE role = 'admin' AND staff_role IS NULL;
+	INSERT INTO audit_log (at, actor_kind, action, target_kind, target_id, target_label, detail)
+		SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000, 'system', 'team.role_changed', 'user', u.id, u.email, 'Owner · cut-over'
+		FROM users u WHERE u.staff_role = 'owner' AND NOT EXISTS (
+			SELECT 1 FROM audit_log a WHERE a.actor_kind = 'system' AND a.action = 'team.role_changed' AND a.target_id = u.id);
+	INSERT INTO subscriptions (user_id, plan_id, state, source, started_at, updated_at)
+		SELECT u.id, (SELECT id FROM plans WHERE slug = 'pro'), 'free', 'admin_grant',
+			CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000
+		FROM users u WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.id);
+	INSERT INTO subscription_events (subscription_id, user_id, at, kind, detail_json)
+		SELECT s.id, s.user_id, s.started_at, 'created', json_object('plan_id', s.plan_id, 'until', NULL, 'cutover', 1)
+		FROM subscriptions s WHERE s.source = 'admin_grant' AND NOT EXISTS (
+			SELECT 1 FROM subscription_events e WHERE e.subscription_id = s.id);
+	INSERT INTO audit_log (at, actor_kind, action, target_kind, target_id, target_label, detail)
+		SELECT s.started_at, 'system', 'subscription.granted', 'user', s.user_id, u.email, 'Pro · free without end · cut-over'
+		FROM subscriptions s JOIN users u ON u.id = s.user_id
+		WHERE s.source = 'admin_grant' AND NOT EXISTS (
+			SELECT 1 FROM audit_log a WHERE a.actor_kind = 'system' AND a.action = 'subscription.granted' AND a.target_id = s.user_id);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
