@@ -507,3 +507,33 @@ func TestPlan_ArbsOnlyPlanIsRefusedOnValueSurfaces(t *testing.T) {
 		t.Errorf("arbs-only arb snapshot: %d %s", s, b)
 	}
 }
+
+// The sweep re-asserts the pause of a user whose plan has no bots (a lost in-memory pause, a read that gave up), and
+// leaves a Pro user alone.
+func TestPlan_SweepReassertsTheBotPause(t *testing.T) {
+	srv, svc, db, _, bots, _ := newPlanServer(t)
+	lost := newUser(t, svc, "lost@example.com", accounts.RoleUser)
+	pro := newUser(t, svc, "pro@example.com", accounts.RoleUser)
+	lostID, proID := userIDOf(t, svc, lost), userIDOf(t, svc, pro)
+	newCode(t, srv, lost, "bot")
+	newCode(t, srv, pro, "bot")
+	setPlan(t, db, lostID, "live") // the plan changed with no AccessChanged (as after a restart)
+	svc.SweepOnce()
+	bots.mu.Lock()
+	st, id := bots.settingsLocked(lostID), bots.pauseIDs[lostID]
+	proPaused := bots.settingsLocked(proID).Paused
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason || id == "" {
+		t.Fatalf("lost: paused %v reason %q id %q", st.Paused, st.PausedReason, id)
+	}
+	if proPaused {
+		t.Fatal("a Pro user was paused")
+	}
+	svc.SweepOnce() // idempotent: no new pause id
+	bots.mu.Lock()
+	again := bots.pauseIDs[lostID]
+	bots.mu.Unlock()
+	if again != id {
+		t.Fatalf("pause id changed %q -> %q", id, again)
+	}
+}

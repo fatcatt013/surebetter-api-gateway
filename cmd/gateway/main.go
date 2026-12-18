@@ -1070,6 +1070,9 @@ func main() {
 	// Bot log lines and screenshots: 7 days, pruned at start and hourly
 	go bots.runPrune(ctx)
 	go bots.ipChecks.run(ctx, bots.now)
+	// Subscriptions whose free time, cancel or grace period ended: expired, their sockets closed, and the bot pause of
+	// accounts without bots re-asserted (30 s). Started after reg.access and reg.botsLost are wired (above).
+	go acc.RunSubscriptionSweep(ctx, 30*time.Second)
 
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)

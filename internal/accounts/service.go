@@ -40,6 +40,9 @@ type Connections interface {
 	// NotifyState tells the user's open feed sockets that a state key changed, except the
 	// writer's own socket, identified by its client id (exceptClient). Empty notifies all.
 	NotifyState(userID int64, key string, exceptClient string)
+	// AccessChanged re-reads the user's entitlements and closes the sockets that lost theirs (a plan changed or
+	// ended). Call it after the commit, never inside a transaction.
+	AccessChanged(userID int64)
 }
 
 type noConnections struct{}
@@ -48,6 +51,7 @@ func (noConnections) CloseUser(int64)                   {}
 func (noConnections) CloseSession(int64)                {}
 func (noConnections) CloseCode(int64)                   {}
 func (noConnections) NotifyState(int64, string, string) {}
+func (noConnections) AccessChanged(int64)               {}
 
 // Errors. Their text is the API's "error" value.
 var (

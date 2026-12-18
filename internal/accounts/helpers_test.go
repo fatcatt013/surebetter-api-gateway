@@ -41,6 +41,7 @@ func mustUser(t *testing.T, s *Service, email, role string) (Principal, string) 
 type recConns struct {
 	mu                     sync.Mutex
 	users, sessions, codes []int64
+	access                 []int64
 	states                 []string // "user:key:client"
 }
 
@@ -48,6 +49,11 @@ func (r *recConns) CloseUser(id int64) { r.mu.Lock(); r.users = append(r.users, 
 func (r *recConns) CloseSession(id int64) {
 	r.mu.Lock()
 	r.sessions = append(r.sessions, id)
+	r.mu.Unlock()
+}
+func (r *recConns) AccessChanged(id int64) {
+	r.mu.Lock()
+	r.access = append(r.access, id)
 	r.mu.Unlock()
 }
 func (r *recConns) CloseCode(id int64) { r.mu.Lock(); r.codes = append(r.codes, id); r.mu.Unlock() }
