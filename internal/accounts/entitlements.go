@@ -64,6 +64,16 @@ func (e Entitlements) Keys() []string {
 // MarshalJSON writes e as its list of keys (the /api/auth/me "entitlements" array).
 func (e Entitlements) MarshalJSON() ([]byte, error) { return json.Marshal(e.Keys()) }
 
+// UnmarshalJSON reads the key list MarshalJSON writes (unknown keys are skipped).
+func (e *Entitlements) UnmarshalJSON(b []byte) error {
+	var keys []string
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	*e = parseEntitlements(strings.Join(keys, ","))
+	return nil
+}
+
 // parseEntitlements reads a comma-separated key list (SQLite group_concat; "" = none). Unknown keys are skipped.
 func parseEntitlements(csv string) Entitlements {
 	var e Entitlements
