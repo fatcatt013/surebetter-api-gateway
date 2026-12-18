@@ -26,12 +26,17 @@ type connRegistry struct {
 	// access, when set, reads a user's entitlements now (accounts.Service.Entitlements); AccessChanged and recheck do
 	// nothing without it. Set once at start.
 	access func(userID int64) (accounts.Entitlements, error)
-	// botsLost, when set, hears that a user's sockets needing bots are about to close because the plan lost bots (the
-	// bots get today's pause first: botHub.planPause). Called without r.mu. Set once at start.
+	// botsLost, when set, hears that a user's plan has no bots (AccessChanged, before any socket closes): the bots get
+	// today's pause (botHub.planPause). Called without r.mu. Set once at start.
 	botsLost func(userID int64)
+	// retry is the delays of the retries of a failed entitlement read in AccessChanged (accessRetryDelays; tests set
+	// their own before use).
+	retry []time.Duration
 }
 
-func newConnRegistry() *connRegistry { return &connRegistry{clients: map[*Client]struct{}{}} }
+func newConnRegistry() *connRegistry {
+	return &connRegistry{clients: map[*Client]struct{}{}, retry: accessRetryDelays}
+}
 
 func (r *connRegistry) add(c *Client) {
 	r.mu.Lock()
@@ -121,54 +126,67 @@ func (r *connRegistry) sendUser(userID int64, payload []byte) {
 	}
 }
 
-// statusPlanChanged closes an arb feed socket whose feed classes changed with the plan: the app reconnects (on any
-// close) and gets the snapshot of its new classes.
+// statusPlanChanged closes an arb feed socket whose feed classes changed with the plan (it still has one): the app
+// reconnects (on any close) and gets the snapshot of its new classes.
 const statusPlanChanged websocket.StatusCode = 4003
 
-// botCloseDelay: a bot socket that lost the bots entitlement closes this long after its pause was queued, so the pause
-// goes out first. A var for tests.
-var botCloseDelay = 2 * time.Second
+// accessRetryDelays: a failed entitlement read in AccessChanged is tried again after each of these, then given up
+// (logged). newConnRegistry copies it into connRegistry.retry.
+var accessRetryDelays = []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute}
 
 // accessVerdict is how a socket's close follows from its account's entitlements now.
 type accessVerdict struct {
-	status   websocket.StatusCode
-	reason   string
-	lostBots bool // the socket needed bots and the plan has none: the user's bots get paused first
+	status websocket.StatusCode
+	reason string
 }
 
 // accessVerdictOf decides one socket: missing what it needs (Client.need) closes 1008 "plan ended"; an arb feed socket
-// (notify, feed set) whose classes differ from the account's closes 4003 "plan changed". ok false = it stays open.
-// The one rule AccessChanged (a plan change) and recheck (a socket just registered) share.
+// (notify, feed set) left with no arb class closes 1008 "plan ended", one whose classes otherwise differ from the
+// account's closes 4003 "plan changed". ok false = it stays open. The agent's sockets need nothing (needOf), so a plan
+// never closes them. The one rule AccessChanged (a plan change) and recheck (a socket just registered) share.
 func accessVerdictOf(c *Client, ent accounts.Entitlements) (v accessVerdict, ok bool) {
+	feedSocket := c.notify && c.feed != 0
 	switch {
-	case !ent.Has(c.need):
-		return accessVerdict{websocket.StatusPolicyViolation, "plan ended", c.need&accounts.EntBots != 0 && !ent.Has(accounts.EntBots)}, true
-	case c.notify && c.feed != 0 && c.feed != feedOf(ent):
-		return accessVerdict{status: statusPlanChanged, reason: "plan changed"}, true
+	case !ent.Has(c.need), feedSocket && feedOf(ent) == 0:
+		return accessVerdict{websocket.StatusPolicyViolation, "plan ended"}, true
+	case feedSocket && c.feed != feedOf(ent):
+		return accessVerdict{statusPlanChanged, "plan changed"}, true
 	}
 	return accessVerdict{}, false
 }
 
-// AccessChanged re-reads userID's entitlements and closes the sockets that lost theirs (accessVerdictOf). A bot socket
-// that lost bots: the user's bots are paused first (botsLost, once, no lock held) and the socket closes botCloseDelay
-// later, from a timer goroutine, so the pause goes out first. Every other close runs in its own goroutine (Close
-// waits for the peer's close frame). Called after every plan change (accounts) and by the expiry sweep. Implements
-// accounts.Connections.
-func (r *connRegistry) AccessChanged(userID int64) {
+// AccessChanged re-reads userID's entitlements. Without bots the user's bots are paused first (botsLost →
+// botHub.planPause: only a user with a bot code, only once), whether or not an agent is connected; the agent's sockets
+// stay open (the pause is the bot gate, architecture note 7). Then the sockets that lost what they need close
+// (accessVerdictOf), each in its own goroutine (Close waits for the peer's close frame). A failed read is retried after
+// 5 s, 30 s and 2 min (time.AfterFunc, no lock held), then logged and given up. Called after every plan change
+// (accounts) and by the expiry sweep. Implements accounts.Connections.
+func (r *connRegistry) AccessChanged(userID int64) { r.accessChanged(userID, 0) }
+
+// accessChanged is AccessChanged's attempt number try (0 = the first read).
+func (r *connRegistry) accessChanged(userID int64, try int) {
 	if userID == 0 || r.access == nil {
 		return
 	}
 	ent, err := r.access(userID)
 	if err != nil {
-		log.Error().Err(err).Int64("user", userID).Msg("plan change: entitlements unreadable; sockets left open")
+		if try < len(r.retry) {
+			wait := r.retry[try]
+			log.Warn().Err(err).Int64("user", userID).Dur("retry_in", wait).Msg("plan change: entitlements unreadable; read again later")
+			time.AfterFunc(wait, func() { r.accessChanged(userID, try+1) })
+			return
+		}
+		log.Error().Err(err).Int64("user", userID).Int("tries", try+1).Msg("plan change: entitlements unreadable; given up, sockets left open")
 		return
+	}
+	if !ent.Has(accounts.EntBots) && r.botsLost != nil {
+		r.botsLost(userID)
 	}
 	type hit struct {
 		c *Client
 		v accessVerdict
 	}
 	var hits []hit
-	lostBots := false
 	r.mu.Lock()
 	for c := range r.clients {
 		if c.principal.UserID != userID {
@@ -176,20 +194,11 @@ func (r *connRegistry) AccessChanged(userID int64) {
 		}
 		if v, ok := accessVerdictOf(c, ent); ok {
 			hits = append(hits, hit{c, v})
-			lostBots = lostBots || v.lostBots
 		}
 	}
 	r.mu.Unlock()
-	if lostBots && r.botsLost != nil {
-		r.botsLost(userID)
-	}
 	for _, h := range hits {
-		c, v := h.c, h.v
-		if c.bot && v.lostBots {
-			time.AfterFunc(botCloseDelay, func() { c.conn.Close(v.status, v.reason) })
-			continue
-		}
-		go c.conn.Close(v.status, v.reason)
+		go h.c.conn.Close(h.v.status, h.v.reason)
 	}
 	if len(hits) > 0 {
 		log.Info().Int64("user", userID).Int("closed", len(hits)).Strs("entitlements", ent.Keys()).Msg("plan changed: sockets closed")
@@ -199,9 +208,8 @@ func (r *connRegistry) AccessChanged(userID int64) {
 // recheck is AccessChanged for one socket that has just been registered: need and feed were taken from the principal
 // read at admit, and a plan change between admit and registration ran AccessChanged before the socket was in the
 // registry. Reading the plan again after registering closes that gap (a change from here on finds the socket).
-// Returns the verdict when the socket must close; the caller closes it itself (it is not attached yet, so a bot
-// socket has no pause to wait for), after the user's bots were paused (botsLost) if it lost bots. A zero principal or
-// an unreadable plan leaves the socket open.
+// Returns the verdict when the socket must close; the caller closes it itself. The bots' pause needs nothing here:
+// AccessChanged paused them without the socket. A zero principal or an unreadable plan leaves the socket open.
 func (r *connRegistry) recheck(c *Client) (accessVerdict, bool) {
 	if r == nil || r.access == nil || c.principal.UserID == 0 {
 		return accessVerdict{}, false
@@ -211,9 +219,5 @@ func (r *connRegistry) recheck(c *Client) (accessVerdict, bool) {
 		log.Error().Err(err).Int64("user", c.principal.UserID).Msg("plan recheck: entitlements unreadable; socket left open")
 		return accessVerdict{}, false
 	}
-	v, ok := accessVerdictOf(c, ent)
-	if ok && v.lostBots && r.botsLost != nil {
-		r.botsLost(c.principal.UserID)
-	}
-	return v, ok
+	return accessVerdictOf(c, ent)
 }

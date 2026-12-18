@@ -1022,7 +1022,7 @@ func main() {
 	reg.codeRevoked = bots.alertsCodeRevoked // a revoked agent is forgotten by the alerts
 	reg.userClosed = bots.alertsUserClosed   // and a disabled user's agents
 	reg.access = acc.Entitlements            // AccessChanged reads the plan (spec "Entitlements and enforcement")
-	reg.botsLost = bots.planPause            // a bot socket that lost bots: today's pause first
+	reg.botsLost = bots.planPause            // a plan without bots: today's pause (the agent stays connected)
 	// The window and agent alerts the previous process left open can no longer be resolved by it.
 	if n, err := acc.ResolveOpenBotAlerts([]string{alertWindow, alertAgent}, bots.now().UnixMilli()); err != nil {
 		log.Error().Err(err).Msg("bot alerts: resolving the previous process's open alerts failed")

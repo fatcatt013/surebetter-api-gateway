@@ -159,6 +159,15 @@ func (s *Service) listCodes(userID int64, viewable bool) ([]ExtCodeInfo, error) 
 	return out, rows.Err()
 }
 
+// HasBotCode reports whether userID has a bot code that is not revoked (an agent that may connect, online or not).
+// The plan-end pause (cmd/gateway planPause) pauses only such users.
+func (s *Service) HasBotCode(userID int64) (bool, error) {
+	var has bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM extension_codes WHERE user_id = ? AND kind = ? AND revoked_at IS NULL)`,
+		userID, KindBot).Scan(&has)
+	return has, err
+}
+
 // RevealExtensionCode returns one of userID's own codes in clear: ErrNotFound (none of theirs), ErrCodeRevoked, or
 // ErrNotViewable (not sealed: older than migration 14 or made without a key; or it does not open with a known key).
 func (s *Service) RevealExtensionCode(userID, id int64) (string, error) {

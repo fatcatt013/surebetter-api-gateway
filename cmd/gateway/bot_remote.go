@@ -1074,7 +1074,7 @@ func (b *botHub) remoteAgentHandler(gate *wsGate) http.HandlerFunc {
 		}
 		defer conn.CloseNow()
 		conn.SetReadLimit(remoteAgentReadLimit)
-		client := &Client{conn: conn, principal: p}
+		client := &Client{conn: conn, principal: p} // needs nothing: the agent's sockets stay open without bots (needOf)
 		gate.track(client)
 		defer gate.untrack(client)
 		if !gate.stillValid(p) {
@@ -1143,6 +1143,10 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 			accounts.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+		if !p.Ent.Has(accounts.EntBots) { // the app's side needs bots (the agent's side needs nothing: needOf)
+			accounts.WriteError(w, http.StatusForbidden, "plan_required")
+			return
+		}
 		agentS, window, q := qs.Get("agent"), qs.Get("window"), qs.Get("q")
 		if q == "" && !qs.Has("q") {
 			q = remoteQNormal
@@ -1169,7 +1173,7 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 		}
 		defer conn.CloseNow()
 		conn.SetReadLimit(remoteViewReadLimit)
-		client := &Client{conn: conn, principal: p}
+		client := &Client{conn: conn, principal: p, need: accounts.EntBots} // a plan without bots closes it 1008
 		gate.track(client)
 		defer gate.untrack(client)
 		if !gate.stillValid(p) {

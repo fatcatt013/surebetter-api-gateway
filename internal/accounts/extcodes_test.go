@@ -108,3 +108,35 @@ func TestCodeKind_PrincipalAndTicket(t *testing.T) {
 		t.Fatalf("a ticket must remember the code kind: %+v %v", got, ok)
 	}
 }
+
+// HasBotCode: a bot code that is not revoked, whatever the plan (the plan-end pause pauses only users with an agent).
+func TestHasBotCode(t *testing.T) {
+	s, _, _ := newTestService(t)
+	user, _ := mustUser(t, s, "user@example.com", RoleUser)
+	other, _ := mustUser(t, s, "other@example.com", RoleUser)
+	if has, err := s.HasBotCode(user.UserID); err != nil || has {
+		t.Fatalf("no code: %v %v", has, err)
+	}
+	if _, err := s.CreateCode(user.UserID, "Laptop", KindExtension); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := s.HasBotCode(user.UserID); has {
+		t.Fatal("an extension code is not a bot code")
+	}
+	bot, err := s.CreateCode(user.UserID, "PC", KindBot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if has, err := s.HasBotCode(user.UserID); err != nil || !has {
+		t.Fatalf("bot code: %v %v", has, err)
+	}
+	if has, _ := s.HasBotCode(other.UserID); has {
+		t.Fatal("another user's bot code counts")
+	}
+	if err := s.RevokeExtensionCode(user.UserID, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := s.HasBotCode(user.UserID); has {
+		t.Fatal("a revoked bot code counts")
+	}
+}

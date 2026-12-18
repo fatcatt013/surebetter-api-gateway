@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,19 +174,59 @@ func TestPlan_FeedFollowsThePlan(t *testing.T) {
 	openFeed(t, srv, "/ws/value", cookie(tokens["prematch"])) // Prematch includes value bets
 }
 
+// An extension code's socket needs extension; the agent's own sockets need nothing (architecture note 7: the pause is
+// the bot gate, the agent must stay able to report what it placed); a bot code on the arb feed needs an arb class like
+// any feed socket.
 func TestPlan_CodeSocketsNeedTheirEntitlement(t *testing.T) {
-	srv, svc, db, _, _, _ := newPlanServer(t)
+	srv, svc, db, _, bots, _ := newPlanServer(t)
+	bots.loginsAllowHTTP = true
 	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
 	ext := newCode(t, srv, tok, "extension")
 	bot := newCode(t, srv, tok, "bot")
-	setPlan(t, db, userIDOf(t, svc, tok), "live") // extension, no bots
+	setPlan(t, db, uid, "live") // extension and both arb classes, no bots
 	if _, keys := openFeed(t, srv, "/ws?ticket="+wsTicket(t, srv, ext), nil); len(keys) != 2 {
 		t.Fatalf("extension feed on live: %v", keys)
 	}
-	for _, path := range []string{"/ws?ticket=" + wsTicket(t, srv, bot) + "&feed=0&bot=1", "/ws?ticket=" + wsTicket(t, srv, bot)} {
-		if _, status, err := dial(t, srv, path, nil); err == nil || status != http.StatusForbidden {
-			t.Errorf("bot code without bots %s: %d %v", path, status, err)
+	if _, keys := openFeed(t, srv, "/ws?ticket="+wsTicket(t, srv, bot), nil); len(keys) != 2 {
+		t.Fatalf("bot code's arb feed on live: %v", keys)
+	}
+	openAgentSockets := func(what string) {
+		t.Helper()
+		sock := dialBot(t, srv, bot)
+		if s, b := postStatus(t, srv, bot, tipBetIdle); s != 204 {
+			t.Fatalf("%s: agent status with its bot socket open: %d %s", what, s, b)
 		}
+		sock.Close(websocket.StatusNormalClosure, "")
+		https := http.Header{"X-Forwarded-Proto": {"https"}}
+		remote, status, err := dial(t, srv, "/ws/remote/agent?ticket="+wsTicket(t, srv, bot), https)
+		if err != nil {
+			t.Fatalf("%s: remote agent socket: %d %v", what, status, err)
+		}
+		remote.CloseNow()
+	}
+	openAgentSockets("live plan")
+
+	setPlan(t, db, uid, "") // no plan at all: the agent's sockets still open, its arb feed does not
+	openAgentSockets("no plan")
+	if _, status, err := dial(t, srv, "/ws?ticket="+wsTicket(t, srv, bot), nil); err == nil || status != http.StatusForbidden {
+		t.Errorf("bot code's arb feed without an arb class: %d %v", status, err)
+	}
+}
+
+// The app's side of the remote view needs bots (architecture note 5), with the exact plan_required body.
+func TestPlan_RemoteViewNeedsBots(t *testing.T) {
+	srv, svc, db, _, bots, _ := newPlanServer(t)
+	bots.loginsAllowHTTP = true
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	https := map[string]string{"X-Forwarded-Proto": "https"}
+	path := "/ws/remote/view?agent=999&window=tipsport-1"
+	if s, b := request(t, srv, "GET", path, tok, "", https); s != http.StatusNotFound {
+		t.Fatalf("pro, an agent not theirs: %d %s (want past the plan check)", s, b)
+	}
+	setPlan(t, db, userIDOf(t, svc, tok), "live")
+	if s, b := request(t, srv, "GET", path, tok, "", https); s != http.StatusForbidden || strings.TrimSpace(b) != `{"error":"plan_required"}` {
+		t.Fatalf("remote view without bots: %d %q", s, b)
 	}
 }
 
@@ -218,46 +260,173 @@ func TestPlan_ChangeRecyclesTheFeedAndClosesWhatWasLost(t *testing.T) {
 	expectClosedBy(t, feed, statusPlanChanged, "feed socket losing live")
 	expectClosedBy(t, extFeed, statusPlanChanged, "extension feed losing live")
 	expectNoMessage(t, valueTwin, "value socket keeping value bets")
-	if _, keys := openFeed(t, srv, "/ws", cookie(tok)); !slices.Equal(keys, []string{prematchKey}) {
+	feed, keys := openFeed(t, srv, "/ws", cookie(tok))
+	if !slices.Equal(keys, []string{prematchKey}) {
 		t.Fatalf("reopened feed: %v", keys)
 	}
 
 	setPlan(t, db, uid, "")
 	reg.AccessChanged(uid)
 	expectClosedBy(t, value, websocket.StatusPolicyViolation, "value socket losing value bets")
+	expectClosedBy(t, feed, websocket.StatusPolicyViolation, "feed socket left with no arb class")
 	expectNoMessage(t, stateOnly, "the state-only socket needs no plan")
 }
 
-func TestPlan_LosingBotsPausesThenClosesTheBotSocket(t *testing.T) {
-	old := botCloseDelay
-	botCloseDelay = 50 * time.Millisecond
-	t.Cleanup(func() { botCloseDelay = old })
+// Losing bots pauses the user's bots (today's pause, reason Plan ended) and leaves the agent's socket open: it keeps
+// posting its status and events (architecture note 7). A second plan change without bots mints no new pause.
+func TestPlan_LosingBotsPausesAndTheBotSocketStaysOpen(t *testing.T) {
 	srv, svc, db, reg, bots, _ := newPlanServer(t)
 	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
 	uid := userIDOf(t, svc, tok)
 	app := appSocket(t, srv, tok)
-	bot := startBot(t, srv, newCode(t, srv, tok, "bot"), app)
+	code := newCode(t, srv, tok, "bot")
+	bot := startBot(t, srv, code, app)
 
 	setPlan(t, db, uid, "live") // arbs kept, bots lost
 	reg.AccessChanged(uid)
-	for m := readJSON(t, bot); m["type"] != "pause"; m = readJSON(t, bot) {
-		// other bot messages may come first; readJSON fails the test after 5 s without one
+	m := readJSON(t, bot)
+	for m["type"] != "pause" { // other bot messages may come first; readJSON fails the test after 5 s without one
+		m = readJSON(t, bot)
 	}
-	expectClosedBy(t, bot, websocket.StatusPolicyViolation, "bot socket after the pause")
 	bots.mu.Lock()
-	st := bots.settings[uid]
+	st, id := bots.settings[uid], bots.pauseIDs[uid]
 	bots.mu.Unlock()
-	if !st.Paused || st.PausedReason != planPauseReason {
-		t.Fatalf("settings: paused %v reason %q", st.Paused, st.PausedReason)
+	if !st.Paused || st.PausedReason != planPauseReason || m["id"] != id {
+		t.Fatalf("settings: paused %v reason %q; pause id %v, hub %q", st.Paused, st.PausedReason, m["id"], id)
+	}
+
+	reg.AccessChanged(uid) // again: already paused, the same pause
+	bots.mu.Lock()
+	again := bots.pauseIDs[uid]
+	bots.mu.Unlock()
+	if again != id {
+		t.Fatalf("a second plan change minted a new pause id: %q, was %q", again, id)
+	}
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+		t.Fatalf("agent status after the plan lost bots: %d %s (its bot socket must stay open)", s, b)
+	}
+	// Longer than the 2 s after which the first version closed the bot socket: nothing arrives, no close either.
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	if _, b, err := bot.Read(ctx); err == nil || websocket.CloseStatus(err) != -1 {
+		t.Fatalf("bot socket after the plan lost bots: message %s, err %v (want it open and quiet)", b, err)
+	}
+}
+
+// A user with a bot code is paused when the plan loses bots even with no agent connected; the agent's socket then
+// opens without bots and gets the pause (the same id) on its first protocol-2 status.
+func TestPlan_LosingBotsPausesAnAgentThatIsNotConnected(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	code := newCode(t, srv, tok, "bot")
+	setPlan(t, db, uid, "live")
+	reg.AccessChanged(uid)
+	bots.mu.Lock()
+	st, id := bots.settingsLocked(uid), bots.pauseIDs[uid]
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason || id == "" {
+		t.Fatalf("no agent connected: paused %v reason %q id %q", st.Paused, st.PausedReason, id)
+	}
+	if stored, err := svc.BotSettings(uid); err != nil || !stored.Paused {
+		t.Fatalf("stored settings: %+v %v", stored, err)
+	}
+
+	app := appSocket(t, srv, tok)
+	bot := startBot(t, srv, code, app)
+	m := readJSON(t, bot)
+	for m["type"] != "pause" {
+		m = readJSON(t, bot)
+	}
+	if m["id"] != id {
+		t.Fatalf("pause on the first status: id %v, want %q", m["id"], id)
+	}
+}
+
+// A user without a bot code has no agent to stop: losing bots leaves their settings alone.
+func TestPlan_LosingBotsWithoutABotCodeDoesNotPause(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	newCode(t, srv, tok, "extension")
+	setPlan(t, db, uid, "live")
+	reg.AccessChanged(uid)
+	bots.mu.Lock()
+	st, id := bots.settingsLocked(uid), bots.pauseIDs[uid]
+	bots.mu.Unlock()
+	if st.Paused || id != "" {
+		t.Fatalf("no bot code: paused %v id %q", st.Paused, id)
+	}
+}
+
+// Settings unreadable: the pause is kept in memory (memPause) and a repeated planPause leaves it as it is.
+func TestPlan_PlanPauseInMemoryIsNotRepeated(t *testing.T) {
+	srv, svc, db, _, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	newCode(t, srv, tok, "bot")
+	db.Close() // every read fails from here on
+	bots.planPause(uid)
+	bots.mu.Lock()
+	id, reason := bots.pauseIDs[uid], bots.memPause[uid]
+	bots.mu.Unlock()
+	if id == "" || reason != planPauseReason {
+		t.Fatalf("first plan pause: id %q, memPause %q", id, reason)
+	}
+	bots.planPause(uid)
+	bots.mu.Lock()
+	again := bots.pauseIDs[uid]
+	bots.mu.Unlock()
+	if again != id {
+		t.Fatalf("a repeated plan pause minted a new id: %q, was %q", again, id)
+	}
+}
+
+// A failed entitlement read is retried (5 s, 30 s, 2 min in production), then given up.
+func TestPlan_AccessChangedRetriesAFailedRead(t *testing.T) {
+	var reads, lost atomic.Int32
+	failures := int32(2)
+	reg := newConnRegistry()
+	reg.retry = []time.Duration{time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond}
+	reg.access = func(int64) (accounts.Entitlements, error) {
+		if reads.Add(1) <= failures {
+			return 0, errors.New("database is locked")
+		}
+		return accounts.EntArbsLive, nil
+	}
+	reg.botsLost = func(int64) { lost.Add(1) }
+	reg.AccessChanged(7)
+	waitFor(t, func() bool { return lost.Load() == 1 }, "botsLost after two failed reads")
+	if n := reads.Load(); n != 3 {
+		t.Fatalf("reads: %d, want 3", n)
+	}
+
+	reads.Store(0)
+	lost.Store(0)
+	failures = 100
+	reg.AccessChanged(7)
+	waitFor(t, func() bool { return reads.Load() == 4 }, "the first read and three retries")
+	time.Sleep(50 * time.Millisecond)
+	if n, l := reads.Load(), lost.Load(); n != 4 || l != 0 {
+		t.Fatalf("after giving up: reads %d, botsLost %d", n, l)
+	}
+}
+
+// waitFor polls cond for up to 3 s.
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
 // A plan change between admit and registration runs AccessChanged before the socket is in the registry: the socket
 // re-reads the plan after track and gets the same verdict AccessChanged would have given.
 func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
-	old := botCloseDelay
-	botCloseDelay = 50 * time.Millisecond
-	t.Cleanup(func() { botCloseDelay = old })
 	srv, svc, db, reg, bots, _, gate := newPlanServerGate(t)
 	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
 	uid := userIDOf(t, svc, tok)
@@ -283,7 +452,7 @@ func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
 
 	setPlan(t, db, uid, "pro")
 	changeOnce("") // no arb class at all
-	expectClosedBy(t, open("/ws", cookie(tok)), statusPlanChanged, "feed socket whose plan ended in the window")
+	expectClosedBy(t, open("/ws", cookie(tok)), websocket.StatusPolicyViolation, "feed socket whose plan ended in the window")
 
 	setPlan(t, db, uid, "pro")
 	changeOnce("prematch") // keeps arbs, loses nothing a value socket needs
@@ -296,9 +465,17 @@ func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
 	expectClosedBy(t, open("/ws/value", cookie(tok)), websocket.StatusPolicyViolation, "value socket that lost value bets in the window")
 
 	setPlan(t, db, uid, "pro")
-	changeOnce("live") // bots lost
+	changeOnce("live") // bots lost: the bot socket stays open, the user is paused
 	bot := open("/ws?ticket="+wsTicket(t, srv, botCode)+"&feed=0&bot=1", nil)
-	expectClosedBy(t, bot, websocket.StatusPolicyViolation, "bot socket that lost bots in the window")
+	var s int
+	var b string
+	waitFor(t, func() bool { s, b = postStatus(t, srv, botCode, tipBetIdle); return s != 409 }, "the bot socket attached")
+	if s != 204 {
+		t.Fatalf("agent status after bots were lost in the window: %d %s (its bot socket must stay open)", s, b)
+	}
+	if m := readJSON(t, bot); m["type"] != "pause" {
+		t.Fatalf("bot socket's first message after its first protocol-2 status: %v", m)
+	}
 	bots.mu.Lock()
 	st := bots.settings[uid]
 	bots.mu.Unlock()

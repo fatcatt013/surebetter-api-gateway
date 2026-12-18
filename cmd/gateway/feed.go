@@ -69,17 +69,17 @@ func feedFor(p accounts.Principal, arb bool) uint8 {
 	return feedOf(p.Ent)
 }
 
-// needOf is what p's socket needs to open and to stay open: a bot code's the bots entitlement, an extension code's the
-// extension one, and on the value channel value_bets. A zero principal needs nothing.
+// needOf is what p's socket needs to open and to stay open: an extension code's the extension entitlement, and on the
+// value channel value_bets. A bot code's sockets need nothing of their own (architecture note 7: the agent posts its
+// status and order events only while its bot socket is open, and forgets its code on a 403, so refusing or closing it
+// would lose the results of bets already placed; the plan-end pause is the bot gate); a bot code on the arb feed needs
+// an arb class like any feed socket (feedFor). A zero principal needs nothing.
 func needOf(p accounts.Principal, value bool) accounts.Entitlements {
 	if p.UserID == 0 {
 		return 0
 	}
 	var n accounts.Entitlements
-	switch {
-	case p.CodeID != 0 && p.CodeKind == accounts.KindBot:
-		n |= accounts.EntBots
-	case p.CodeID != 0:
+	if p.CodeID != 0 && p.CodeKind != accounts.KindBot {
 		n |= accounts.EntExtension
 	}
 	if value {
