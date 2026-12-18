@@ -253,6 +253,9 @@ func (s *Service) ReassertBotPauses() ([]int64, error) {
 func (s *Service) RunSubscriptionSweep(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	if _, err := s.RepairMissingSubscriptions(); err != nil {
+		log.Error().Err(err).Msg("subscription repair failed")
+	}
 	s.SweepOnce()
 	for {
 		select {
@@ -278,4 +281,59 @@ func (s *Service) SweepOnce() {
 	} else if len(users) > 0 {
 		log.Debug().Int("users", len(users)).Msg("bot pause re-assert checked (plan without bots)")
 	}
+}
+
+// RepairMissingSubscriptions gives every non-deleted user with no subscriptions row at all the Free · Pro row
+// setupNewAccount gives (same plan and source, its "created" event with the note "repaired", a system audit row
+// subscription.repaired), all in one transaction; the count is logged when > 0. The trap it closes: the gateway rolled back
+// to an image before migrations 27/28, accounts registered meanwhile, then rolled forward. A user with any row, ended
+// ones included (free time removed, expired), is never touched. Idempotent; RunSubscriptionSweep runs it once at start.
+func (s *Service) RepairMissingSubscriptions() (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT u.id, u.email FROM users u WHERE u.deleted_at IS NULL
+		AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.id) ORDER BY u.id`)
+	if err != nil {
+		return 0, err
+	}
+	type miss struct {
+		id    int64
+		email string
+	}
+	var list []miss
+	for rows.Next() {
+		var m miss
+		if err := rows.Scan(&m.id, &m.email); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		list = append(list, m)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(list) == 0 {
+		return 0, nil
+	}
+	planID, err := planIDBySlug(tx, "pro")
+	if err != nil {
+		return 0, err
+	}
+	for _, m := range list {
+		if _, err := s.startFreeSubscription(tx, m.id, planID, nil, SourceInvite, 0, "repaired"); err != nil {
+			return 0, err
+		}
+		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, Action: "subscription.repaired", TargetKind: "user",
+			TargetID: m.id, TargetLabel: m.email, Detail: "No subscription at start; gave Free · Pro"}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	log.Warn().Int("accounts", len(list)).Msg("accounts without a subscription were given Free · Pro")
+	return len(list), nil
 }
