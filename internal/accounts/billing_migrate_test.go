@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -167,6 +168,35 @@ func TestMigrate_28CutOverEveryAccount(t *testing.T) {
 	}
 	if got := billingCounts(t, db); got != "3/6/16/3/3/4/3/1" {
 		t.Fatalf("counts after a re-run = %s", got)
+	}
+	var proID int64
+	if err := db.QueryRow(`SELECT id FROM plans WHERE slug = 'pro'`).Scan(&proID); err != nil {
+		t.Fatal(err)
+	}
+	erows, err := db.Query(`SELECT e.detail_json, e.at = s.started_at FROM subscription_events e
+		JOIN subscriptions s ON s.id = e.subscription_id WHERE e.kind = 'created'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nEvents := 0
+	for erows.Next() {
+		var detail string
+		var atOK bool
+		if err := erows.Scan(&detail, &atOK); err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf(`{"plan_id":%d,"until":null,"cutover":1}`, proID); detail != want || !atOK {
+			t.Errorf("created event detail %s (at = started_at: %v), want %s", detail, atOK, want)
+		}
+		nEvents++
+	}
+	erows.Close()
+	if nEvents != 3 {
+		t.Errorf("created events = %d, want 3", nEvents)
+	}
+	var badKind int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE actor_kind = 'system' AND target_kind <> 'user'`).Scan(&badKind); err != nil || badKind != 0 {
+		t.Errorf("system audit rows with target_kind <> 'user': %d (%v)", badKind, err)
 	}
 }
 

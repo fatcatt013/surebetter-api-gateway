@@ -607,21 +607,28 @@ var migrations = []string{
 	// Prematch trial for 99 Kč; Live most popular; entitlements as the mockup's plan cards), the settings' defaults
 	// (sign-ups invite only, grace 5 days, no 2FA required), and the cut-over: every existing account gets a Free
 	// subscription without end on Pro (source admin_grant, a "created" event, a system audit row), its email counts as
-	// verified, and every admin becomes owner (audited). Every statement is idempotent: running it again changes
-	// nothing (billing_migrate_test.go). Back up accounts.db before deploying it.
-	`INSERT OR IGNORE INTO plans (slug, name, visibility, sort_order, most_popular, trial_days, trial_price, created_at, updated_at) VALUES
-		('prematch', 'Prematch', 'public', 1, 0, 8, 99, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000),
-		('live', 'Live', 'public', 2, 1, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000),
-		('pro', 'Pro', 'public', 3, 0, 0, 0, CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000);
-	INSERT OR IGNORE INTO plan_prices (plan_id, period, amount)
+	// verified, and every admin becomes owner (audited). The statements are idempotent on the data at the
+	// cut-over (running the SQL again changes nothing, billing_migrate_test.go), but migrate() never re-runs a migration
+	// (user_version). The seed inserts are plain INSERT ... WHERE NOT EXISTS, not OR IGNORE, so a row that breaks a
+	// CHECK constraint aborts the migration instead of being skipped. Back up accounts.db before deploying it.
+	`INSERT INTO plans (slug, name, visibility, sort_order, most_popular, trial_days, trial_price, created_at, updated_at)
+		SELECT v.slug, v.name, 'public', v.sort_order, v.most_popular, v.trial_days, v.trial_price,
+			CAST(strftime('%s', 'now') AS INTEGER) * 1000, CAST(strftime('%s', 'now') AS INTEGER) * 1000
+		FROM (
+			SELECT 'prematch' AS slug, 'Prematch' AS name, 1 AS sort_order, 0 AS most_popular, 8 AS trial_days, 99 AS trial_price UNION ALL
+			SELECT 'live', 'Live', 2, 1, 0, 0 UNION ALL
+			SELECT 'pro', 'Pro', 3, 0, 0, 0) v
+		WHERE NOT EXISTS (SELECT 1 FROM plans p WHERE p.slug = v.slug);
+	INSERT INTO plan_prices (plan_id, period, amount)
 		SELECT p.id, v.period, v.amount FROM plans p JOIN (
 			SELECT 'prematch' AS slug, 'monthly' AS period, 990 AS amount UNION ALL
 			SELECT 'prematch', 'quarterly', 2520 UNION ALL
 			SELECT 'live', 'monthly', 1990 UNION ALL
 			SELECT 'live', 'quarterly', 5070 UNION ALL
 			SELECT 'pro', 'monthly', 3990 UNION ALL
-			SELECT 'pro', 'quarterly', 10170) v ON v.slug = p.slug;
-	INSERT OR IGNORE INTO plan_entitlements (plan_id, key)
+			SELECT 'pro', 'quarterly', 10170) v ON v.slug = p.slug
+		WHERE NOT EXISTS (SELECT 1 FROM plan_prices x WHERE x.plan_id = p.id AND x.period = v.period);
+	INSERT INTO plan_entitlements (plan_id, key)
 		SELECT p.id, v.key FROM plans p JOIN (
 			SELECT 'prematch' AS slug, 'arbs_prematch' AS key UNION ALL
 			SELECT 'prematch', 'value_bets' UNION ALL
@@ -638,11 +645,14 @@ var migrations = []string{
 			SELECT 'pro', 'extension' UNION ALL
 			SELECT 'pro', 'telegram_alerts' UNION ALL
 			SELECT 'pro', 'bots' UNION ALL
-			SELECT 'pro', 'statistics') v ON v.slug = p.slug;
-	INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
-		('signup_mode', '"invite_only"', CAST(strftime('%s', 'now') AS INTEGER) * 1000),
-		('grace_days', '5', CAST(strftime('%s', 'now') AS INTEGER) * 1000),
-		('require_2fa', '[]', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
+			SELECT 'pro', 'statistics') v ON v.slug = p.slug
+		WHERE NOT EXISTS (SELECT 1 FROM plan_entitlements x WHERE x.plan_id = p.id AND x.key = v.key);
+	INSERT INTO settings (key, value, updated_at)
+		SELECT v.key, v.value, CAST(strftime('%s', 'now') AS INTEGER) * 1000 FROM (
+			SELECT 'signup_mode' AS key, '"invite_only"' AS value UNION ALL
+			SELECT 'grace_days', '5' UNION ALL
+			SELECT 'require_2fa', '[]') v
+		WHERE NOT EXISTS (SELECT 1 FROM settings x WHERE x.key = v.key);
 	UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL;
 	UPDATE users SET staff_role = 'owner' WHERE role = 'admin' AND staff_role IS NULL;
 	INSERT INTO audit_log (at, actor_kind, action, target_kind, target_id, target_label, detail)
