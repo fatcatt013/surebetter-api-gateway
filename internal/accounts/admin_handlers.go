@@ -155,3 +155,13 @@ func (s *Service) handleRevokeCustomerCode(w http.ResponseWriter, r *http.Reques
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Service) handleListCustomers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	list, err := s.ListCustomers(q.Get("q"), q.Get("status"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
