@@ -30,6 +30,8 @@ func newPlanServer(t *testing.T) (*httptest.Server, *accounts.Service, *sql.DB, 
 	svc.SetConnections(reg)
 	bots := newBotHub(reg, svc)
 	bots.shotsDir = filepath.Join(t.TempDir(), "bot-screenshots")
+	reg.access = svc.Entitlements
+	reg.botsLost = bots.planPause
 	cfg := Config{SnapshotCacheMs: 500, MaxClients: 20}
 	hub := NewHub(cfg)
 	hub.ApplyOpportunity(planPrematchArb)
@@ -176,5 +178,69 @@ func TestPlan_CodeSocketsNeedTheirEntitlement(t *testing.T) {
 		if _, status, err := dial(t, srv, path, nil); err == nil || status != http.StatusForbidden {
 			t.Errorf("bot code without bots %s: %d %v", path, status, err)
 		}
+	}
+}
+
+func TestPlan_ChangeRecyclesTheFeedAndClosesWhatWasLost(t *testing.T) {
+	srv, svc, db, reg, _, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	ext := newCode(t, srv, tok, "extension")
+	feed, _ := openFeed(t, srv, "/ws", cookie(tok))
+	value, _ := openFeed(t, srv, "/ws/value", cookie(tok))
+	extFeed, _ := openFeed(t, srv, "/ws?ticket="+wsTicket(t, srv, ext), nil)
+	stateOnly, _, err := dial(t, srv, "/ws?feed=0", cookie(tok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stateOnly.CloseNow()
+
+	// A timed-out Read closes the connection (nhooyr), so "nothing was sent" is checked on sacrificial twins and the
+	// sockets under test are only read for their close.
+	feedTwin, _ := openFeed(t, srv, "/ws", cookie(tok))
+	valueTwin, _ := openFeed(t, srv, "/ws/value", cookie(tok))
+
+	setPlan(t, db, uid, "pro") // a new row, same entitlements: nothing closes
+	reg.AccessChanged(uid)
+	expectNoMessage(t, feedTwin, "feed socket after a change that kept everything")
+	expectNoMessage(t, valueTwin, "value socket after a change that kept everything")
+	valueTwin, _ = openFeed(t, srv, "/ws/value", cookie(tok)) // the reads above closed the first ones
+
+	setPlan(t, db, uid, "prematch")
+	reg.AccessChanged(uid)
+	expectClosedBy(t, feed, statusPlanChanged, "feed socket losing live")
+	expectClosedBy(t, extFeed, statusPlanChanged, "extension feed losing live")
+	expectNoMessage(t, valueTwin, "value socket keeping value bets")
+	if _, keys := openFeed(t, srv, "/ws", cookie(tok)); !slices.Equal(keys, []string{prematchKey}) {
+		t.Fatalf("reopened feed: %v", keys)
+	}
+
+	setPlan(t, db, uid, "")
+	reg.AccessChanged(uid)
+	expectClosedBy(t, value, websocket.StatusPolicyViolation, "value socket losing value bets")
+	expectNoMessage(t, stateOnly, "the state-only socket needs no plan")
+}
+
+func TestPlan_LosingBotsPausesThenClosesTheBotSocket(t *testing.T) {
+	old := botCloseDelay
+	botCloseDelay = 50 * time.Millisecond
+	t.Cleanup(func() { botCloseDelay = old })
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	app := appSocket(t, srv, tok)
+	bot := startBot(t, srv, newCode(t, srv, tok, "bot"), app)
+
+	setPlan(t, db, uid, "live") // arbs kept, bots lost
+	reg.AccessChanged(uid)
+	for m := readJSON(t, bot); m["type"] != "pause"; m = readJSON(t, bot) {
+		// other bot messages may come first; readJSON fails the test after 5 s without one
+	}
+	expectClosedBy(t, bot, websocket.StatusPolicyViolation, "bot socket after the pause")
+	bots.mu.Lock()
+	st := bots.settings[uid]
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("settings: paused %v reason %q", st.Paused, st.PausedReason)
 	}
 }
