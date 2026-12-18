@@ -57,8 +57,16 @@ func alertText(a botAlert, appURL string, loc *time.Location) string {
 }
 
 // send queues a for userID's linked chat; nothing when the user has no link. Call it outside the hub's locks (it reads
-// the link). A 403 (bot blocked, chat gone) removes the link; other failures are logged (the alert stays in the app).
+// the link and the plan's entitlements; without telegram_alerts nothing is sent). A 403 (bot blocked, chat gone) removes the link; other failures are logged (the alert stays in the app).
 func (t *telegramAlerts) send(userID int64, a botAlert) {
+	ent, err := t.acc.Entitlements(userID)
+	if err != nil {
+		log.Error().Err(err).Int64("user", userID).Msg("telegram alert: entitlements unreadable; alert not sent")
+		return
+	}
+	if !ent.Has(accounts.EntTelegramAlerts) {
+		return // the plan has no Telegram alerts
+	}
 	link, ok, err := t.acc.TelegramLink(userID)
 	if err != nil {
 		log.Error().Err(err).Int64("user", userID).Msg("telegram link read failed; alert not sent")

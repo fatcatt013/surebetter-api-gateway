@@ -118,3 +118,23 @@ func TestTelegramAlerts_403ForAnOlderChatKeepsTheNewLink(t *testing.T) {
 		t.Fatalf("link: %+v %v", l, ok)
 	}
 }
+
+func TestTelegramAlerts_NeedTheTelegramEntitlement(t *testing.T) {
+	svc, uid, db := newAlertsAccountsDB(t)
+	if err := svc.SetTelegramLink(uid, 555); err != nil {
+		t.Fatal(err)
+	}
+	out := &fakeOutbox{}
+	tg := &telegramAlerts{acc: svc, out: out, loc: prague}
+	a := botAlert{Kind: alertWindow, Severity: severityProblem, Title: "Logged out", CreatedAt: 1}
+	setPlan(t, db, uid, "")
+	tg.send(uid, a)
+	if jobs := out.take(); len(jobs) != 0 {
+		t.Fatalf("sent without a plan: %+v", jobs)
+	}
+	setPlan(t, db, uid, "prematch")
+	tg.send(uid, a)
+	if jobs := out.take(); len(jobs) != 1 {
+		t.Fatalf("prematch includes Telegram alerts: %+v", jobs)
+	}
+}
