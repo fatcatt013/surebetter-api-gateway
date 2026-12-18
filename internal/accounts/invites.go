@@ -38,8 +38,9 @@ type InviteInfo struct {
 }
 
 type inviteRow struct {
-	id   int64
-	role string
+	id        int64
+	role      string
+	bootstrap bool
 }
 
 func inviteStatus(now, expiresAt int64, usedAt, revokedAt sql.NullInt64) InviteStatus {
@@ -58,8 +59,8 @@ func (s *Service) inviteByCode(q querier, code string) (inviteRow, InviteStatus,
 	var r inviteRow
 	var exp int64
 	var usedAt, revokedAt sql.NullInt64
-	err := q.QueryRow(`SELECT id, role, expires_at, used_at, revoked_at FROM invites WHERE code_hash = ?`,
-		hashSecret(normalizeCode(code))).Scan(&r.id, &r.role, &exp, &usedAt, &revokedAt)
+	err := q.QueryRow(`SELECT id, role, bootstrap, expires_at, used_at, revoked_at FROM invites WHERE code_hash = ?`,
+		hashSecret(normalizeCode(code))).Scan(&r.id, &r.role, &r.bootstrap, &exp, &usedAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, InviteUnknown, nil
 	}

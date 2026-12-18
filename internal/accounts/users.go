@@ -74,6 +74,9 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 	if _, err := tx.Exec(`UPDATE invites SET used_by = ?, used_at = ? WHERE id = ?`, uid, now, inv.id); err != nil {
 		return Principal{}, "", err
 	}
+	if err := s.setupNewAccount(tx, uid, inv, now); err != nil {
+		return Principal{}, "", err
+	}
 	token, sid, err := s.createSession(tx, uid)
 	if err != nil {
 		return Principal{}, "", err
