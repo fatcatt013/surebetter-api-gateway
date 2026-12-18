@@ -347,3 +347,93 @@ func (s *Service) planSubscribers(id int64) ([]int64, error) {
 	}
 	return out, rows.Err()
 }
+
+// SetPlanArchived archives (hidden from sign-up, no longer most popular, its subscribers keep it) or restores (at the
+// end of the order) plan id, audited (plan.archived / plan.restored). Archiving an archived plan or restoring an
+// offered one changes nothing.
+func (s *Service) SetPlanArchived(a Actor, id int64, archive bool) (PlanView, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return PlanView{}, err
+	}
+	defer tx.Rollback()
+	var name string
+	var archived sql.NullInt64
+	err = tx.QueryRow(`SELECT name, archived_at FROM plans WHERE id = ?`, id).Scan(&name, &archived)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlanView{}, ErrNotFound
+	}
+	if err != nil {
+		return PlanView{}, err
+	}
+	if archived.Valid == archive {
+		return s.planByID(tx, id)
+	}
+	now := s.nowMs()
+	action := "plan.archived"
+	if archive {
+		_, err = tx.Exec(`UPDATE plans SET archived_at = ?, most_popular = 0, updated_at = ? WHERE id = ?`, now, now, id)
+	} else {
+		action = "plan.restored"
+		_, err = tx.Exec(`UPDATE plans SET archived_at = NULL, updated_at = ?,
+			sort_order = (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM plans WHERE archived_at IS NULL) WHERE id = ?`, now, id)
+	}
+	if err != nil {
+		return PlanView{}, err
+	}
+	if err := s.writeAudit(tx, a.entry(action, "plan", id, name, "")); err != nil {
+		return PlanView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PlanView{}, err
+	}
+	return s.planByID(s.db, id)
+}
+
+// ReorderPlans sets the order of the offered (not archived) plans: ids must list each of them once (FieldError "ids"
+// otherwise). Audited (plan.reordered, the names in their new order).
+func (s *Service) ReorderPlans(a Actor, ids []int64) error {
+	rows, err := s.db.Query(`SELECT id, name FROM plans WHERE archived_at IS NULL`)
+	if err != nil {
+		return err
+	}
+	names := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
+			return err
+		}
+		names[id] = name
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	seen := map[int64]bool{}
+	var ordered []string
+	for _, id := range ids {
+		if _, ok := names[id]; !ok || seen[id] {
+			return &FieldError{Field: "ids"}
+		}
+		seen[id] = true
+		ordered = append(ordered, names[id])
+	}
+	if len(ids) != len(names) {
+		return &FieldError{Field: "ids"}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for i, id := range ids {
+		if _, err := tx.Exec(`UPDATE plans SET sort_order = ? WHERE id = ?`, i+1, id); err != nil {
+			return err
+		}
+	}
+	if err := s.writeAudit(tx, a.entry("plan.reordered", "plan", 0, "Plans", strings.Join(ordered, " · "))); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

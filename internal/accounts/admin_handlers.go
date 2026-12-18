@@ -42,3 +42,32 @@ func (s *Service) handleUpdatePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, p)
 }
+
+func (s *Service) handleArchivePlan(archive bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		p, err := s.SetPlanArchived(ActorOf(r), id, archive)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+	}
+}
+
+func (s *Service) handleReorderPlans(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if err := s.ReorderPlans(ActorOf(r), in.IDs); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
