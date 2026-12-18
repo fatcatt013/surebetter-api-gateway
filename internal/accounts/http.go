@@ -253,6 +253,16 @@ func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	return id, true
 }
 
+// pathInt reads path value name as a positive id; 404 not_found otherwise.
+func pathInt(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusNotFound, "not_found")
+		return 0, false
+	}
+	return id, true
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -283,6 +293,7 @@ func internalError(w http.ResponseWriter, err error) {
 func writeServiceError(w http.ResponseWriter, err error) {
 	var locked *LockedError
 	var inv *InviteError
+	var field *FieldError
 	switch {
 	case errors.As(err, &locked):
 		secs := int(math.Ceil(locked.RetryAfter.Seconds()))
@@ -290,6 +301,15 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "locked", "retry_after": secs})
 	case errors.As(err, &inv):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invite_invalid", "reason": inv.Status})
+	case errors.As(err, &field):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_value", "field": field.Field})
+	case errors.Is(err, ErrForbidden):
+		writeErr(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrPaidSubscription), errors.Is(err, ErrNothingToGrant), errors.Is(err, ErrPlanDiffers),
+		errors.Is(err, ErrPlanArchived), errors.Is(err, ErrNotFree), errors.Is(err, ErrNoSubscription),
+		errors.Is(err, ErrSamePlan), errors.Is(err, ErrLastOwner), errors.Is(err, ErrAlreadyStaff),
+		errors.Is(err, ErrVersionExists):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrEmailTaken):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidCredentials):

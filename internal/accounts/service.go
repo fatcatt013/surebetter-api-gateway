@@ -72,6 +72,17 @@ var (
 	ErrBadKind            = errors.New("bad_kind")
 	ErrCodeRevoked        = errors.New("revoked")
 	ErrNotViewable        = errors.New("not_viewable")
+	ErrForbidden          = errors.New("forbidden")
+	ErrPaidSubscription   = errors.New("paid_subscription")
+	ErrNothingToGrant     = errors.New("nothing_to_grant")
+	ErrPlanDiffers        = errors.New("plan_differs")
+	ErrPlanArchived       = errors.New("plan_archived")
+	ErrNotFree            = errors.New("not_free")
+	ErrNoSubscription     = errors.New("no_subscription")
+	ErrSamePlan           = errors.New("same_plan")
+	ErrLastOwner          = errors.New("last_owner")
+	ErrAlreadyStaff       = errors.New("already_staff")
+	ErrVersionExists      = errors.New("version_exists")
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.
@@ -83,6 +94,11 @@ func (e *LockedError) Error() string { return "locked" }
 type InviteError struct{ Status InviteStatus }
 
 func (e *InviteError) Error() string { return "invite_invalid: " + string(e.Status) }
+
+// FieldError: an input field is missing or out of range. Answered 400 {"error":"invalid_value","field":<field>}.
+type FieldError struct{ Field string }
+
+func (e *FieldError) Error() string { return "invalid_value: " + e.Field }
 
 // Service is the accounts API over one SQLite database.
 type Service struct {

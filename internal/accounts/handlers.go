@@ -17,7 +17,9 @@ func (s *Service) Handler() http.Handler {
 	open := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, h) }
 	auth := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.RequireAuth(h)) }
 	session := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.RequireSession(h)) }
-	admin := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.RequireAdmin(h)) }
+	staff := func(perm Permission, pattern string, h http.HandlerFunc) {
+		mux.Handle(pattern, s.RequireStaff(perm, h))
+	}
 
 	open("POST /api/auth/invite/check", s.handleInviteCheck)
 	open("POST /api/auth/register", s.handleRegister)
@@ -36,13 +38,14 @@ func (s *Service) Handler() http.Handler {
 	session("DELETE /api/me/extension-codes/{id}", s.handleRevokeCode)
 	mux.Handle("GET /api/me/extension-codes/{id}/code", s.requireSecure(s.RequireSession(http.HandlerFunc(s.handleRevealCode))))
 
-	admin("GET /api/admin/invites", s.handleListInvites)
-	admin("POST /api/admin/invites", s.handleCreateInvite)
-	admin("DELETE /api/admin/invites/{id}", s.handleRevokeInvite)
-	admin("GET /api/admin/users", s.handleListUsers)
-	admin("POST /api/admin/users/{id}/disable", s.handleSetDisabled(true))
-	admin("POST /api/admin/users/{id}/enable", s.handleSetDisabled(false))
-	admin("POST /api/admin/users/{id}/reset", s.handleCreateReset)
+	staff(PermInvites, "GET /api/admin/invites", s.handleListInvites)
+	staff(PermInvites, "POST /api/admin/invites", s.handleCreateInvite)
+	staff(PermInvites, "DELETE /api/admin/invites/{id}", s.handleRevokeInvite)
+	staff(PermCustomersView, "GET /api/admin/users", s.handleListUsers)
+	staff(PermDisable, "POST /api/admin/users/{id}/disable", s.handleSetDisabled(true))
+	staff(PermDisable, "POST /api/admin/users/{id}/enable", s.handleSetDisabled(false))
+	staff(PermResets, "POST /api/admin/users/{id}/reset", s.handleCreateReset)
+	// Phase 1b admin API (admin_handlers.go); later tasks add their routes below this line.
 	return CSRF(mux)
 }
 
@@ -275,7 +278,7 @@ func (s *Service) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	inv, err := s.CreateInvite(principal(r).UserID, in.Role)
+	inv, err := s.CreateInviteAs(ActorOf(r), in.Role)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -288,7 +291,7 @@ func (s *Service) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.RevokeInvite(id); err != nil {
+	if err := s.RevokeInviteAs(ActorOf(r), id); err != nil {
 		writeServiceError(w, err)
 		return
 	}
@@ -310,7 +313,13 @@ func (s *Service) handleSetDisabled(disabled bool) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if err := s.SetDisabled(principal(r).UserID, id, disabled); err != nil {
+		var in struct {
+			Reason string `json:"reason"`
+		}
+		if !decodeJSON(w, r, &in, smallBody) {
+			return
+		}
+		if err := s.DisableUser(ActorOf(r), id, disabled, in.Reason); err != nil {
 			writeServiceError(w, err)
 			return
 		}
@@ -323,7 +332,7 @@ func (s *Service) handleCreateReset(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	reset, err := s.CreateReset(principal(r).UserID, id)
+	reset, err := s.CreateResetAs(ActorOf(r), id)
 	if err != nil {
 		writeServiceError(w, err)
 		return
