@@ -82,3 +82,20 @@ func setPlanForTest(t *testing.T, s *Service, userID int64, slug string, until *
 		t.Fatal(err)
 	}
 }
+
+// setStaffForTest gives userID staff role staff ("" = a customer), users.role in step.
+func setStaffForTest(t *testing.T, s *Service, userID int64, staff string) {
+	t.Helper()
+	if _, err := s.db.Exec(`UPDATE users SET staff_role = ?, role = ? WHERE id = ?`, nullString(staff), legacyRole(staff), userID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// staffUser creates a signed-in user with staff role staff ("" = a customer) and returns its id and the headers for
+// a.call (its session cookie, and X-Real-IP 185.62.40.17 as nginx would send).
+func staffUser(t *testing.T, s *Service, email, staff string) (int64, map[string]string) {
+	t.Helper()
+	p, token := mustUser(t, s, email, RoleUser)
+	setStaffForTest(t, s, p.UserID, staff)
+	return p.UserID, map[string]string{"Cookie": CookieName + "=" + token, "X-Real-IP": "185.62.40.17"}
+}
