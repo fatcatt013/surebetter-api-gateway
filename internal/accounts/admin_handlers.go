@@ -307,3 +307,42 @@ func (s *Service) handleSetStaffRole(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Service) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	st, err := s.Settings()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Service) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var in SettingsInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	st, err := s.UpdateSettings(ActorOf(r), in)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Service) handlePublishTerms(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Kind    string `json:"kind"`
+		Version string `json:"version"`
+		URL     string `json:"url"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	v, err := s.PublishTerms(ActorOf(r), in.Kind, in.Version, in.URL)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, v)
+}
