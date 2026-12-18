@@ -58,3 +58,32 @@ func patchPayload(ops []PatchOp) []byte {
 	}
 	return b
 }
+
+// feedFor is the feed classes p's socket or snapshot gets: everything for a zero principal (AUTH_REQUIRED off and
+// nobody signed in, as before plans) and on the value channel (gated by value_bets in needOf), else the account's arb
+// classes (0 = none: refused).
+func feedFor(p accounts.Principal, arb bool) uint8 {
+	if p.UserID == 0 || !arb {
+		return feedAll
+	}
+	return feedOf(p.Ent)
+}
+
+// needOf is what p's socket needs to open and to stay open: a bot code's the bots entitlement, an extension code's the
+// extension one, and on the value channel value_bets. A zero principal needs nothing.
+func needOf(p accounts.Principal, value bool) accounts.Entitlements {
+	if p.UserID == 0 {
+		return 0
+	}
+	var n accounts.Entitlements
+	switch {
+	case p.CodeID != 0 && p.CodeKind == accounts.KindBot:
+		n |= accounts.EntBots
+	case p.CodeID != 0:
+		n |= accounts.EntExtension
+	}
+	if value {
+		n |= accounts.EntValueBets
+	}
+	return n
+}

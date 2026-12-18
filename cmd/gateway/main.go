@@ -783,6 +783,17 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		// The plan (spec "Entitlements and enforcement"): the code's and the channel's entitlements, and on a feed at
+		// least one arb class.
+		need := needOf(principal, !notify)
+		var feed uint8
+		if !feedOff {
+			feed = feedFor(principal, notify)
+		}
+		if !principal.Ent.Has(need) || (!feedOff && feed == 0) {
+			accounts.WriteError(w, http.StatusForbidden, "plan_required")
+			return
+		}
 
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			// Origin is checked by gate.admit for cookie sessions; tickets come from the
@@ -801,7 +812,8 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 
 		client := &Client{conn: conn, send: make(chan []byte, 64), principal: principal, notify: notify,
 			cid: accounts.ValidClientID(q.Get("cid")), bot: botSocket,
-			secure: secureRequest(r, gate != nil && gate.bots != nil && gate.bots.loginsAllowHTTP), ip: accounts.ClientIP(r)}
+			secure: secureRequest(r, gate != nil && gate.bots != nil && gate.bots.loginsAllowHTTP), ip: accounts.ClientIP(r),
+			feed: feed, need: need}
 		if !feedOff {
 			hub.Register(client)
 			defer hub.Unregister(client)
@@ -819,7 +831,7 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 
 		if !feedOff {
 			// Send initial full snapshot
-			snapshot := hub.Snapshot()
+			snapshot := hub.SnapshotFor(feed)
 			msg := WSMessage{Type: "snapshot", Data: snapshot}
 			if err := wsjson.Write(ctx, conn, msg); err != nil {
 				log.Error().Err(err).Msg("Failed to send snapshot")
@@ -831,10 +843,18 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 	}
 }
 
-func snapshotHandler[T any](hub *StateHub[T]) http.HandlerFunc {
+// snapshotHandler serves a hub's snapshot: the arb one filtered by the account's arb classes, the value one with
+// value_bets; 403 plan_required without.
+func snapshotHandler[T any](hub *StateHub[T], arb bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := accounts.PrincipalFrom(r.Context())
+		feed := feedFor(p, arb)
+		if !p.Ent.Has(needOf(p, !arb)) || feed == 0 {
+			accounts.WriteError(w, http.StatusForbidden, "plan_required")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(hub.Snapshot())
+		w.Write(hub.SnapshotFor(feed))
 	}
 }
 
@@ -878,8 +898,8 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 	}
 	mux.HandleFunc("/ws", wsHandler(hub, gate, true))
 	mux.HandleFunc("/ws/value", wsHandler(valueHub, gate, false))
-	mux.Handle("/api/arb/snapshot", gate.protect(snapshotHandler(hub)))
-	mux.Handle("/api/value/snapshot", gate.protect(snapshotHandler(valueHub)))
+	mux.Handle("/api/arb/snapshot", gate.protect(snapshotHandler(hub, true)))
+	mux.Handle("/api/value/snapshot", gate.protect(snapshotHandler(valueHub, false)))
 	mux.Handle("/api/telegram/", gate.adminOnly(telegram.Handler(tg, requestUserID)))
 	if gate != nil && gate.acc != nil {
 		accountsAPI := gate.acc.Handler()

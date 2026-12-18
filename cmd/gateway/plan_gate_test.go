@@ -1,0 +1,180 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"nhooyr.io/websocket"
+
+	"github.com/surebetter/api-gateway/internal/accounts"
+)
+
+// newPlanServer is a gateway with accounts, bots and the arb hub, holding one prematch and one live arb.
+func newPlanServer(t *testing.T) (*httptest.Server, *accounts.Service, *sql.DB, *connRegistry, *botHub, *Hub) {
+	t.Helper()
+	db, err := accounts.OpenDB(filepath.Join(t.TempDir(), "accounts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	svc := accounts.NewService(db, nil)
+	reg := newConnRegistry()
+	svc.SetConnections(reg)
+	bots := newBotHub(reg, svc)
+	bots.shotsDir = filepath.Join(t.TempDir(), "bot-screenshots")
+	cfg := Config{SnapshotCacheMs: 500, MaxClients: 20}
+	hub := NewHub(cfg)
+	hub.ApplyOpportunity(planPrematchArb)
+	hub.ApplyOpportunity(planLiveArb)
+	srv := httptest.NewServer(newMux(hub, NewValueHub(cfg), nil, &wsGate{acc: svc, reg: reg, required: true, bots: bots}))
+	t.Cleanup(srv.Close)
+	return srv, svc, db, reg, bots, hub
+}
+
+// setPlan ends userID's current subscription and, unless slug is "", starts a Free one without end on that plan.
+func setPlan(t *testing.T, db *sql.DB, userID int64, slug string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = 1 WHERE user_id = ? AND ended_at IS NULL`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if slug == "" {
+		return
+	}
+	res, err := db.Exec(`INSERT INTO subscriptions (user_id, plan_id, state, source, started_at, updated_at)
+		SELECT ?, id, 'free', 'admin_grant', 1, 1 FROM plans WHERE slug = ?`, userID, slug)
+	if n, _ := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("set plan %s: %v (%d rows)", slug, err, n)
+	}
+}
+
+// addPlan creates a plan with the given entitlement keys (no prices: never sold, test only).
+func addPlan(t *testing.T, db *sql.DB, slug string, keys ...string) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO plans (slug, name, created_at, updated_at) VALUES (?, ?, 1, 1)`, slug, slug); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if _, err := db.Exec(`INSERT INTO plan_entitlements (plan_id, key) SELECT id, ? FROM plans WHERE slug = ?`, k, slug); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func readMsg(t *testing.T, conn *websocket.Conn) WSMessage {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, b, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var m WSMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("not a message: %s", b)
+	}
+	return m
+}
+
+func dataKeys(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("not an object: %s", raw)
+	}
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// openFeed dials path with hdr and returns the socket and its snapshot's keys.
+func openFeed(t *testing.T, srv *httptest.Server, path string, hdr http.Header) (*websocket.Conn, []string) {
+	t.Helper()
+	conn, status, err := dial(t, srv, path, hdr)
+	if err != nil {
+		t.Fatalf("%s: %d %v", path, status, err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	m := readMsg(t, conn)
+	if m.Type != "snapshot" {
+		t.Fatalf("%s: first message %s", path, m.Type)
+	}
+	return conn, dataKeys(t, m.Data)
+}
+
+func TestPlan_FeedFollowsThePlan(t *testing.T) {
+	srv, svc, db, _, _, hub := newPlanServer(t)
+	addPlan(t, db, "liveonly", "arbs_live")
+	tokens := map[string]string{}
+	for _, slug := range []string{"prematch", "liveonly", "pro", ""} {
+		tok := newUser(t, svc, "u-"+slug+"@example.com", accounts.RoleUser)
+		if slug != "pro" {
+			setPlan(t, db, userIDOf(t, svc, tok), slug)
+		}
+		tokens[slug] = tok
+	}
+	pre, preKeys := openFeed(t, srv, "/ws", cookie(tokens["prematch"]))
+	live, liveKeys := openFeed(t, srv, "/ws", cookie(tokens["liveonly"]))
+	pro, proKeys := openFeed(t, srv, "/ws", cookie(tokens["pro"]))
+	if !slices.Equal(preKeys, []string{prematchKey}) || !slices.Equal(liveKeys, []string{liveKey}) || len(proKeys) != 2 {
+		t.Fatalf("snapshots: prematch %v, live %v, pro %v", preKeys, liveKeys, proKeys)
+	}
+	hub.BroadcastPatch([]PatchOp{hub.ApplyOpportunity(planPrematchArb), hub.ApplyOpportunity(planLiveArb)})
+	if m := readMsg(t, pre); len(m.Ops) != 1 || m.Ops[0].Path != "/arb/"+prematchKey {
+		t.Errorf("prematch patch: %+v", m.Ops)
+	}
+	if m := readMsg(t, live); len(m.Ops) != 1 || m.Ops[0].Path != "/arb/"+liveKey {
+		t.Errorf("live patch: %+v", m.Ops)
+	}
+	if m := readMsg(t, pro); len(m.Ops) != 2 {
+		t.Errorf("pro patch: %+v", m.Ops)
+	}
+	if s, b := request(t, srv, "GET", "/api/arb/snapshot", tokens["prematch"], "", nil); s != 200 || !slices.Equal(dataKeys(t, []byte(b)), []string{prematchKey}) {
+		t.Errorf("prematch snapshot endpoint: %d %s", s, b)
+	}
+
+	// No plan: no feed, no value bets, no snapshots; the feed-off socket (state messages) still opens.
+	none := tokens[""]
+	for _, path := range []string{"/ws", "/ws/value"} {
+		if _, status, err := dial(t, srv, path, cookie(none)); err == nil || status != http.StatusForbidden {
+			t.Errorf("no plan %s: %d %v", path, status, err)
+		}
+	}
+	for _, path := range []string{"/api/arb/snapshot", "/api/value/snapshot"} {
+		if s, b := request(t, srv, "GET", path, none, "", nil); s != 403 || !strings.Contains(b, `"plan_required"`) {
+			t.Errorf("no plan %s: %d %s", path, s, b)
+		}
+	}
+	conn, status, err := dial(t, srv, "/ws?feed=0", cookie(none))
+	if err != nil {
+		t.Fatalf("no plan feed-off socket: %d %v", status, err)
+	}
+	conn.CloseNow()
+	openFeed(t, srv, "/ws/value", cookie(tokens["prematch"])) // Prematch includes value bets
+}
+
+func TestPlan_CodeSocketsNeedTheirEntitlement(t *testing.T) {
+	srv, svc, db, _, _, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	ext := newCode(t, srv, tok, "extension")
+	bot := newCode(t, srv, tok, "bot")
+	setPlan(t, db, userIDOf(t, svc, tok), "live") // extension, no bots
+	if _, keys := openFeed(t, srv, "/ws?ticket="+wsTicket(t, srv, ext), nil); len(keys) != 2 {
+		t.Fatalf("extension feed on live: %v", keys)
+	}
+	for _, path := range []string{"/ws?ticket=" + wsTicket(t, srv, bot) + "&feed=0&bot=1", "/ws?ticket=" + wsTicket(t, srv, bot)} {
+		if _, status, err := dial(t, srv, path, nil); err == nil || status != http.StatusForbidden {
+			t.Errorf("bot code without bots %s: %d %v", path, status, err)
+		}
+	}
+}
