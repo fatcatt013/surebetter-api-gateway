@@ -90,9 +90,12 @@ const (
 // default 5 days, so the feed stays on through FAPI's 5 daily retries).
 const DefaultGraceDays = 5
 
-// effectiveState is a current subscription's state at now (Unix ms). Free time ends at its end (NULL = never). A paid
-// subscription (trialing, active, past due) past its period end is past due for grace, then expired; one with
-// cancel_at is "cancels" until then, expired after. Ended states stay as they are; anything unknown is expired.
+// effectiveState is a current subscription's state at now (Unix ms). Free time ends at its end (NULL = never; cancel_at
+// is ignored). A paid subscription (trialing, active, past due) fails closed: without a period end it is expired
+// (unless cancel_at is still ahead). Past its period end it is past due for grace, then expired. cancel_at only
+// shortens access: while now < cancel_at (and the period end is NULL or ahead) it is "cancels", from cancel_at on it
+// is expired, and a period end already passed with cancel_at still ahead falls to the period-end and grace logic.
+// Ended states stay as they are; anything unknown is expired.
 func effectiveState(stored string, periodEnd, cancelAt sql.NullInt64, now int64, grace time.Duration) string {
 	switch stored {
 	case StateFree:
@@ -102,12 +105,17 @@ func effectiveState(stored string, periodEnd, cancelAt sql.NullInt64, now int64,
 		return StateFree
 	case StateTrialing, StateActive, StatePastDue:
 		if cancelAt.Valid {
-			if now < cancelAt.Int64 {
+			if now >= cancelAt.Int64 {
+				return StateExpired
+			}
+			if !periodEnd.Valid || now < periodEnd.Int64 {
 				return StateCancels
 			}
+		}
+		if !periodEnd.Valid {
 			return StateExpired
 		}
-		if !periodEnd.Valid || now < periodEnd.Int64 {
+		if now < periodEnd.Int64 {
 			return stored
 		}
 		if now < periodEnd.Int64+grace.Milliseconds() {
@@ -130,10 +138,11 @@ func entitledState(st string) bool {
 	return false
 }
 
-// graceOf reads the grace_days setting (a JSON number of days); missing, negative or malformed → DefaultGraceDays.
+// graceOf reads the grace_days setting (a decimal integer of days, 0-30); anything else
+// (missing, negative, above 30 or malformed) → DefaultGraceDays.
 func graceOf(v string) time.Duration {
 	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 0 {
+	if err != nil || n < 0 || n > 30 {
 		n = DefaultGraceDays
 	}
 	return time.Duration(n) * 24 * time.Hour
