@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 // Entitlements is a set of entitlement keys (spec "Entitlements and enforcement"), one bit each. The plan of the
@@ -191,3 +193,15 @@ func (s *Service) fillAccess(p *Principal) error {
 // authenticates: its surfaces (the bot socket, the remote agent socket, /api/me/bot*) check bots in cmd/gateway, so an
 // agent whose account lost bots mid-order can still report what it placed.
 func codeAllowed(kind string, ent Entitlements) bool { return kind == KindBot || ent.Has(EntExtension) }
+
+// fillCodeAccess is fillAccess for a code principal: a bot code needs no entitlement, so a failed read is logged and
+// the code goes on with none (Ent 0, no staff role); an extension code fails closed as before.
+func (s *Service) fillCodeAccess(p *Principal) error {
+	err := s.fillAccess(p)
+	if err != nil && p.CodeKind == KindBot {
+		log.Warn().Err(err).Int64("code", p.CodeID).Msg("bot code access read failed, continuing without entitlements")
+		p.StaffRole, p.Ent = "", 0
+		return nil
+	}
+	return err
+}

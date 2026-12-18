@@ -338,7 +338,7 @@ func (s *Service) AuthenticateCode(code string) (Principal, bool, error) {
 		}
 	}
 	p.Onboarded = onboarded.Valid
-	if err := s.fillAccess(&p); err != nil {
+	if err := s.fillCodeAccess(&p); err != nil {
 		return Principal{}, false, err
 	}
 	if !codeAllowed(p.CodeKind, p.Ent) {

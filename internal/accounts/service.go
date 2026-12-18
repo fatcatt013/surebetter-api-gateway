@@ -132,7 +132,7 @@ func (s *Service) RedeemTicket(t string) (Principal, bool) {
 	if !s.StillValid(p) {
 		return Principal{}, false
 	}
-	if err := s.fillAccess(&p); err != nil {
+	if err := s.fillCodeAccess(&p); err != nil {
 		log.Error().Err(err).Msg("ticket access read failed")
 		return Principal{}, false
 	}
@@ -150,7 +150,7 @@ func (s *Service) StillValid(p Principal) bool {
 	if err != nil || n == 0 {
 		return false
 	}
-	if p.CodeID != 0 {
+	if p.CodeID != 0 && p.CodeKind != KindBot {
 		ent, err := s.Entitlements(p.UserID)
 		if err != nil || !codeAllowed(p.CodeKind, ent) {
 			return false

@@ -166,3 +166,43 @@ func TestRequireEntitlement(t *testing.T) {
 		t.Fatalf("prematch: %d %s", code, b)
 	}
 }
+
+// A failed entitlement read never refuses a bot code (it needs none); an extension code fails closed.
+func TestBotCode_IgnoresAccessReadError(t *testing.T) {
+	s, _, _ := newTestService(t)
+	p, _ := mustUser(t, s, "botread@example.com", RoleUser)
+	bot, err := s.CreateCode(p.UserID, "bot", KindBot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := s.CreateCode(p.UserID, "ext", KindExtension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	botP := Principal{UserID: p.UserID, CodeID: bot.ID, CodeKind: KindBot}
+	extP := Principal{UserID: p.UserID, CodeID: ext.ID, CodeKind: KindExtension}
+	botTk, extTk := s.IssueTicket(botP), s.IssueTicket(extP)
+	// Only the access query reads settings (grace_days); the code lookup does not.
+	if _, err := s.db.Exec(`ALTER TABLE settings RENAME TO settings_gone`); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := s.AuthenticateCode(bot.Code)
+	if err != nil || !ok || got.CodeID != bot.ID || got.Ent != 0 || got.StaffRole != "" {
+		t.Fatalf("bot code authenticate: %+v %v %v", got, ok, err)
+	}
+	if !s.StillValid(botP) {
+		t.Fatal("bot code not valid on an access read error")
+	}
+	if got, ok := s.RedeemTicket(botTk); !ok || got.CodeID != bot.ID || got.Ent != 0 {
+		t.Fatalf("bot ticket: %+v %v", got, ok)
+	}
+	if _, ok, err := s.AuthenticateCode(ext.Code); ok || err == nil {
+		t.Fatalf("extension code must fail closed: %v %v", ok, err)
+	}
+	if s.StillValid(extP) {
+		t.Fatal("extension code valid on an access read error")
+	}
+	if _, ok := s.RedeemTicket(extTk); ok {
+		t.Fatal("extension ticket redeemed on an access read error")
+	}
+}
