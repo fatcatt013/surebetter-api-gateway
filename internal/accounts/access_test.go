@@ -3,6 +3,10 @@ package accounts
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,5 +123,46 @@ func TestCodes_FollowThePlan(t *testing.T) {
 	}
 	if code, b := a.call(newClient(), "POST", "/api/me/extension-codes", map[string]string{"kind": KindExtension}, ck); code != 403 || obj(t, b)["error"] != "plan_required" {
 		t.Fatalf("no plan: extension code %d %s", code, b)
+	}
+}
+
+func TestRequireEntitlement(t *testing.T) {
+	s, _, _ := newTestService(t)
+	srv := httptest.NewServer(s.RequireEntitlement(EntStatistics, s.RequireSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"user": principal(r).UserID})
+	}))))
+	t.Cleanup(srv.Close)
+	get := func(hdr map[string]string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", srv.URL, nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	p, token := mustUser(t, s, "u@example.com", RoleUser)
+	ck := map[string]string{"Cookie": CookieName + "=" + token}
+	if code, b := get(ck); code != 200 || !strings.Contains(b, fmt.Sprintf(`"user":%d`, p.UserID)) {
+		t.Fatalf("pro: %d %s", code, b)
+	}
+	if code, b := get(nil); code != 401 || !strings.Contains(b, "unauthorized") {
+		t.Fatalf("anonymous goes to the inner check: %d %s", code, b)
+	}
+	ext, err := s.CreateCode(p.UserID, "", KindExtension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, b := get(map[string]string{"Authorization": "Bearer " + ext.Code}); code != 403 || !strings.Contains(b, "session_required") {
+		t.Fatalf("pro extension code reaches the inner session check: %d %s", code, b)
+	}
+	setPlanForTest(t, s, p.UserID, "prematch", nil)
+	if code, b := get(ck); code != 403 || !strings.Contains(b, "plan_required") {
+		t.Fatalf("prematch: %d %s", code, b)
 	}
 }

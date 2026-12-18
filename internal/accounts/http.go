@@ -53,9 +53,14 @@ func (s *Service) Authenticate(r *http.Request) (Principal, bool, error) {
 	return s.AuthenticateSession(c.Value)
 }
 
-// RequireAuth admits a session cookie or an extension code.
+// RequireAuth admits a session cookie or an extension code. A principal an outer middleware of this package already
+// resolved (RequireEntitlement) is used as it is, so a request authenticates once.
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := PrincipalFrom(r.Context()); ok {
+			next.ServeHTTP(w, r)
+			return
+		}
 		p, ok, err := s.Authenticate(r)
 		if err != nil {
 			internalError(w, err)
@@ -63,6 +68,29 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 		}
 		if !ok {
 			writeErr(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+	})
+}
+
+// RequireEntitlement lets a request through when its credential's account has every entitlement in need; a signed-in
+// account without them gets 403 plan_required. A request without a valid credential passes on untouched, so the
+// routes behind keep their own answers and their order (401, session_required, bot_code_required, the bot logins'
+// gates). The principal it resolved stays on the request for RequireAuth.
+func (s *Service) RequireEntitlement(need Entitlements, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok, err := s.Authenticate(r)
+		if err != nil {
+			internalError(w, err)
+			return
+		}
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !p.Ent.Has(need) {
+			writeErr(w, http.StatusForbidden, ErrPlanRequired.Error())
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
