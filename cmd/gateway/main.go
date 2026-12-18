@@ -925,18 +925,18 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		mux.Handle("/api/auth/", accountsAPI)
 		mux.Handle("/api/me/", accountsAPI)
 		mux.Handle("/api/admin/", accountsAPI)
-		mux.Handle("/api/stats/", newStatsAPI(gate.acc))
+		mux.Handle("/api/stats/", gate.acc.RequireEntitlement(accounts.EntStatistics, newStatsAPI(gate.acc)))
 		if gate.rdb != nil {
 			// More specific than /api/me/: Check score (matchstats.go).
 			mux.Handle("/api/me/matchstats/", newMatchStatsAPI(gate.acc, gate.rdb))
 		}
 		// More specific than /api/me/, so these win over the accounts API.
-		botAPI := newBotAPI(gate.acc, gate.bots)
+		botAPI := botGate(gate.acc, newBotAPI(gate.acc, gate.bots))
 		mux.Handle("/api/me/bot", botAPI)
 		mux.Handle("/api/me/bot/", botAPI)
 		// The IP check page and its result (bot_ipcheck.go): public, no session, no CSRF.
 		mux.Handle("/api/ipcheck/", newIPCheckAPI(gate.bots))
-		tgMe := newTelegramMeAPI(gate.acc, gate.bots.tg)
+		tgMe := gate.acc.RequireEntitlement(accounts.EntTelegramAlerts, newTelegramMeAPI(gate.acc, gate.bots.tg))
 		mux.Handle("/api/me/telegram", tgMe)
 		mux.Handle("/api/me/telegram/", tgMe)
 		// Remote view, watch only (bot_remote.go). Exact patterns, like "/ws".

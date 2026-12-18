@@ -97,6 +97,27 @@ func (s *Service) RequireEntitlement(need Entitlements, next http.Handler) http.
 	})
 }
 
+// RequireEntitlementExceptBotCode is RequireEntitlement, except that a bot code passes without the entitlement: the
+// agent reports what it placed and must never be refused for its owner's plan (the pause is the gate).
+func (s *Service) RequireEntitlementExceptBotCode(need Entitlements, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, ok, err := s.Authenticate(r)
+		if err != nil {
+			internalError(w, err)
+			return
+		}
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !p.Ent.Has(need) && !(p.CodeID != 0 && p.CodeKind == KindBot) {
+			writeErr(w, http.StatusForbidden, ErrPlanRequired.Error())
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+	})
+}
+
 // RequireSession admits only a signed-in browser session (extension codes are read-only).
 func (s *Service) RequireSession(next http.Handler) http.Handler {
 	return s.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

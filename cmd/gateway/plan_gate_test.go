@@ -537,3 +537,72 @@ func TestPlan_SweepReassertsTheBotPause(t *testing.T) {
 		t.Fatalf("pause id changed %q -> %q", id, again)
 	}
 }
+
+func TestPlan_HTTPSurfacesNeedTheirEntitlement(t *testing.T) {
+	srv, svc, db, _, bots, _ := newPlanServer(t)
+	bots.loginsAllowHTTP = true
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	bot := newCode(t, srv, tok, "bot")
+	ext := newCode(t, srv, tok, "extension")
+	for _, path := range []string{"/api/stats/arbs", "/api/me/bot", "/api/me/bot/settings", "/api/me/telegram"} {
+		if s, b := request(t, srv, "GET", path, tok, "", nil); s != 200 {
+			t.Errorf("pro %s: %d %s", path, s, b)
+		}
+	}
+	// A session with bots: unchanged (a resume and an order reach their handlers, whatever those answer).
+	if s, b := request(t, srv, "POST", "/api/me/bot/orders", tok, `{}`, nil); s == 403 && strings.Contains(b, "plan_required") {
+		t.Errorf("pro order: %d %s", s, b)
+	}
+	setPlan(t, db, uid, "prematch") // telegram alerts, no bots, no statistics
+	for path, want := range map[string]int{"/api/stats/arbs": 403, "/api/stats/arbs.csv": 403, "/api/me/bot": 403,
+		"/api/me/bot/settings": 403, "/api/me/bot/orders": 403, "/api/me/bot/agents": 403, "/api/me/telegram": 200} {
+		s, b := request(t, srv, "GET", path, tok, "", nil)
+		if s != want || (want == 403 && !strings.Contains(b, `"plan_required"`)) {
+			t.Errorf("prematch %s: %d %s, want %d", path, s, b, want)
+		}
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{"PUT", "/api/me/bot/settings", `{}`}, {"POST", "/api/me/bot/orders", `{}`},
+		{"POST", "/api/me/bot/auto/resume", `{}`}, {"PUT", "/api/me/bot/auto", `{}`},
+	} {
+		if s, b := request(t, srv, c.method, c.path, tok, c.body, nil); s != 403 || !strings.Contains(b, `"plan_required"`) {
+			t.Errorf("session without bots %s %s: %d %s", c.method, c.path, s, b)
+		}
+	}
+	// An extension code is not the agent: it needs bots too.
+	if s, b := request(t, srv, "GET", "/api/me/bot", "", "", bearer(ext)); s != 403 || !strings.Contains(b, `"plan_required"`) {
+		t.Errorf("extension code without bots: %d %s", s, b)
+	}
+	if s, _ := request(t, srv, "GET", "/api/me/bot", "", "", nil); s != 401 {
+		t.Errorf("anonymous /api/me/bot: %d", s)
+	}
+	// The agent (bot code) keeps reporting without bots: never refused for the plan.
+	for _, c := range []struct{ method, path, body string }{
+		{"POST", "/api/me/bot/status", `{"books":[]}`}, {"POST", "/api/me/bot/events", `{}`},
+		{"POST", "/api/me/bot/results", `{}`}, {"GET", "/api/me/bot/results/open", ""},
+		{"POST", "/api/me/bot/logs", `{}`}, {"GET", "/api/me/bot/routine", ""},
+		{"GET", "/api/me/bot/orders/x/late-cashout?leg=0", ""}, {"GET", "/api/me/bot/proxies/mine", ""},
+	} {
+		s, b := request(t, srv, c.method, c.path, "", c.body, bearer(bot))
+		if s == 401 || (s == 403 && strings.Contains(b, "plan_required")) {
+			t.Errorf("agent %s %s without bots: %d %s", c.method, c.path, s, b)
+		}
+	}
+	// The IP check pages are public.
+	if s, b := request(t, srv, "GET", "/api/ipcheck/nope/result", "", "", nil); s == 403 && strings.Contains(b, "plan_required") {
+		t.Errorf("ipcheck gated: %d %s", s, b)
+	}
+	https := func(h http.Header) http.Header {
+		h.Set("X-Forwarded-Proto", "https")
+		h.Set("Origin", srv.URL)
+		return h
+	}
+	if _, status, err := dial(t, srv, "/ws/remote/view?agent=1&window=tipsport-1", https(cookie(tok))); err == nil || status != http.StatusForbidden {
+		t.Errorf("remote view without bots: %d %v", status, err)
+	}
+	setPlan(t, db, uid, "")
+	if s, _ := request(t, srv, "GET", "/api/me/telegram", tok, "", nil); s != 403 {
+		t.Errorf("no plan /api/me/telegram: %d", s)
+	}
+}
