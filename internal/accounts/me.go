@@ -28,7 +28,8 @@ type MePlan struct {
 type MeView struct {
 	Principal
 	EmailVerified bool        `json:"email_verified"`
-	EmailEnabled  bool        `json:"email_enabled"` // false only with EMAIL_PROVIDER=off
+	EmailUnproven bool        `json:"email_unproven"` // made while email was off: the address was never proven
+	EmailEnabled  bool        `json:"email_enabled"`  // false only with EMAIL_PROVIDER=off
 	CreatedAt     int64       `json:"created_at"`
 	Plan          *MePlan     `json:"plan"`           // null = never had a subscription
 	TrialEligible bool        `json:"trial_eligible"` // no trial or paid plan ever, also not on a deleted account with this email
@@ -38,13 +39,13 @@ type MeView struct {
 // Me reads p's account data.
 func (s *Service) Me(p Principal) (MeView, error) {
 	v := MeView{Principal: p, EmailEnabled: s.EmailEnabled()}
-	var verified sql.NullInt64
+	var verified, unproven sql.NullInt64
 	var chosen sql.NullString
-	if err := s.db.QueryRow(`SELECT email_verified_at, created_at, signup_plan FROM users WHERE id = ?`, p.UserID).
-		Scan(&verified, &v.CreatedAt, &chosen); err != nil {
+	if err := s.db.QueryRow(`SELECT email_verified_at, email_unproven_at, created_at, signup_plan FROM users WHERE id = ?`, p.UserID).
+		Scan(&verified, &unproven, &v.CreatedAt, &chosen); err != nil {
 		return v, err
 	}
-	v.EmailVerified = verified.Valid
+	v.EmailVerified, v.EmailUnproven = verified.Valid, unproven.Valid
 	var mp MePlan
 	var period sql.NullString
 	var price, end, cancelAt, trialEnd, ended sql.NullInt64

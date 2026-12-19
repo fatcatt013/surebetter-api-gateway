@@ -22,15 +22,15 @@ type NewReset struct {
 // CreateReset issues a one-time password reset code for userID; ErrUserUnverified for an account whose email is not
 // verified.
 func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
-	var verified sql.NullInt64
-	err := s.db.QueryRow(`SELECT email_verified_at FROM users WHERE id = ? AND deleted_at IS NULL`, userID).Scan(&verified)
+	var verified, unproven sql.NullInt64
+	err := s.db.QueryRow(`SELECT email_verified_at, email_unproven_at FROM users WHERE id = ? AND deleted_at IS NULL`, userID).Scan(&verified, &unproven)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NewReset{}, ErrNotFound
 	}
 	if err != nil {
 		return NewReset{}, err
 	}
-	if !verified.Valid && s.EmailEnabled() { // off: no self sign-up proves a mailbox, and none can be taken over
+	if !verified.Valid && !unproven.Valid && s.EmailEnabled() { // off, or unproven (made while off): the account is its holder's, a classic pending sign-up is not
 		return NewReset{}, ErrUserUnverified
 	}
 	code := newShortCode()
@@ -59,17 +59,17 @@ func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
 // code proves no ownership of the mailbox, so it never verifies or takes over a pending account).
 func (s *Service) resetByCode(q querier, code string) (id, userID int64, email string, usable bool, err error) {
 	var exp int64
-	var used, disabled, verified sql.NullInt64
-	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.email_verified_at FROM reset_codes r
+	var used, disabled, verified, unproven sql.NullInt64
+	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.email_verified_at, u.email_unproven_at FROM reset_codes r
 		JOIN users u ON u.id = r.user_id WHERE r.code_hash = ? AND u.deleted_at IS NULL`, hashSecret(normalizeCode(code))).
-		Scan(&id, &userID, &email, &exp, &used, &disabled, &verified)
+		Scan(&id, &userID, &email, &exp, &used, &disabled, &verified, &unproven)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, "", false, nil
 	}
 	if err != nil {
 		return 0, 0, "", false, err
 	}
-	return id, userID, email, !used.Valid && !disabled.Valid && (verified.Valid || !s.EmailEnabled()) && s.nowMs() < exp, nil
+	return id, userID, email, !used.Valid && !disabled.Valid && (verified.Valid || unproven.Valid || !s.EmailEnabled()) && s.nowMs() < exp, nil
 }
 
 // CheckReset returns the email a usable reset code belongs to (for the "New password" page).

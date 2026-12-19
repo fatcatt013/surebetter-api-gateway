@@ -315,7 +315,7 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Princ
 		return Principal{}, "", err
 	}
 	// Only the password just checked: a re-sign-up that replaced it meanwhile also superseded the code (useCode).
-	res, err := tx.Exec(`UPDATE users SET email_verified_at = ?, last_seen_at = ? WHERE id = ? AND password_hash = ?
+	res, err := tx.Exec(`UPDATE users SET email_verified_at = ?, email_unproven_at = NULL, last_seen_at = ? WHERE id = ? AND password_hash = ?
 		AND email_verified_at IS NULL AND disabled_at IS NULL AND deleted_at IS NULL`, now, now, p.UserID, hash)
 	if err != nil {
 		return Principal{}, "", err

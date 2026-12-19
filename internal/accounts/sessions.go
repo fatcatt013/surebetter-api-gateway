@@ -44,9 +44,9 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 	}
 	var p Principal
 	var hash string
-	var onboarded, disabled, verified sql.NullInt64
-	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at, email_verified_at FROM users
-		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled, &verified)
+	var onboarded, disabled, verified, unproven sql.NullInt64
+	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at, email_verified_at, email_unproven_at FROM users
+		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled, &verified, &unproven)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, "", err
 	}
@@ -76,7 +76,7 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 	if disabled.Valid {
 		return Principal{}, "", ErrDisabled
 	}
-	if !verified.Valid && s.EmailEnabled() { // with the provider off, a pending account signs in: no mailbox proof exists
+	if !verified.Valid && !unproven.Valid && s.EmailEnabled() { // off: a pending account signs in, and so does an unproven one (made while off): reset link or verify code proves it
 		lim.reset(key)
 		sent, err := s.sendCode(p.UserID, PurposeSignup, p.Email)
 		var soon *TooSoonError

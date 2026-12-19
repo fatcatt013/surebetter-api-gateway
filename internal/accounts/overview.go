@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -24,6 +25,21 @@ type Funnel struct {
 	SignedUp  int `json:"signed_up"`
 	Verified  int `json:"verified"`
 	Onboarded int `json:"onboarded"`
+
+	verifiedOff bool // email is off: no step proves a mailbox, "verified" is null in the JSON
+}
+
+// MarshalJSON writes "verified" as null while email is off, so the app hides that step.
+func (f Funnel) MarshalJSON() ([]byte, error) {
+	out := struct {
+		SignedUp  int  `json:"signed_up"`
+		Verified  *int `json:"verified"`
+		Onboarded int  `json:"onboarded"`
+	}{SignedUp: f.SignedUp, Onboarded: f.Onboarded}
+	if !f.verifiedOff {
+		out.Verified = &f.Verified
+	}
+	return json.Marshal(out)
 }
 
 // AttentionRow is one row of Needs attention. Phase 2 has one kind, free_ending: Free time that ends within 48 h
@@ -75,6 +91,7 @@ func (s *Service) Overview(r string) (Overview, error) {
 		return Overview{}, err
 	}
 	o.Funnel.SignedUp = o.Signups
+	o.Funnel.verifiedOff = !s.EmailEnabled()
 	if o.Attention, err = s.attention(now); err != nil {
 		return Overview{}, err
 	}

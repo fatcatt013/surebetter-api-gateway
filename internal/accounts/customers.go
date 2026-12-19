@@ -15,6 +15,7 @@ type CustomerRow struct {
 	Email            string  `json:"email"`
 	StaffRole        string  `json:"staff_role,omitempty"`
 	CreatedAt        int64   `json:"created_at"`
+	EmailVerified    bool    `json:"email_verified"`
 	LastSeenAt       *int64  `json:"last_seen_at"`
 	DisabledAt       *int64  `json:"disabled_at"`
 	PlanID           *int64  `json:"plan_id"`   // the current subscription's plan
@@ -28,7 +29,7 @@ type CustomerRow struct {
 	MRR              int64   `json:"mrr"` // the monthly amount the row contributes (planCounts' rule)
 }
 
-const customerSelect = `SELECT u.id, u.email, u.staff_role, u.created_at, u.last_seen_at, u.disabled_at,
+const customerSelect = `SELECT u.id, u.email, u.staff_role, u.created_at, u.last_seen_at, u.disabled_at, u.email_verified_at IS NOT NULL,
 	s.plan_id, p.name, s.state, s.source, s.period, s.price, s.current_period_end, s.cancel_at,
 	(SELECT l.state FROM subscriptions l WHERE l.user_id = u.id ORDER BY l.id DESC LIMIT 1)
 	FROM users u
@@ -53,7 +54,7 @@ func (s *Service) customers(where string, args ...any) ([]CustomerRow, error) {
 		var c CustomerRow
 		var staff, plan, state, source, period, last sql.NullString
 		var seen, disabled, planID, price, end, cancelAt sql.NullInt64
-		if err := rows.Scan(&c.ID, &c.Email, &staff, &c.CreatedAt, &seen, &disabled, &planID, &plan, &state, &source,
+		if err := rows.Scan(&c.ID, &c.Email, &staff, &c.CreatedAt, &seen, &disabled, &c.EmailVerified, &planID, &plan, &state, &source,
 			&period, &price, &end, &cancelAt, &last); err != nil {
 			return nil, err
 		}

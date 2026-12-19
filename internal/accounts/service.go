@@ -60,6 +60,7 @@ var (
 	ErrDisabled           = errors.New("disabled")
 	ErrUserDisabled       = errors.New("user_disabled")
 	ErrEmailTaken         = errors.New("email_taken")
+	ErrAlreadyVerified    = errors.New("already_verified")      // a signed-in verify of an account whose email is verified
 	ErrEmailOff           = errors.New("email_off")             // the email provider is off: a route that only sends mail
 	ErrInviteEmail        = errors.New("invite_email_mismatch") // the invite names another email
 	ErrInvalidEmail       = errors.New("invalid_email")

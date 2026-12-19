@@ -172,10 +172,14 @@ func TestEmailOff_StaffResetWorksForUnverifiedAccounts(t *testing.T) {
 	if _, _, err := s.ResetPasswordFrom(ClientInfo{IP: "2.2.2.2"}, r.Code, "another long password"); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
-	// with email on, it stays refused
+	// with email on, a classic unverified (never unproven) account stays refused; an unproven one is allowed
 	s.SetMailer(&fakeMailer{})
+	if _, err := s.CreateReset(adm.UserID, uid); err != nil {
+		t.Fatalf("email on, unproven: %v", err)
+	}
+	s.db.Exec(`UPDATE users SET email_unproven_at = NULL WHERE id = ?`, uid)
 	if _, err := s.CreateReset(adm.UserID, uid); !errors.Is(err, ErrUserUnverified) {
-		t.Fatalf("email on: %v", err)
+		t.Fatalf("email on, classic: %v", err)
 	}
 }
 

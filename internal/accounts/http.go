@@ -344,7 +344,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrSamePlan), errors.Is(err, ErrLastOwner), errors.Is(err, ErrAlreadyStaff),
 		errors.Is(err, ErrVersionExists), errors.Is(err, ErrUserDisabled), errors.Is(err, ErrBotOrdersOpen):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, ErrEmailTaken), errors.Is(err, ErrUserUnverified):
+	case errors.Is(err, ErrEmailTaken), errors.Is(err, ErrUserUnverified), errors.Is(err, ErrAlreadyVerified):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrInvalidCredentials):
 		writeErr(w, http.StatusUnauthorized, err.Error())

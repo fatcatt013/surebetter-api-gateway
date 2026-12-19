@@ -31,7 +31,7 @@ func linkToken(code string) (string, bool) {
 	return code, true
 }
 
-// Forgot emails a reset link to an enabled, verified account and answers the same for every email: the seconds until
+// Forgot emails a reset link to an enabled account with a verified or an unproven email (made while email was off) and answers the same for every email: the seconds until
 // the page may offer Resend. It answers before the email is even looked up (the lookup, the link and the mail run in
 // the background), so a known and an unknown email take the same time. At most one link a minute and 5 an hour per
 // account; 10 requests per IP an hour.
@@ -64,7 +64,7 @@ func (s *Service) sendResetLink(ip, email string) error {
 	defer tx.Rollback()
 	var uid int64
 	err = tx.QueryRow(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL AND disabled_at IS NULL
-		AND email_verified_at IS NOT NULL`, email).Scan(&uid)
+		AND (email_verified_at IS NOT NULL OR email_unproven_at IS NOT NULL)`, email).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -183,9 +183,9 @@ func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal
 		return Principal{}, "", err
 	}
 	var p Principal
-	var onboarded sql.NullInt64
-	if err := tx.QueryRow(`SELECT id, email, role, onboarded_at FROM users WHERE id = ?`, uid).
-		Scan(&p.UserID, &p.Email, &p.Role, &onboarded); err != nil {
+	var onboarded, unproven sql.NullInt64
+	if err := tx.QueryRow(`SELECT id, email, role, onboarded_at, email_unproven_at FROM users WHERE id = ?`, uid).
+		Scan(&p.UserID, &p.Email, &p.Role, &onboarded, &unproven); err != nil {
 		return Principal{}, "", err
 	}
 	now := s.nowMs()
@@ -193,7 +193,8 @@ func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal
 		sql  string
 		args []any
 	}{
-		{`UPDATE users SET password_hash = ? WHERE id = ?`, []any{hash, uid}},
+		{`UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, ?), email_unproven_at = NULL WHERE id = ?`,
+			[]any{hash, now, uid}}, // the link reached the mailbox: a proof
 		{`UPDATE reset_links SET used_at = ? WHERE id = ?`, []any{now, rid}},
 		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
 		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, uid}},
@@ -203,12 +204,24 @@ func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal
 			return Principal{}, "", err
 		}
 	}
+	// An unproven account may be held by whoever signed up with the address: everything but the bot logins and proxies
+	// goes (codes, Telegram link, ws tickets); the sessions went above.
+	var pu purged
+	if unproven.Valid {
+		var err error
+		if pu, err = s.purgeAccess(tx, uid, now, purgeOpts{}); err != nil {
+			return Principal{}, "", err
+		}
+	}
 	tok, sid, err := s.createSession(tx, uid, c)
 	if err != nil {
 		return Principal{}, "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return Principal{}, "", err
+	}
+	if unproven.Valid {
+		s.closePurged(pu, true)
 	}
 	s.conns.CloseUser(uid)
 	p.SessionID, p.Onboarded = sid, onboarded.Valid
