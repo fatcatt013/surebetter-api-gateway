@@ -20,6 +20,7 @@ func newTestService(t *testing.T) (*Service, *fakeClock, *recConns) {
 	s := NewService(db, clk.now)
 	rec := &recConns{}
 	s.SetConnections(rec)
+	t.Cleanup(s.waitBackground) // runs before db.Close (cleanups run last-in first-out)
 	return s, clk, rec
 }
 

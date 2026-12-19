@@ -20,6 +20,7 @@ func TestHTTP_ChangePassword(t *testing.T) {
 		}
 	}
 	s.Forgot("9.9.9.9", "c@example.com") // an open reset link
+	s.waitBackground()
 	if code, b := a.call(me, "PUT", "/api/me/password", map[string]string{"current": "not my password", "password": "a new password 42"}, nil); code != 400 ||
 		obj(t, b)["error"] != "wrong_password" {
 		t.Fatalf("wrong current: %d %s", code, b)

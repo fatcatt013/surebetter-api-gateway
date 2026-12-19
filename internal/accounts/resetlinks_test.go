@@ -35,6 +35,7 @@ func TestForgot_AlwaysTheSameAnswerOneLink(t *testing.T) {
 			t.Fatalf("%s: %v %v", e, wait, err)
 		}
 	}
+	s.waitBackground() // the link is made after the answer
 	if mailCount(t, s, "f@example.com") != 1 || mailCount(t, s, "off@example.com") != 0 || mailCount(t, s, "nobody@example.com") != 0 {
 		t.Fatal("only the enabled verified account gets a link")
 	}
@@ -44,11 +45,13 @@ func TestForgot_AlwaysTheSameAnswerOneLink(t *testing.T) {
 		t.Fatalf("mail: %q", body)
 	}
 	s.Forgot("7.7.7.7", "f@example.com")
+	s.waitBackground()
 	if mailCount(t, s, "f@example.com") != 1 {
 		t.Fatal("a second link within the minute")
 	}
 	clk.advance(time.Minute)
 	s.Forgot("7.7.7.7", "f@example.com")
+	s.waitBackground()
 	if mailCount(t, s, "f@example.com") != 2 {
 		t.Fatal("no new link after a minute")
 	}
@@ -64,6 +67,7 @@ func TestResetLink_CheckUseAndExpire(t *testing.T) {
 	}
 	s.Login("8.8.8.8", "f@example.com", testPassword)
 	s.Forgot("7.7.7.7", "f@example.com")
+	s.waitBackground()
 	tok := lastLink(t, s, "f@example.com")
 	if chk, err := s.CheckResetLink("7.7.7.7", tok); err != nil || !chk.Valid || chk.Email != "f@example.com" {
 		t.Fatalf("check: %+v %v", chk, err)
@@ -91,6 +95,7 @@ func TestResetLink_CheckUseAndExpire(t *testing.T) {
 	}
 	clk.advance(time.Minute)
 	s.Forgot("7.7.7.7", "f@example.com")
+	s.waitBackground()
 	tok2 := lastLink(t, s, "f@example.com")
 	clk.advance(61 * time.Minute)
 	if chk, _ := s.CheckResetLink("7.7.7.7", tok2); chk.Reason != "expired" || chk.Email != "f@example.com" {
@@ -113,6 +118,7 @@ func TestHTTP_ForgotAndResetByLink(t *testing.T) {
 		obj(t, b)["sent"] != true || obj(t, b)["resend_after"] != float64(60) {
 		t.Fatalf("forgot: %d %s", code, b)
 	}
+	s.waitBackground()
 	tok := lastLink(t, s, "f@example.com")
 	if code, b := a.call(c, "POST", "/api/auth/reset/check", map[string]string{"code": tok}, nil); code != 200 || obj(t, b)["valid"] != true {
 		t.Fatalf("check: %d %s", code, b)

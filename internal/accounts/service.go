@@ -130,7 +130,24 @@ type Service struct {
 	appURL        string                         // SetAppURL: https://host for links in emails ("" = paths only)
 	mailFrom      string                         // SetMailSender: the sender the admin email card shows
 	brevoSecret   string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
+	bg            sync.WaitGroup                 // background work started by requests (Forgot's link)
+	bgHook        func()                         // tests: runs first in each background job
 }
+
+// background runs f in its own goroutine (the request has already been answered); waitBackground waits for every job.
+func (s *Service) background(f func()) {
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		if s.bgHook != nil {
+			s.bgHook()
+		}
+		f()
+	}()
+}
+
+// waitBackground waits until every background job has finished (tests, shutdown).
+func (s *Service) waitBackground() { s.bg.Wait() }
 
 // NewService wraps an opened database (OpenDB). now may be nil (time.Now).
 func NewService(db *sql.DB, now func() time.Time) *Service {

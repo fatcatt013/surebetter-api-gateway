@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 // Emailed password-reset links (Forgot password). Staff-issued reset codes (resets.go, XXXX-XXXX-XXXX, 24 h, shown to
@@ -28,25 +30,35 @@ func isLinkToken(code string) bool {
 }
 
 // Forgot emails a reset link to an enabled, verified account and answers the same for every email: the seconds until
-// the page may offer Resend. At most one link a minute and 5 an hour per account; 10 requests per IP an hour.
+// the page may offer Resend. It answers before the email is even looked up (the lookup, the link and the mail run in
+// the background), so a known and an unknown email take the same time. At most one link a minute and 5 an hour per
+// account; 10 requests per IP an hour.
 func (s *Service) Forgot(ip, email string) (time.Duration, error) {
-	if ok, wait := s.forgotIPLimit.check(ip); !ok {
+	if ok, wait := s.forgotIPLimit.take(ip); !ok {
 		return 0, &LockedError{RetryAfter: wait}
 	}
-	s.forgotIPLimit.fail(ip) // counts requests
 	email, err := normalizeEmail(email)
 	if err != nil {
 		return codeCooldown, nil
 	}
-	if err := s.sendResetLink(ip, email); err != nil {
-		return 0, err
-	}
+	s.background(func() {
+		if err := s.sendResetLink(ip, email); err != nil {
+			log.Error().Err(err).Msg("accounts: forgot-password link failed")
+		}
+	})
 	return codeCooldown, nil
 }
 
+// sendResetLink makes and mails a link for email when its account may get one; the account and its limits are read in
+// the transaction that writes the link, so parallel requests make one link.
 func (s *Service) sendResetLink(ip, email string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var uid int64
-	err := s.db.QueryRow(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL AND disabled_at IS NULL
+	err = tx.QueryRow(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL AND disabled_at IS NULL
 		AND email_verified_at IS NOT NULL`, email).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -57,7 +69,7 @@ func (s *Service) sendResetLink(ip, email string) error {
 	now := s.nowMs()
 	var last sql.NullInt64
 	var inHour int
-	if err := s.db.QueryRow(`SELECT (SELECT MAX(created_at) FROM reset_links WHERE user_id = ?),
+	if err := tx.QueryRow(`SELECT (SELECT MAX(created_at) FROM reset_links WHERE user_id = ?),
 			(SELECT COUNT(*) FROM reset_links WHERE user_id = ? AND created_at > ?)`, uid, uid, now-time.Hour.Milliseconds()).
 		Scan(&last, &inHour); err != nil {
 		return err
@@ -66,11 +78,6 @@ func (s *Service) sendResetLink(ip, email string) error {
 		return nil
 	}
 	token := newSessionToken()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, now, uid, now); err != nil {
 		return err
 	}
