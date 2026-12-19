@@ -738,6 +738,10 @@ var migrations = []string{
 	ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT '';
 	ALTER TABLE users ADD COLUMN signup_plan TEXT;
 	ALTER TABLE users ADD COLUMN deleted_email TEXT;`,
+	// 31: the address an emailed reset link went to (security review 2, C1): a link only works while it is still the
+	// account's email, so a link mailed to a former address is dead after an email change. NULL (links made before) =
+	// no address: never usable.
+	`ALTER TABLE reset_links ADD COLUMN email TEXT;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

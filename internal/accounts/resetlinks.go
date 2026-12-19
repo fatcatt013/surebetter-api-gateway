@@ -83,8 +83,8 @@ func (s *Service) sendResetLink(ip, email string) error {
 	if _, err := tx.Exec(`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, now, uid, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO reset_links (user_id, token_hash, ip, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		uid, hashSecret(token), maskIP(ip), now, now+ResetLinkTTL.Milliseconds()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO reset_links (user_id, token_hash, ip, created_at, expires_at, email) VALUES (?, ?, ?, ?, ?, ?)`,
+		uid, hashSecret(token), maskIP(ip), now, now+ResetLinkTTL.Milliseconds(), email); err != nil {
 		return err
 	}
 	if _, err := s.queueMail(tx, Mail{Kind: MailResetLink, To: email, UserID: uid, Data: map[string]string{
@@ -98,34 +98,37 @@ func (s *Service) sendResetLink(ip, email string) error {
 	return nil
 }
 
-// resetLink finds an emailed link: its id, account and email, or ErrResetInvalid (unknown; account disabled or deleted:
-// no email), ErrResetUsed or ErrResetExpired (with the email, for "Send a new link").
+// resetLink finds an emailed link: its id and account, or ErrResetInvalid (unknown; account disabled or deleted; mailed
+// to an address that is no longer the account's), ErrResetUsed or ErrResetExpired. email is the account's address, set
+// only for a usable link.
 func (s *Service) resetLink(q querier, token string) (id, userID int64, email string, err error) {
 	var exp int64
 	var used, disabled, deleted sql.NullInt64
-	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.deleted_at FROM reset_links r
+	var sentTo sql.NullString
+	var current string
+	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.email, r.expires_at, r.used_at, u.disabled_at, u.deleted_at FROM reset_links r
 		JOIN users u ON u.id = r.user_id WHERE r.token_hash = ?`, hashSecret(token)).
-		Scan(&id, &userID, &email, &exp, &used, &disabled, &deleted)
+		Scan(&id, &userID, &current, &sentTo, &exp, &used, &disabled, &deleted)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, 0, "", ErrResetInvalid
 	case err != nil:
 		return 0, 0, "", err
-	case disabled.Valid || deleted.Valid:
+	case disabled.Valid || deleted.Valid || !sentTo.Valid || sentTo.String != current:
 		return 0, 0, "", ErrResetInvalid
 	case used.Valid:
-		return id, userID, email, ErrResetUsed
+		return id, userID, "", ErrResetUsed
 	case s.nowMs() >= exp:
-		return id, userID, email, ErrResetExpired
+		return id, userID, "", ErrResetExpired
 	}
-	return id, userID, email, nil
+	return id, userID, current, nil
 }
 
 // ResetCheck is POST /api/auth/reset/check for an emailed link.
 type ResetCheck struct {
 	Valid  bool   `json:"valid"`
 	Reason string `json:"reason,omitempty"` // expired, used, unknown
-	Email  string `json:"email,omitempty"`  // also for expired and used links
+	Email  string `json:"email,omitempty"`  // only for a valid link
 }
 
 // CheckResetLink reports whether an emailed link can set a password. Unknown tokens count as failures for ip.
@@ -138,9 +141,9 @@ func (s *Service) CheckResetLink(ip, token string) (ResetCheck, error) {
 	case err == nil:
 		return ResetCheck{Valid: true, Email: email}, nil
 	case errors.Is(err, ErrResetUsed):
-		return ResetCheck{Reason: "used", Email: email}, nil
+		return ResetCheck{Reason: "used"}, nil
 	case errors.Is(err, ErrResetExpired):
-		return ResetCheck{Reason: "expired", Email: email}, nil
+		return ResetCheck{Reason: "expired"}, nil
 	case errors.Is(err, ErrResetInvalid):
 		s.ipLimit.fail(ipKey(ip))
 		return ResetCheck{Reason: "unknown"}, nil

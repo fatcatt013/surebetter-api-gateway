@@ -81,7 +81,7 @@ func TestResetLink_CheckUseAndExpire(t *testing.T) {
 	if sessions != 1 {
 		t.Fatalf("every other session ends: %d left", sessions)
 	}
-	if chk, _ := s.CheckResetLink("7.7.7.7", tok); chk.Valid || chk.Reason != "used" || chk.Email != "f@example.com" {
+	if chk, _ := s.CheckResetLink("7.7.7.7", tok); chk.Valid || chk.Reason != "used" || chk.Email != "" { // no address (review 2, C1)
 		t.Fatalf("used: %+v", chk)
 	}
 	if _, _, err := s.ResetWithLink(ClientInfo{IP: "7.7.7.7"}, tok, "another password 43"); !errors.Is(err, ErrResetUsed) {
@@ -98,7 +98,7 @@ func TestResetLink_CheckUseAndExpire(t *testing.T) {
 	s.waitBackground()
 	tok2 := lastLink(t, s, "f@example.com")
 	clk.advance(61 * time.Minute)
-	if chk, _ := s.CheckResetLink("7.7.7.7", tok2); chk.Reason != "expired" || chk.Email != "f@example.com" {
+	if chk, _ := s.CheckResetLink("7.7.7.7", tok2); chk.Reason != "expired" || chk.Email != "" {
 		t.Fatalf("expired: %+v", chk)
 	}
 	if _, _, err := s.ResetWithLink(ClientInfo{IP: "7.7.7.7"}, tok2, "a new password 44"); !errors.Is(err, ErrResetExpired) {

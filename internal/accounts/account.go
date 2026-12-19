@@ -140,6 +140,10 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	if err := useCode(tx, try.id, now); err != nil {
 		return Principal{}, err
 	}
+	// Links mailed to the old address are void (as after a password change): the old mailbox no longer resets it.
+	if _, err := tx.Exec(`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, now, p.UserID, now); err != nil {
+		return Principal{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return Principal{}, err
 	}
