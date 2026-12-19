@@ -59,7 +59,7 @@ func (s *Service) EmailStatus() (EmailStatus, error) {
 	if err := s.db.QueryRow(`SELECT
 			COALESCE(SUM(status IN ('sent', 'delivered', 'bounced', 'complaint')), 0), COALESCE(SUM(status = 'delivered'), 0),
 			COALESCE(SUM(status = 'bounced'), 0), COALESCE(SUM(status = 'complaint'), 0), COALESCE(SUM(status = 'failed'), 0)
-		FROM email_log WHERE created_at >= ?`, since).Scan(&c.Sent, &c.Delivered, &c.Bounced, &c.Complaints, &c.Failed); err != nil {
+		FROM email_log WHERE created_at >= ? AND provider = ?`, since, out.Provider).Scan(&c.Sent, &c.Delivered, &c.Bounced, &c.Complaints, &c.Failed); err != nil {
 		return out, err
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM email_log WHERE status IN ('queued', 'sending')`).Scan(&out.Queued); err != nil {
@@ -69,12 +69,14 @@ func (s *Service) EmailStatus() (EmailStatus, error) {
 		out.BounceRatePct = math.Round(float64(c.Bounced)*1000/float64(c.Sent)) / 10
 	}
 	var err error
-	if out.LastFailures, err = s.emailLog(`WHERE status IN ('failed', 'bounced')`, 5); err != nil {
+	if out.LastFailures, err = s.emailLog(`WHERE status IN ('failed', 'bounced') AND provider = ?`, 5, out.Provider); err != nil {
 		return out, err
 	}
 	var lastFailed bool
-	err = s.db.QueryRow(`SELECT status = 'failed' FROM email_log WHERE status NOT IN ('queued', 'sending')
-		ORDER BY updated_at DESC, id DESC LIMIT 1`).Scan(&lastFailed)
+	// The newest finished mail of this provider decides, by id (a webhook touches updated_at of old rows). Brevo's
+	// permanent per-address refusals (a 400 for one bad address) do not count: one mistyped address is not an outage.
+	err = s.db.QueryRow(`SELECT status = 'failed' FROM email_log WHERE provider = ? AND status NOT IN ('queued', 'sending')
+		AND NOT (status = 'failed' AND last_error LIKE 'brevo 400 %') ORDER BY id DESC LIMIT 1`, out.Provider).Scan(&lastFailed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, err
 	}
@@ -119,8 +121,11 @@ func (s *Service) emailLog(where string, limit int, args ...any) ([]EmailLogRow,
 // EmailLog is one page of the delivery log: rows with an id below before (0 = from the newest), newest first, at most
 // limit (1–200, default 50), and the before of the next page (0 when there is none).
 func (s *Service) EmailLog(before int64, limit int) ([]EmailLogRow, int64, error) {
-	if limit < 1 || limit > 200 {
+	switch {
+	case limit < 1:
 		limit = 50
+	case limit > 200:
+		limit = 200
 	}
 	where, args := "", []any{}
 	if before > 0 {

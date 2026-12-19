@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -13,6 +14,97 @@ func insertMail(t *testing.T, s *Service, status string, n int) {
 			VALUES ('u@example.com', 'test', 'S', ?, 'fake', 0, ?, ?)`, status, s.nowMs(), s.nowMs()); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// insertMailAs adds one email_log row with the given provider, status and last_error, created now and updated at upd.
+func insertMailAs(t *testing.T, s *Service, provider, status, lastErr string, upd int64) {
+	t.Helper()
+	if _, err := s.db.Exec(`INSERT INTO email_log (to_email, kind, subject, status, provider, last_error, next_attempt_at, created_at, updated_at)
+		VALUES ('u@example.com', 'test', 'S', ?, ?, ?, 0, ?, ?)`, status, provider, lastErr, s.nowMs(), upd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmailStatus_CountsOnlyTheCurrentProvider(t *testing.T) {
+	s, _, _ := newTestService(t)
+	// Rows from the log provider (before a switch to Brevo): failures, bounces and sends must not show on Brevo's card.
+	insertMailAs(t, s, "log", "failed", "x", s.nowMs())
+	insertMailAs(t, s, "log", "bounced", "x", s.nowMs())
+	insertMailAs(t, s, "log", "sent", "", s.nowMs())
+	s.SetMailer(&fakeMailer{})
+	insertMailAs(t, s, "fake", "delivered", "", s.nowMs())
+	st, err := s.EmailStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != "delivering" || st.Last7d.Sent != 1 || st.Last7d.Failed != 0 || st.Last7d.Bounced != 0 || len(st.LastFailures) != 0 {
+		t.Fatalf("log rows leaked into the card: %+v", st)
+	}
+}
+
+func TestEmailStatus_FailingIgnoresUpdatedAtAndPermanentRefusals(t *testing.T) {
+	s, _, _ := newTestService(t)
+	s.SetMailer(&fakeMailer{})
+	now := s.nowMs()
+	// The older row was touched later (a webhook): the newest by id still decides.
+	insertMailAs(t, s, "fake", "failed", "brevo 503 : down", now+60_000)
+	insertMailAs(t, s, "fake", "sent", "", now)
+	if st, _ := s.EmailStatus(); st.Status != "delivering" {
+		t.Fatalf("newest by id is sent: %+v", st)
+	}
+	// One mistyped address (a Brevo 400) does not flip the card.
+	insertMailAs(t, s, "fake", "failed", "brevo 400 invalid_parameter: email is not valid", now)
+	if st, _ := s.EmailStatus(); st.Status != "delivering" {
+		t.Fatalf("a permanent refusal flipped the card: %+v", st)
+	}
+	insertMailAs(t, s, "fake", "failed", "brevo 401 unauthorized: key", now)
+	if st, _ := s.EmailStatus(); st.Status != "failing" {
+		t.Fatalf("a real failure: %+v", st)
+	}
+}
+
+func TestEmailLog_LimitClampedAndPaged(t *testing.T) {
+	s, _, _ := newTestService(t)
+	insertMail(t, s, "sent", 205)
+	rows, next, err := s.EmailLog(0, 1000)
+	if err != nil || len(rows) != 200 || next == 0 {
+		t.Fatalf("limit above 200 must be 200: %d next=%d %v", len(rows), next, err)
+	}
+	rows, next, err = s.EmailLog(next, 1000)
+	if err != nil || len(rows) != 5 || next != 0 {
+		t.Fatalf("second page: %d next=%d %v", len(rows), next, err)
+	}
+}
+
+func TestHTTP_EmailLogPaging(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	_, owner := staffUser(t, s, "owner@example.com", StaffOwner)
+	insertMail(t, s, "sent", 5)
+	c := newClient()
+	page := func(path string) (rows []EmailLogRow, next int64) {
+		code, b := a.call(c, "GET", path, nil, owner)
+		var p struct {
+			Rows       []EmailLogRow `json:"rows"`
+			NextBefore int64         `json:"next_before"`
+		}
+		if json.Unmarshal(b, &p); code != 200 {
+			t.Fatalf("%s: %d %s", path, code, b)
+		}
+		return p.Rows, p.NextBefore
+	}
+	rows, next := page("/api/admin/email/log?limit=2")
+	if len(rows) != 2 || next == 0 || next != rows[1].ID {
+		t.Fatalf("first page: %d next=%d", len(rows), next)
+	}
+	rows, next = page(fmt.Sprintf("/api/admin/email/log?limit=2&before=%d", next))
+	if len(rows) != 2 || next == 0 {
+		t.Fatalf("second page: %d next=%d", len(rows), next)
+	}
+	rows, next = page(fmt.Sprintf("/api/admin/email/log?limit=2&before=%d", next))
+	if len(rows) != 1 || next != 0 {
+		t.Fatalf("last page: %d next=%d", len(rows), next)
 	}
 }
 
