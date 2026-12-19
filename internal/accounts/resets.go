@@ -73,7 +73,7 @@ func (s *Service) CheckReset(ip, code string) (string, bool, error) {
 		return "", false, err
 	}
 	if !ok {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return "", false, nil
 	}
 	return email, true, nil
@@ -98,7 +98,7 @@ func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Princi
 	if _, _, _, ok, err := s.resetByCode(s.db, code); err != nil {
 		return Principal{}, "", err
 	} else if !ok {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return Principal{}, "", ErrResetInvalid
 	}
 	hash, err := hashPassword(password)
@@ -115,7 +115,7 @@ func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Princi
 		return Principal{}, "", err
 	}
 	if !ok {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return Principal{}, "", ErrResetInvalid
 	}
 	var p Principal

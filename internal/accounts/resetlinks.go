@@ -133,7 +133,7 @@ func (s *Service) CheckResetLink(ip, token string) (ResetCheck, error) {
 	case errors.Is(err, ErrResetExpired):
 		return ResetCheck{Reason: "expired", Email: email}, nil
 	case errors.Is(err, ErrResetInvalid):
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return ResetCheck{Reason: "unknown"}, nil
 	}
 	return ResetCheck{}, err
@@ -150,7 +150,7 @@ func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal
 	}
 	if _, _, _, err := s.resetLink(s.db, token); err != nil { // before the expensive hash; re-checked in the tx
 		if errors.Is(err, ErrResetInvalid) {
-			s.ipLimit.fail(c.IP)
+			s.ipLimit.fail(ipKey(c.IP))
 		}
 		return Principal{}, "", err
 	}

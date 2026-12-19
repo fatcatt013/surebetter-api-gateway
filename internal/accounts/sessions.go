@@ -31,10 +31,11 @@ func (s *Service) Login(ip, email, password string) (Principal, string, error) {
 	return s.LoginFrom(ClientInfo{IP: ip}, email, password)
 }
 
-// LoginFrom checks email + password and starts a session. Locks (LockedError): 5 failures from one IP in 15 minutes
-// lock that IP for 15 minutes; 20 failures for one account in an hour lock the account for 15 minutes, but neither
-// count nor lock apply from a network where the account has a live session (knownNetwork), so a stranger cannot lock
-// its owner out. A disabled account answers ErrDisabled.
+// LoginFrom checks email + password and starts a session. Locks (LockedError): 5 failures from one IP (an IPv6 /64)
+// in 15 minutes lock that IP for 15 minutes; 20 failures for one account in an hour lock the account for 15 minutes
+// from networks where it has no live session. From a network where it has one (knownNetwork) failures spend that
+// network's own budget instead (20 an hour, 15 min lock, netLimit), so a stranger cannot lock the owner out of it,
+// and a success there resets only that budget, never the account-wide lock. A disabled account answers ErrDisabled.
 func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, string, error) {
 	ip := c.IP
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -56,26 +57,27 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 			return Principal{}, "", err
 		}
 	}
-	if !known {
-		if ok, wait := s.emailLimit.check(email); !ok {
-			return Principal{}, "", &LockedError{RetryAfter: wait}
-		}
+	// A known network spends its own budget (account + network); anywhere else the account-wide one.
+	lim, key := s.emailLimit, email
+	if known {
+		lim, key = s.netLimit, email+"|"+maskIP(c.IP)
+	}
+	if ok, wait := lim.check(key); !ok {
+		return Principal{}, "", &LockedError{RetryAfter: wait}
 	}
 	if !found {
 		verifyPassword(password, dummyHash())
 	}
 	if !found || !verifyPassword(password, hash) {
-		s.ipLimit.fail(ip)
-		if !known {
-			s.emailLimit.fail(email)
-		}
+		s.ipLimit.fail(ipKey(ip))
+		lim.fail(key)
 		return Principal{}, "", ErrInvalidCredentials
 	}
 	if disabled.Valid {
 		return Principal{}, "", ErrDisabled
 	}
 	if !verified.Valid {
-		s.emailLimit.reset(email)
+		lim.reset(key)
 		sent, err := s.sendCode(p.UserID, PurposeSignup, p.Email)
 		var soon *TooSoonError
 		switch {
@@ -86,7 +88,7 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 		}
 		return Principal{}, "", &UnverifiedError{Email: p.Email, ResendAfter: sent.ResendAfter}
 	}
-	s.emailLimit.reset(email)
+	lim.reset(key)
 	token, sid, err := s.createSession(s.db, p.UserID, c)
 	if err != nil {
 		return Principal{}, "", err

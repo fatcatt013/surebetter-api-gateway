@@ -211,3 +211,12 @@ func (s *Service) CountAudit(f AuditQuery) (int, error) {
 	err = s.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE `+where, args...).Scan(&n)
 	return n, err
 }
+
+// ipKey is the key the per-IP limiter uses: the address itself for IPv4, the /64 for IPv6.
+func ipKey(ip string) string {
+	a := net.ParseIP(strings.TrimSpace(ip))
+	if a == nil || a.To4() != nil {
+		return ip
+	}
+	return a.Mask(net.CIDRMask(64, 128)).String()
+}

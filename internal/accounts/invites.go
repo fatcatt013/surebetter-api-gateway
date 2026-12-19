@@ -104,7 +104,7 @@ func (s *Service) CheckInviteEmail(ip, code string) (InviteStatus, string, error
 		return "", "", err
 	}
 	if st == InviteUnknown {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 	}
 	if st != InviteValid {
 		return st, "", nil

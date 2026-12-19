@@ -111,6 +111,7 @@ type Service struct {
 	now           func() time.Time
 	conns         Connections
 	emailLimit    *limiter // failed logins per account
+	netLimit      *limiter // failed logins per account from a network where it has a live session (email|masked IP)
 	ipLimit       *limiter // failed logins, unknown invite and reset codes per client IP
 	signupIPLimit *limiter // sign-ups per IP: 10 an hour
 	codeIPLimit   *limiter // wrong 6-digit codes per IP: 20 in 15 min
@@ -138,6 +139,7 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 		now:           now,
 		conns:         noConnections{},
 		emailLimit:    newLimiter(20, time.Hour, 15*time.Minute, now),
+		netLimit:      newLimiter(20, time.Hour, 15*time.Minute, now),
 		ipLimit:       newLimiter(5, 15*time.Minute, 15*time.Minute, now),
 		signupIPLimit: newLimiter(10, time.Hour, time.Hour, now),
 		codeIPLimit:   newLimiter(20, 15*time.Minute, 15*time.Minute, now),
@@ -198,7 +200,7 @@ func (s *Service) StillValid(p Principal) bool {
 func (s *Service) nowMs() int64 { return s.now().UnixMilli() }
 
 func (s *Service) checkIP(ip string) error {
-	if ok, wait := s.ipLimit.check(ip); !ok {
+	if ok, wait := s.ipLimit.check(ipKey(ip)); !ok {
 		return &LockedError{RetryAfter: wait}
 	}
 	return nil

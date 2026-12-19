@@ -65,7 +65,7 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 	if pre, status, err := s.inviteByCode(s.db, code); err != nil {
 		return Principal{}, "", err
 	} else if status != InviteValid {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return Principal{}, "", &InviteError{Status: status}
 	} else if pre.email.Valid && pre.email.String != email {
 		return Principal{}, "", ErrInviteEmail // the code is right: not a guess, no IP failure
@@ -85,7 +85,7 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 		return Principal{}, "", err
 	}
 	if status != InviteValid {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return Principal{}, "", &InviteError{Status: status}
 	}
 	if inv.email.Valid && inv.email.String != email {

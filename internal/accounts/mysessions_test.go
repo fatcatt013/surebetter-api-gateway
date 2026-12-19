@@ -57,6 +57,27 @@ func TestHTTP_MySessions(t *testing.T) {
 	if code, b := a.call(me, "POST", "/api/me/sessions/signout-others", map[string]any{}, nil); code != 200 || obj(t, b)["sessions"] != float64(2) {
 		t.Fatalf("sign out others: %d %s", code, b)
 	}
+	var remaining []int64
+	for _, m := range list {
+		if !m.Current && m.ID != target {
+			remaining = append(remaining, m.ID)
+		}
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("remaining others: %v", remaining)
+	}
+	for _, id := range remaining {
+		if !slices.Contains(rec.sessions, id) {
+			t.Fatalf("sign-out-others did not close session %d's sockets: %v", id, rec.sessions)
+		}
+	}
+	if slices.Contains(rec.sessions, current.ID) || slices.Contains(rec.sessions, otherSession) {
+		t.Fatalf("closed a session it must keep: %v", rec.sessions)
+	}
+	var survives int
+	if s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?`, otherSession).Scan(&survives); survives != 1 {
+		t.Fatal("another user's session was removed by sign-out-others")
+	}
 	if code, _ := a.call(clients[1], "GET", "/api/auth/me", nil, nil); code != 401 {
 		t.Fatalf("a signed-out client: %d", code)
 	}
