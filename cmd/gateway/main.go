@@ -67,6 +67,14 @@ type Config struct {
 	// BotAutoPhase (BOT_AUTO_PHASE): the automatic mode's phase this deployment runs, "A" (Log only), "B" (+ Dry run)
 	// or "C" (+ Live); anything else is "A".
 	BotAutoPhase string
+	// Email (internal/accounts mail.go). EMAIL_PROVIDER: log (default: mails go to the gateway log) or brevo
+	// (BREVO_API_KEY, EMAIL_FROM, EMAIL_FROM_NAME; needs APP_PUBLIC_URL for links). BREVO_WEBHOOK_SECRET protects
+	// POST /api/hooks/brevo ("" = the route answers 404).
+	EmailProvider      string
+	BrevoAPIKey        string
+	EmailFrom          string
+	EmailFromName      string
+	BrevoWebhookSecret string
 }
 
 // authRequired fails closed: only the exact value "false" disables authentication.
@@ -105,6 +113,11 @@ func configFromEnv() Config {
 		BotLoginsKeyPrevious: getenv("BOT_LOGINS_KEY_PREVIOUS", ""),
 		BotLoginsAllowHTTP:   strings.TrimSpace(getenv("BOT_LOGINS_ALLOW_HTTP", "")) == "1",
 		BotAutoPhase:         strings.ToUpper(strings.TrimSpace(getenv("BOT_AUTO_PHASE", "A"))),
+		EmailProvider:        strings.ToLower(strings.TrimSpace(getenv("EMAIL_PROVIDER", "log"))),
+		BrevoAPIKey:          strings.TrimSpace(getenv("BREVO_API_KEY", "")),
+		EmailFrom:            strings.TrimSpace(getenv("EMAIL_FROM", "")),
+		EmailFromName:        strings.TrimSpace(getenv("EMAIL_FROM_NAME", "SureBetter")),
+		BrevoWebhookSecret:   strings.TrimSpace(getenv("BREVO_WEBHOOK_SECRET", "")),
 	}
 }
 
@@ -985,6 +998,11 @@ func main() {
 	acc := accounts.NewService(accountsDB, nil)
 	reg := newConnRegistry()
 	acc.SetConnections(reg)
+	mailer := mailerFrom(cfg)
+	acc.SetMailer(mailer)
+	acc.SetMailSender(cfg.EmailFromName, cfg.EmailFrom)
+	acc.SetAppURL(cfg.AppPublicURL)
+	log.Info().Str("provider", mailer.Name()).Msg("email provider")
 	if inv, created, err := acc.EnsureBootstrapInvite(); err != nil {
 		log.Fatal().Err(err).Msg("Failed to create the bootstrap admin invite")
 	} else if created {
@@ -1074,6 +1092,8 @@ func main() {
 	// Subscriptions whose free time, cancel or grace period ended: expired, their sockets closed, and the bot pause of
 	// accounts without bots re-asserted (30 s). Started after reg.access and reg.botsLost are wired (above).
 	go acc.RunSubscriptionSweep(ctx, 30*time.Second)
+	// Email outbox: sends queued mail, retries with backoff, prunes old rows hourly.
+	go acc.RunMailer(ctx)
 
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)
