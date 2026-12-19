@@ -11,12 +11,20 @@ type TelegramLink struct {
 	LinkedAt int64
 }
 
-// SetTelegramLink links userID's alerts to chatID (replacing an older link), linked now.
+// SetTelegramLink links userID's alerts to chatID (replacing an older link), linked now. ErrNotFound for a deleted or
+// unknown account: a link code issued shortly before the deletion must not re-create the link.
 func (s *Service) SetTelegramLink(userID, chatID int64) error {
-	_, err := s.db.Exec(`INSERT INTO telegram_links (user_id, chat_id, linked_at) VALUES (?, ?, ?)
+	res, err := s.db.Exec(`INSERT INTO telegram_links (user_id, chat_id, linked_at)
+		SELECT id, ?, ? FROM users WHERE id = ? AND deleted_at IS NULL
 		ON CONFLICT (user_id) DO UPDATE SET chat_id = excluded.chat_id, linked_at = excluded.linked_at`,
-		userID, chatID, s.nowMs())
-	return err
+		chatID, s.nowMs(), userID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // TelegramLink returns userID's link; ok is false when it has none.

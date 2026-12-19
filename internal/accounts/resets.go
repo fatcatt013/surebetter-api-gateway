@@ -23,7 +23,7 @@ type NewReset struct {
 // verified.
 func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
 	var verified sql.NullInt64
-	err := s.db.QueryRow(`SELECT email_verified_at FROM users WHERE id = ?`, userID).Scan(&verified)
+	err := s.db.QueryRow(`SELECT email_verified_at FROM users WHERE id = ? AND deleted_at IS NULL`, userID).Scan(&verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NewReset{}, ErrNotFound
 	}
@@ -61,7 +61,7 @@ func (s *Service) resetByCode(q querier, code string) (id, userID int64, email s
 	var exp int64
 	var used, disabled, verified sql.NullInt64
 	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.email_verified_at FROM reset_codes r
-		JOIN users u ON u.id = r.user_id WHERE r.code_hash = ?`, hashSecret(normalizeCode(code))).
+		JOIN users u ON u.id = r.user_id WHERE r.code_hash = ? AND u.deleted_at IS NULL`, hashSecret(normalizeCode(code))).
 		Scan(&id, &userID, &email, &exp, &used, &disabled, &verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, "", false, nil
