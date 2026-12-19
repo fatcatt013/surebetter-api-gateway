@@ -163,7 +163,7 @@ func (s *Service) handleRevokeCustomerCode(w http.ResponseWriter, r *http.Reques
 // {"rows", "total", "counts", "truncated"}.
 func (s *Service) handleListCustomers(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	f := CustomerFilter{Q: q.Get("q"), Status: q.Get("status"), Period: q.Get("period")}
+	f := CustomerFilter{Q: q.Get("q"), Status: q.Get("status"), Period: q.Get("period"), Sort: q.Get("sort")}
 	var planID, offset int64
 	for _, p := range []struct {
 		name string

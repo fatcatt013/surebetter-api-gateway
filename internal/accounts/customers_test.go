@@ -237,3 +237,55 @@ func TestCustomers_DetailPlanNamesAndLiveSessions(t *testing.T) {
 		t.Fatalf("expired session listed: %+v", d.Sessions)
 	}
 }
+
+func TestCustomers_SortByLastSeenAndCreatedPlanName(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	pa, _ := mustUser(t, s, "a@example.com", RoleUser)
+	clk.advance(time.Minute)
+	pb, _ := mustUser(t, s, "b@example.com", RoleUser)
+	clk.advance(time.Minute)
+	mustUser(t, s, "c@example.com", RoleUser)
+	if _, err := s.db.Exec(`UPDATE users SET last_seen_at = NULL WHERE id = ?`, pb.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE users SET last_seen_at = ? WHERE id = ?`, s.nowMs()+3_600_000, pa.UserID); err != nil {
+		t.Fatal(err)
+	}
+	emails := func(f CustomerFilter) string {
+		t.Helper()
+		page, err := s.ListCustomers(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range page.Rows {
+			out = append(out, r.Email)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := emails(CustomerFilter{Sort: "last_seen"}); got != "a@example.com,c@example.com,b@example.com" {
+		t.Fatalf("last_seen order = %s", got)
+	}
+	if got := emails(CustomerFilter{}); got != "c@example.com,b@example.com,a@example.com" {
+		t.Fatalf("default order = %s", got)
+	}
+	if got := emails(CustomerFilter{Sort: "created"}); got != "c@example.com,b@example.com,a@example.com" {
+		t.Fatalf("created order = %s", got)
+	}
+	if _, err := s.ListCustomers(CustomerFilter{Sort: "email"}); errKey(err) != "field:sort" {
+		t.Fatalf("sort=email: %v", err)
+	}
+	d, err := s.Customer(pa.UserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created string
+	for _, e := range d.Timeline {
+		if e.Kind == "created" {
+			created = string(e.Detail)
+		}
+	}
+	if !strings.Contains(created, `"plan_name":"Pro"`) {
+		t.Fatalf("created detail = %s, want plan_name Pro", created)
+	}
+}

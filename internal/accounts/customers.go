@@ -87,6 +87,7 @@ type CustomerFilter struct {
 	Status string // effective status, "" = all
 	PlanID int64  // the current subscription's plan, 0 = any
 	Period string // monthly or quarterly, "" = any
+	Sort   string // "" or created = newest first; last_seen = most recently seen first, never seen last
 	Limit  int
 	Offset int
 }
@@ -101,7 +102,7 @@ type CustomerPage struct {
 	Truncated bool           `json:"truncated"`
 }
 
-// ListCustomers lists accounts, newest first. The effective status is computed in Go, so the status filter, the
+// ListCustomers lists accounts, newest first (or by last seen, f.Sort). The effective status is computed in Go, so the status filter, the
 // counts and the paging all run in the one pass over the rows matching the SQL filters.
 func (s *Service) ListCustomers(f CustomerFilter) (CustomerPage, error) {
 	if f.Status != "" && !customerStatuses[f.Status] {
@@ -109,6 +110,14 @@ func (s *Service) ListCustomers(f CustomerFilter) (CustomerPage, error) {
 	}
 	if f.Period != "" && f.Period != "monthly" && f.Period != "quarterly" {
 		return CustomerPage{}, &FieldError{Field: "period"}
+	}
+	order := ` ORDER BY u.created_at DESC, u.id DESC`
+	switch f.Sort {
+	case "", "created":
+	case "last_seen":
+		order = ` ORDER BY u.last_seen_at IS NULL, u.last_seen_at DESC, u.id DESC`
+	default:
+		return CustomerPage{}, &FieldError{Field: "sort"}
 	}
 	if f.Limit < 1 {
 		f.Limit = defaultCustomerLimit
@@ -132,7 +141,7 @@ func (s *Service) ListCustomers(f CustomerFilter) (CustomerPage, error) {
 	if f.Period != "" {
 		where, args = where+` AND s.period = ?`, append(args, f.Period)
 	}
-	list, err := s.customers(where+` ORDER BY u.created_at DESC, u.id DESC`, args...)
+	list, err := s.customers(where+order, args...)
 	if err != nil {
 		return CustomerPage{}, err
 	}
@@ -324,24 +333,28 @@ func (s *Service) timeline(userID int64) ([]TimelineEvent, error) {
 	}
 	rows.Close() // one connection: the name lookups below need it
 	for i := range out {
-		if out[i].Kind == "plan_changed" {
-			out[i].Detail = s.withPlanNames(out[i].Detail)
+		switch out[i].Kind {
+		case "plan_changed":
+			out[i].Detail = s.withPlanNames(out[i].Detail, "from", "to")
+		case "created":
+			out[i].Detail = s.withPlanNames(out[i].Detail, "plan_id")
 		}
 	}
 	return out, nil
 }
 
-// withPlanNames adds from_name and to_name (archived plans keep their names) to a plan_changed detail; a detail that
-// does not parse is returned as it is.
-func (s *Service) withPlanNames(raw json.RawMessage) json.RawMessage {
+// withPlanNames adds a name for each plan id key of a timeline detail (from → from_name, to → to_name, plan_id →
+// plan_name; archived plans keep their names). Only the event kinds whose keys are plan ids may use it: an extended
+// event's from is a time. A detail that does not parse is returned as it is.
+func (s *Service) withPlanNames(raw json.RawMessage, keys ...string) json.RawMessage {
 	var d map[string]any
 	if json.Unmarshal(raw, &d) != nil {
 		return raw
 	}
-	for _, k := range []string{"from", "to"} {
+	for _, k := range keys {
 		if id, ok := d[k].(float64); ok {
 			if n, err := planName(s.db, int64(id)); err == nil {
-				d[k+"_name"] = n
+				d[strings.TrimSuffix(k, "_id")+"_name"] = n
 			}
 		}
 	}
