@@ -401,6 +401,12 @@ func (b *botHub) trackLateLocked(row accounts.BotOrderRow, o *botOrder, state st
 	}
 }
 
+// rowIsLive: row is a live order (the standalone cashout and not_placed_late are for live orders only).
+func rowIsLive(row accounts.BotOrderRow) bool {
+	info, _ := orderInfoOf(row)
+	return info.IsLive || info.Live
+}
+
 // lateAloneReason: an order's reason after a late event left one bet alone: "Not placed late · …" (the other leg proven
 // not placed, protocol 12) or "Confirmed late · …" on an order still outcome_unknown (a lone pressed leg found while
 // every other leg was never pressed, protocol 17; a full confirmation makes it placed).
@@ -472,7 +478,8 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 }
 
 // lateCashoutWriteLocked writes the standalone cashout's end on row (why: lateCashoutRowLocked's). A nil order with a
-// nil error: applied before. b.mu and b.dbMu must be held.
+// nil error: applied before. errUnknownOrder: why is not "", or a prematch order (never cashed out by the agent: the
+// late-cashout check refuses it). b.mu and b.dbMu must be held.
 func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, why string, in botEventIn) (*botOrder, error) {
 	part := capLate(in.Reason)
 	switch {
@@ -482,6 +489,8 @@ func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, 
 		return nil, errUnknownOrder
 	case (in.Event == eventCashoutOpen || in.Event == eventCashoutUnknown) && part != "" && strings.HasSuffix(row.Reason, " · "+part):
 		return nil, nil // posted again
+	case !rowIsLive(row):
+		return nil, errUnknownOrder // a lone leg confirmed late on a prematch order: the owner decides (as lateCashoutCheck)
 	}
 	state := "outcome_unknown"
 	if in.Event == eventCashedOutLate {
@@ -536,9 +545,10 @@ type lateCashoutView struct {
 }
 
 // lateCashoutCheck says whether codeID's agent may cash out leg n of userID's order now: the agent speaks protocol 13
-// (lateProofProto) or later, the order proven one-sided (not_placed_late applied), not checked, leg n's ledger row open
-// and never set by hand, every other leg's not_placed by the agent. errUnknownOrder: no such order of that agent, or a
-// dry run.
+// (lateProofProto) or later, the order live and left with one bet alone (proven one-sided by not_placed_late, or a lone
+// leg found by confirmed_late: still outcome_unknown, "Confirmed late · …", protocol 17), not checked, leg n's ledger
+// row open and never set by hand, every other leg's not_placed by the agent. errUnknownOrder: no such order of that
+// agent, or a dry run.
 func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (lateCashoutView, error) {
 	// The user's Dry run (the app's switch, as for every order): nothing is cashed out while it is on. b.mu before b.dbMu.
 	if err := b.loadSettings(userID); err != nil {
@@ -561,11 +571,11 @@ func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (
 	if dry {
 		return lateCashoutView{Why: "the bots are in dry run"}, nil
 	}
-	info, legs := orderInfoOf(row)
+	_, legs := orderInfoOf(row)
 	if n >= len(legs) {
 		return lateCashoutView{Why: "no such leg"}, nil
 	}
-	if !info.IsLive && !info.Live {
+	if !rowIsLive(row) {
 		return lateCashoutView{Why: "a prematch order"}, nil // a lone leg confirmed late on a prematch order: the owner decides
 	}
 	ledger := make([]*accounts.BotLedgerLeg, len(legs))

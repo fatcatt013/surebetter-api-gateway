@@ -35,7 +35,29 @@ const reasonConfirmedLate = "Confirmed late"
 var (
 	errNotAllPlaced = errors.New("not_all_placed")
 	errTicketTaken  = errors.New("ticket_taken")
+	// errLateProofsDisagree: a confirmed_late reports placed a leg an earlier not_placed_late proved not placed. Refused
+	// as errUnknownOrder (404); confirmLate raises titleLateProofsDisagree first.
+	errLateProofsDisagree = errors.New("late_proofs_disagree")
 )
+
+// Late proofs that disagree (follow-up to dcbe65b): a confirmed_late on an order whose reason starts "Not placed late"
+// (one-sided, or nothing placed) that reports placed a leg the earlier proof wrote not placed is still refused 404
+// unknown_order (the proof and its not_placed ledger rows stand), but no longer silently: a warn line, and an attention
+// alert titleLateProofsDisagree about the order naming the leg's bookmaker, at most one open per order (a repeat while it
+// is open in the app updates its detail and time, no second Telegram message; one dismissed, or never stored with "In the
+// app" off, is raised anew), on the attention kind's switches.
+const (
+	titleLateProofsDisagree  = "Late proofs disagree"
+	detailLateProofsDisagree = "Not placed late earlier, confirmed late now"
+	hintCheckBetHistory      = "check the bet history"
+)
+
+// The Czech texts of the alert (telegram_cs.go keeps the map literals; these are this file's own).
+func init() {
+	alertTitlesCS[titleLateProofsDisagree] = "Dodatečná ověření si odporují"
+	detailPartsCS[detailLateProofsDisagree] = "dříve dodatečně ověřeno jako nevsazené, nyní dodatečně potvrzeno"
+	detailPartsCS[hintCheckBetHistory] = "zkontroluj historii sázek"
+}
 
 // lateReason is the stored reason of an order confirmed late: "Confirmed late · <agent's reason>" (the agent's capped at
 // 300 characters).
@@ -73,7 +95,19 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 	}
 	b.dbMu.Lock() // every queued write of an earlier change is done: the reads are current, the write is in order
 	o, row, reason, never, err := b.confirmLateDBLocked(userID, codeID, in)
+	var open *accounts.BotAlertRow
+	if errors.Is(err, errLateProofsDisagree) {
+		var oerr error
+		if open, oerr = b.openOrderAlertLocked(userID, row.ID, titleLateProofsDisagree); oerr != nil {
+			log.Error().Err(oerr).Str("order_id", row.ID).Msg("bot alerts: reading the open late proofs alert failed")
+		}
+	}
 	b.dbMu.Unlock()
+	if errors.Is(err, errLateProofsDisagree) {
+		b.lateProofsDisagreeLocked(userID, codeID, row, in, open, fx)
+		b.release(fx)
+		return errUnknownOrder
+	}
 	if err != nil || o == nil {
 		b.release(fx)
 		return err
@@ -109,7 +143,14 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 	case !found || row.CodeID != codeID || row.DryRun:
 		return nil, row, "", nil, errUnknownOrder
 	case (row.State == "placed" || row.State == "outcome_unknown") && strings.HasPrefix(row.Reason, reasonConfirmedLate):
+		if stored, final := lateLegsAgainst(userID, row, in); !samePlaced(stored, final) {
+			log.Warn().Int64("user", userID).Int64("agent", codeID).Str("order_id", row.ID).Interface("legs", in.Legs).
+				Str("stored", row.LegsJSON).Msg("bot order confirmed late again with other placed legs: ignored")
+		}
 		return nil, row, "", nil, nil // posted again (the agent's queue after a lost answer)
+	case strings.HasPrefix(row.Reason, reasonNotPlacedLate) && len(disagreeingLegs(userID, row, in)) > 0:
+		// A leg proven not placed now reported found: refused like the case below, but raised (confirmLate).
+		return nil, row, "", nil, errLateProofsDisagree
 	case row.State != "outcome_unknown" || row.CheckedAt != 0: // the owner checked it: their decision stands
 		return nil, row, "", nil, errUnknownOrder
 	case lateAloneReason(row.Reason):
@@ -195,4 +236,74 @@ func (b *botHub) handleConfirmedLate(w http.ResponseWriter, r *http.Request, in 
 		log.Error().Err(err).Msg("bot late confirmation failed")
 		accounts.WriteError(w, http.StatusInternalServerError, "internal")
 	}
+}
+
+// lateLegsAgainst returns row's stored legs and the same legs with in's final legs applied (applyFinalLegs).
+func lateLegsAgainst(userID int64, row accounts.BotOrderRow, in botEventIn) (stored, final []storedLeg) {
+	o := lateOrderOf(userID, row, row.State)
+	stored = append([]storedLeg(nil), o.legs...)
+	o.applyFinalLegs(in.Event, in.Legs)
+	return stored, o.legs
+}
+
+// disagreeingLegs: the legs of row stored not placed (a late proof wrote them so) that in reports placed.
+func disagreeingLegs(userID int64, row accounts.BotOrderRow, in botEventIn) []int {
+	stored, final := lateLegsAgainst(userID, row, in)
+	var out []int
+	for i := range stored {
+		if i < len(final) && !stored[i].Released && stored[i].Placed != nil && !*stored[i].Placed && final[i].Placed != nil && *final[i].Placed {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// openOrderAlertLocked returns userID's alert titled title about orderID that is open in the app (stored, neither
+// resolved nor dismissed), or nil. b.dbMu must be held (every earlier alert write is done).
+func (b *botHub) openOrderAlertLocked(userID int64, orderID, title string) (*accounts.BotAlertRow, error) {
+	if b.acc == nil {
+		return nil, nil
+	}
+	rows, err := b.acc.ListBotAlerts(userID, 1000) // the open ones first
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if rows[i].ResolvedAt != 0 {
+			break
+		}
+		if rows[i].OrderID == orderID && rows[i].Title == title {
+			return &rows[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// lateProofsDisagreeLocked logs and alerts a confirmed_late that contradicts the order's not_placed_late (see
+// titleLateProofsDisagree): open, the order's open alert (openOrderAlertLocked), is updated in place; else a new one is
+// raised on the attention kind's switches. b.mu must be held.
+func (b *botHub) lateProofsDisagreeLocked(userID, codeID int64, row accounts.BotOrderRow, in botEventIn, open *accounts.BotAlertRow, fx *effects) {
+	o := lateOrderOf(userID, row, row.State)
+	var books []string
+	for _, i := range disagreeingLegs(userID, row, in) {
+		books = append(books, bookLabel(o.legs[i].Bookmaker))
+	}
+	log.Warn().Int64("user", userID).Int64("agent", codeID).Str("order_id", row.ID).Str("state", row.State).Str("reason", row.Reason).
+		Interface("legs", in.Legs).Msg("bot order: late proofs disagree (not placed late earlier, confirmed late now): refused")
+	if b.alerts == nil {
+		return
+	}
+	detail := joinDetail("Order "+shortID(row.ID), o.info.Match, strings.Join(books, ", "), detailLateProofsDisagree, hintCheckBetHistory)
+	if open != nil {
+		a := alertOfRow(*open)
+		a.Detail, a.CreatedAt = detail, b.now().UnixMilli()
+		if b.acc != nil {
+			id, at := a.ID, a.CreatedAt
+			fx.write(func() error { return b.acc.UpdateBotAlertDetail(id, row.ID, detail, at) })
+		}
+		fx.events = append(fx.events, userMsg{userID: userID, payload: alertMessage(a)})
+		return
+	}
+	b.raiseLocked(userID, botAlert{Kind: alertAttention, Severity: severityAttention, AgentID: row.CodeID, OrderID: row.ID,
+		Title: titleLateProofsDisagree, Detail: detail}, nil, fx)
 }
