@@ -763,3 +763,38 @@ func TestPlan_ExtensionCodeWithoutExtensionIs403(t *testing.T) {
 		t.Fatalf("an unknown code: %d", s)
 	}
 }
+
+// Free time given back after a plan without bots: the plan pause stays (no auto-resume, roadmap Phase 3); the app reads
+// the reason from GET /api/me/bot and staff from the customer page.
+func TestPlan_FreeTimeBackKeepsBotsPaused(t *testing.T) {
+	srv, svc, db, reg, bots, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	newCode(t, srv, tok, "bot")
+	setPlan(t, db, uid, "live") // no bots: paused
+	reg.AccessChanged(uid)
+	setPlan(t, db, uid, "pro") // bots again
+	reg.AccessChanged(uid)
+	svc.SweepOnce()
+	bots.mu.Lock()
+	st := bots.settingsLocked(uid)
+	bots.mu.Unlock()
+	if !st.Paused || st.PausedReason != planPauseReason {
+		t.Fatalf("in memory: paused %v reason %q", st.Paused, st.PausedReason)
+	}
+	if stored, err := svc.BotSettings(uid); err != nil || !stored.Paused || stored.PausedReason != planPauseReason {
+		t.Fatalf("stored: %+v %v", stored, err)
+	}
+	status, body := request(t, srv, "GET", "/api/me/bot", tok, "", nil)
+	var v struct {
+		Paused       bool   `json:"paused"`
+		PausedReason string `json:"pausedReason"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil || status != 200 || !v.Paused || v.PausedReason != "Plan ended" {
+		t.Fatalf("GET /api/me/bot: %d %s", status, body)
+	}
+	d, err := svc.Customer(uid)
+	if err != nil || !d.BotsPaused || d.BotsPausedReason != "Plan ended" {
+		t.Fatalf("customer page: %+v %v", d.BotsPaused, err)
+	}
+}

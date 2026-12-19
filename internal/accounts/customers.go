@@ -3,6 +3,7 @@ package accounts
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -229,14 +230,16 @@ func (s *Service) notes(userID int64) ([]NoteView, error) {
 // notes, recent audit rows about the customer and terms accepted.
 type CustomerDetail struct {
 	CustomerRow
-	Subscription *SubscriptionView `json:"subscription"`
-	Timeline     []TimelineEvent   `json:"timeline"`
-	Sessions     []CustomerSession `json:"sessions"`
-	Codes        []CustomerCode    `json:"codes"`
-	BotAgents    int               `json:"bot_agents"`
-	Notes        []NoteView        `json:"notes"`
-	Activity     []AuditRow        `json:"activity"`
-	Terms        []TermsAcceptance `json:"terms"`
+	Subscription     *SubscriptionView `json:"subscription"`
+	Timeline         []TimelineEvent   `json:"timeline"`
+	Sessions         []CustomerSession `json:"sessions"`
+	Codes            []CustomerCode    `json:"codes"`
+	BotAgents        int               `json:"bot_agents"`
+	BotsPaused       bool              `json:"bots_paused"`        // the user's bots are paused (bot_settings)
+	BotsPausedReason string            `json:"bots_paused_reason"` // "Plan ended" for a plan pause; the owner resumes, nothing auto-resumes
+	Notes            []NoteView        `json:"notes"`
+	Activity         []AuditRow        `json:"activity"`
+	Terms            []TermsAcceptance `json:"terms"`
 }
 
 // TimelineEvent is one subscription_events row, newest first.
@@ -302,6 +305,10 @@ func (s *Service) Customer(userID int64) (CustomerDetail, error) {
 		return d, err
 	}
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM bot_agents WHERE user_id = ?`, userID).Scan(&d.BotAgents); err != nil {
+		return d, err
+	}
+	if err := s.db.QueryRow(`SELECT paused, paused_reason FROM bot_settings WHERE user_id = ?`, userID).
+		Scan(&d.BotsPaused, &d.BotsPausedReason); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return d, err
 	}
 	if d.Notes, err = s.notes(userID); err != nil {

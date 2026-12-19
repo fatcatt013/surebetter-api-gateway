@@ -289,3 +289,17 @@ func TestCustomers_SortByLastSeenAndCreatedPlanName(t *testing.T) {
 		t.Fatalf("created detail = %s, want plan_name Pro", created)
 	}
 }
+
+func TestCustomer_BotsPause(t *testing.T) {
+	s, _, _ := newTestService(t)
+	p, _ := mustUser(t, s, "b@example.com", RoleUser)
+	if d, err := s.Customer(p.UserID); err != nil || d.BotsPaused || d.BotsPausedReason != "" {
+		t.Fatalf("no bot settings: %+v %v", d.BotsPaused, err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO bot_settings (user_id, paused, paused_reason, updated_at) VALUES (?, 1, 'Plan ended', 1)`, p.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.Customer(p.UserID); err != nil || !d.BotsPaused || d.BotsPausedReason != "Plan ended" {
+		t.Fatalf("paused: %+v %q %v", d.BotsPaused, d.BotsPausedReason, err)
+	}
+}
