@@ -50,7 +50,7 @@ func (s *Service) Authenticate(r *http.Request) (Principal, bool, error) {
 	if err != nil || c.Value == "" {
 		return Principal{}, false, nil
 	}
-	return s.AuthenticateSession(c.Value)
+	return s.authenticateSession(c.Value, clientIP(r))
 }
 
 // RequireAuth admits a session cookie or an extension code. A principal an outer middleware of this package already

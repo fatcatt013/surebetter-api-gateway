@@ -14,11 +14,11 @@ const (
 	touchEvery = time.Minute
 )
 
-func (s *Service) createSession(q querier, userID int64) (token string, id int64, err error) {
+func (s *Service) createSession(q querier, userID int64, c ClientInfo) (token string, id int64, err error) {
 	token = newSessionToken()
 	now := s.nowMs()
-	res, err := q.Exec(`INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		hashSecret(token), userID, now, now, now+SessionTTL.Milliseconds())
+	res, err := q.Exec(`INSERT INTO sessions (token_hash, user_id, created_at, last_seen_at, expires_at, user_agent, ip)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, hashSecret(token), userID, now, now, now+SessionTTL.Milliseconds(), c.UserAgent, maskIP(c.IP))
 	if err != nil {
 		return "", 0, err
 	}
@@ -26,9 +26,15 @@ func (s *Service) createSession(q querier, userID int64) (token string, id int64
 	return token, id, err
 }
 
-// Login checks email + password and starts a session. Five failures from one IP, or for one
-// email, lock it for 15 minutes (LockedError).
+// Login is LoginFrom without a user agent (tests, callers outside HTTP).
 func (s *Service) Login(ip, email, password string) (Principal, string, error) {
+	return s.LoginFrom(ClientInfo{IP: ip}, email, password)
+}
+
+// LoginFrom checks email + password and starts a session. Five failures from one IP, or for one
+// email, lock it for 15 minutes (LockedError).
+func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, string, error) {
+	ip := c.IP
 	email = strings.ToLower(strings.TrimSpace(email))
 	if err := s.checkIP(ip); err != nil {
 		return Principal{}, "", err
@@ -59,7 +65,7 @@ func (s *Service) Login(ip, email, password string) (Principal, string, error) {
 		return Principal{}, "", ErrDisabled
 	}
 	s.emailLimit.reset(email)
-	token, sid, err := s.createSession(s.db, p.UserID)
+	token, sid, err := s.createSession(s.db, p.UserID, c)
 	if err != nil {
 		return Principal{}, "", err
 	}
@@ -80,9 +86,15 @@ func (s *Service) Logout(sessionID int64) error {
 	return nil
 }
 
-// AuthenticateSession returns the principal of a live session token and extends the session.
-// Expired sessions and disabled users do not authenticate.
+// AuthenticateSession returns the principal of a live session token and extends the session (no IP: the stored one
+// stays). Requests go through Authenticate, which passes the client's IP.
 func (s *Service) AuthenticateSession(token string) (Principal, bool, error) {
+	return s.authenticateSession(token, "")
+}
+
+// authenticateSession is AuthenticateSession that also moves the session's masked IP with the device.
+// Expired sessions and disabled users do not authenticate.
+func (s *Service) authenticateSession(token, ip string) (Principal, bool, error) {
 	if token == "" {
 		return Principal{}, false, nil
 	}
@@ -107,8 +119,9 @@ func (s *Service) AuthenticateSession(token string) (Principal, bool, error) {
 		return Principal{}, false, nil
 	}
 	if now-lastSeen >= touchEvery.Milliseconds() {
-		if _, err := s.db.Exec(`UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?`,
-			now, now+SessionTTL.Milliseconds(), p.SessionID); err != nil {
+		m := maskIP(ip)
+		if _, err := s.db.Exec(`UPDATE sessions SET last_seen_at = ?, expires_at = ?, ip = CASE WHEN ? = '' THEN ip ELSE ? END
+			WHERE id = ?`, now, now+SessionTTL.Milliseconds(), m, m, p.SessionID); err != nil {
 			return Principal{}, false, err
 		}
 		if _, err := s.db.Exec(`UPDATE users SET last_seen_at = ? WHERE id = ?`, now, p.UserID); err != nil {

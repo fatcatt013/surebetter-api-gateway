@@ -79,9 +79,15 @@ func (s *Service) CheckReset(ip, code string) (string, bool, error) {
 	return email, true, nil
 }
 
-// ResetPassword sets a new password from a reset code, ends the user's sessions, closes their
-// sockets and starts a new session.
+// ResetPassword is ResetPasswordFrom without a user agent (tests).
 func (s *Service) ResetPassword(ip, code, password string) (Principal, string, error) {
+	return s.ResetPasswordFrom(ClientInfo{IP: ip}, code, password)
+}
+
+// ResetPasswordFrom sets a new password from a reset code, ends the user's sessions, closes their
+// sockets and starts a new session.
+func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Principal, string, error) {
+	ip := c.IP
 	if err := s.checkIP(ip); err != nil {
 		return Principal{}, "", err
 	}
@@ -134,7 +140,7 @@ func (s *Service) ResetPassword(ip, code, password string) (Principal, string, e
 			return Principal{}, "", err
 		}
 	}
-	token, sid, err := s.createSession(tx, uid)
+	token, sid, err := s.createSession(tx, uid, c)
 	if err != nil {
 		return Principal{}, "", err
 	}

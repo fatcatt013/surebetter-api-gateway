@@ -106,11 +106,11 @@ func (s *Service) handleInviteCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var in credentials
+	var in RegisterInput
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	p, token, err := s.Register(clientIP(r), in.Code, in.Email, in.Password)
+	p, token, err := s.RegisterFrom(clientInfo(r), in)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -124,7 +124,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	p, token, err := s.Login(clientIP(r), in.Email, in.Password)
+	p, token, err := s.LoginFrom(clientInfo(r), in.Email, in.Password)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -155,7 +155,7 @@ func (s *Service) handleReset(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	p, token, err := s.ResetPassword(clientIP(r), in.Code, in.Password)
+	p, token, err := s.ResetPasswordFrom(clientInfo(r), in.Code, in.Password)
 	if err != nil {
 		writeServiceError(w, err)
 		return

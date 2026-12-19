@@ -248,13 +248,16 @@ type TimelineEvent struct {
 	Detail     json.RawMessage `json:"detail"`
 }
 
-// CustomerSession is one browser session. The mockup also shows the session's device, browser and IP; those need a
-// sessions migration (columns written at sign-in) and come in a later phase.
+// CustomerSession is one live session of the customer: its device (from the user agent at sign-in) and masked IP (the
+// latest, written with last seen).
 type CustomerSession struct {
-	ID         int64 `json:"id"`
-	CreatedAt  int64 `json:"created_at"`
-	LastSeenAt int64 `json:"last_seen_at"`
-	ExpiresAt  int64 `json:"expires_at"`
+	ID         int64  `json:"id"`
+	Device     string `json:"device"`      // "Chrome 143 · Windows"; "Unknown device"
+	DeviceKind string `json:"device_kind"` // desktop, phone, tablet
+	IP         string `json:"ip"`          // "89.24.113.xx"; "" for a session from before migration 30
+	CreatedAt  int64  `json:"created_at"`
+	LastSeenAt int64  `json:"last_seen_at"`
+	ExpiresAt  int64  `json:"expires_at"`
 }
 
 // CustomerCode is one extension or bot code (never the code itself).
@@ -366,7 +369,8 @@ func (s *Service) withPlanNames(raw json.RawMessage, keys ...string) json.RawMes
 }
 
 func (s *Service) customerSessions(userID int64) ([]CustomerSession, error) {
-	rows, err := s.db.Query(`SELECT id, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC`, userID, s.nowMs())
+	rows, err := s.db.Query(`SELECT id, user_agent, ip, created_at, last_seen_at, expires_at FROM sessions
+		WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC, id DESC`, userID, s.nowMs())
 	if err != nil {
 		return nil, err
 	}
@@ -374,9 +378,11 @@ func (s *Service) customerSessions(userID int64) ([]CustomerSession, error) {
 	out := []CustomerSession{}
 	for rows.Next() {
 		var c CustomerSession
-		if err := rows.Scan(&c.ID, &c.CreatedAt, &c.LastSeenAt, &c.ExpiresAt); err != nil {
+		var ua string
+		if err := rows.Scan(&c.ID, &ua, &c.IP, &c.CreatedAt, &c.LastSeenAt, &c.ExpiresAt); err != nil {
 			return nil, err
 		}
+		c.Device, c.DeviceKind = deviceOf(ua)
 		out = append(out, c)
 	}
 	return out, rows.Err()

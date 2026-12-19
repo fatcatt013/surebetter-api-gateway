@@ -20,13 +20,27 @@ func normalizeEmail(s string) (string, error) {
 	return e, nil
 }
 
-// Register uses up an invite and creates its user with the invite's role, signed in.
-// ip is rate-limited: unusable invite codes count as failures.
+// RegisterInput is an invite registration.
+type RegisterInput struct {
+	Code     string `json:"code"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+// Register is RegisterFrom without a user agent (tests).
 func (s *Service) Register(ip, code, email, password string) (Principal, string, error) {
+	return s.RegisterFrom(ClientInfo{IP: ip}, RegisterInput{Code: code, Email: email, Password: password})
+}
+
+// RegisterFrom uses up an invite and creates its user with the invite's role, signed in.
+// ip is rate-limited: unusable invite codes count as failures.
+func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, string, error) {
+	ip, code, email, password := c.IP, in.Code, in.Email, in.Password
 	if err := s.checkIP(ip); err != nil {
 		return Principal{}, "", err
 	}
-	email, err := normalizeEmail(email)
+	var err error
+	email, err = normalizeEmail(email)
 	if err != nil {
 		return Principal{}, "", err
 	}
@@ -82,7 +96,7 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 	if err := s.setupNewAccount(tx, uid, inv, now); err != nil {
 		return Principal{}, "", err
 	}
-	token, sid, err := s.createSession(tx, uid)
+	token, sid, err := s.createSession(tx, uid, c)
 	if err != nil {
 		return Principal{}, "", err
 	}
