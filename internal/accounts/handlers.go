@@ -24,6 +24,8 @@ func (s *Service) Handler() http.Handler {
 	open("POST /api/auth/invite/check", s.handleInviteCheck)
 	open("POST /api/auth/register", s.handleRegister)
 	open("POST /api/auth/signup", s.handleSignup)
+	open("POST /api/auth/verify", s.handleVerify)
+	open("POST /api/auth/verify/resend", s.handleResendCode)
 	open("POST /api/auth/login", s.handleLogin)
 	open("POST /api/auth/reset/check", s.handleResetCheck)
 	open("POST /api/auth/reset", s.handleReset)

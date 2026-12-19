@@ -154,3 +154,114 @@ func TestSignup_FiveCodesAnHour(t *testing.T) {
 		t.Fatalf("a sixth code within the hour: %v", err)
 	}
 }
+
+func TestVerify_WrongLockedExpiredThenSignedIn(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	openSignups(t, s)
+	if _, err := s.Signup("1.1.1.1", validSignup("v@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	ip := ClientInfo{IP: "5.5.5.5"}
+	code := lastCode(t, s, "v@example.com")
+	wrong := "000000"
+	if code == wrong {
+		wrong = "111111"
+	}
+	var cw *CodeWrongError
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong); !errors.As(err, &cw) || cw.AttemptsLeft != 4 {
+		t.Fatalf("first wrong: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		s.VerifyEmail(ip, "v@example.com", wrong)
+	}
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong); !errors.Is(err, ErrCodeLocked) {
+		t.Fatalf("fifth wrong: %v", err)
+	}
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrCodeLocked) {
+		t.Fatalf("the right code after five wrong: %v", err)
+	}
+	clk.advance(time.Minute)
+	if d, err := s.ResendCode("5.5.5.5", "v@example.com"); err != nil || d != codeCooldown {
+		t.Fatalf("resend: %v %v", d, err)
+	}
+	code = lastCode(t, s, "v@example.com")
+	clk.advance(16 * time.Minute)
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrCodeExpired) {
+		t.Fatalf("after 16 min: %v", err)
+	}
+	s.ResendCode("5.5.5.5", "v@example.com")
+	code = lastCode(t, s, "v@example.com")
+	p, token, err := s.VerifyEmail(ClientInfo{IP: "5.5.5.5", UserAgent: chromeUA}, " V@example.com ", code)
+	if err != nil || token == "" || p.Email != "v@example.com" || p.SessionID == 0 {
+		t.Fatalf("verify: %+v %v", p, err)
+	}
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrAlreadyVerified) {
+		t.Fatalf("again: %v", err)
+	}
+	if _, _, err := s.Login("5.5.5.5", "v@example.com", testPassword); err != nil {
+		t.Fatalf("log in after verifying: %v", err)
+	}
+	if _, _, err := s.VerifyEmail(ip, "nobody@example.com", code); !errors.Is(err, ErrCodeInvalid) {
+		t.Fatalf("an unknown email: %v", err)
+	}
+}
+
+func TestLogin_UnverifiedGetsACodeNotASession(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	openSignups(t, s)
+	s.Signup("1.1.1.1", validSignup("u@example.com"))
+	var unv *UnverifiedError
+	if _, _, err := s.Login("6.6.6.6", "u@example.com", testPassword); !errors.As(err, &unv) || unv.Email != "u@example.com" ||
+		unv.ResendAfter <= 0 || mailCount(t, s, "u@example.com") != 1 {
+		t.Fatalf("within the minute: %v", err)
+	}
+	clk.advance(time.Minute)
+	if _, _, err := s.Login("6.6.6.6", "u@example.com", testPassword); !errors.As(err, &unv) || mailCount(t, s, "u@example.com") != 2 {
+		t.Fatalf("after a minute: %v", err)
+	}
+	if _, _, err := s.Login("6.6.6.6", "u@example.com", "wrong password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("a wrong password: %v", err)
+	}
+	var n int
+	s.db.QueryRow(`SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = 'u@example.com'`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("sessions: %d", n)
+	}
+	if d, err := s.ResendCode("6.6.6.6", "nobody@example.com"); err != nil || d != codeCooldown {
+		t.Fatalf("resend to an unknown address: %v %v", d, err)
+	}
+}
+
+func TestHTTP_SignupVerifyLogin(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	c := newClient()
+	body := map[string]any{"email": "h@example.com", "password": testPassword, "adult": true, "accept_terms": true, "plan": "live"}
+	if code, b := a.call(c, "POST", "/api/auth/signup", body, nil); code != 403 || obj(t, b)["error"] != "signups_closed" {
+		t.Fatalf("closed: %d %s", code, b)
+	}
+	openSignups(t, s)
+	code, b := a.call(c, "POST", "/api/auth/signup", body, nil)
+	if m := obj(t, b); code != 201 || m["resend_after"] != float64(60) || m["plan"].(map[string]any)["slug"] != "live" {
+		t.Fatalf("signup: %d %s", code, b)
+	}
+	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": "12345x"}, nil); code != 400 ||
+		obj(t, b)["error"] != "code_wrong" || obj(t, b)["attempts_left"] != float64(4) {
+		t.Fatalf("wrong: %d %s", code, b)
+	}
+	if code, b := a.call(c, "POST", "/api/auth/login", map[string]string{"email": "h@example.com", "password": testPassword}, nil); code != 403 ||
+		obj(t, b)["error"] != "email_unverified" || obj(t, b)["email"] != "h@example.com" {
+		t.Fatalf("login unverified: %d %s", code, b)
+	}
+	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": lastCode(t, s, "h@example.com")}, nil); code != 200 ||
+		obj(t, b)["email"] != "h@example.com" {
+		t.Fatalf("verify: %d %s", code, b)
+	}
+	if code, _ := a.call(c, "GET", "/api/auth/me", nil, nil); code != 200 {
+		t.Fatalf("signed in after verify: %d", code)
+	}
+	if code, b := a.call(c, "POST", "/api/auth/verify/resend", map[string]string{"email": "nobody@example.com"}, nil); code != 200 ||
+		obj(t, b)["resend_after"] != float64(60) {
+		t.Fatalf("resend: %d %s", code, b)
+	}
+}

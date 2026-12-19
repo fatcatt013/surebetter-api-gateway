@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 )
 
 var (
@@ -182,4 +183,92 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 		s.wakeMailer()
 	}
 	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, nil
+}
+
+// VerifyEmail checks a sign-up code and, when it is right, marks the email verified and signs the account in. Wrong
+// codes count for the code (5) and for c.IP (20 in 15 min).
+func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, string, error) {
+	if ok, wait := s.codeIPLimit.check(c.IP); !ok {
+		return Principal{}, "", &LockedError{RetryAfter: wait}
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	var p Principal
+	var verified, disabled, onboarded sql.NullInt64
+	err := s.db.QueryRow(`SELECT id, email, role, email_verified_at, disabled_at, onboarded_at FROM users
+		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &verified, &disabled, &onboarded)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.codeIPLimit.fail(c.IP)
+		return Principal{}, "", ErrCodeInvalid
+	}
+	if err != nil {
+		return Principal{}, "", err
+	}
+	if verified.Valid {
+		return Principal{}, "", ErrAlreadyVerified
+	}
+	if disabled.Valid {
+		return Principal{}, "", ErrDisabled
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Principal{}, "", err
+	}
+	defer tx.Rollback()
+	id, _, err := s.checkCode(tx, p.UserID, PurposeSignup, code)
+	var wrong *CodeWrongError
+	if errors.As(err, &wrong) {
+		tx.Rollback() // one connection: end the transaction before codeFailed writes
+		s.codeIPLimit.fail(c.IP)
+		return Principal{}, "", s.codeFailed(id)
+	}
+	if err != nil {
+		return Principal{}, "", err
+	}
+	now := s.nowMs()
+	if _, err := tx.Exec(`UPDATE email_codes SET used_at = ? WHERE id = ?`, now, id); err != nil {
+		return Principal{}, "", err
+	}
+	if _, err := tx.Exec(`UPDATE users SET email_verified_at = ?, last_seen_at = ? WHERE id = ?`, now, now, p.UserID); err != nil {
+		return Principal{}, "", err
+	}
+	token, sid, err := s.createSession(tx, p.UserID, c)
+	if err != nil {
+		return Principal{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return Principal{}, "", err
+	}
+	p.SessionID, p.Onboarded = sid, onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, "", err
+	}
+	return p, token, nil
+}
+
+// ResendCode sends an unverified account a new sign-up code and returns when the next may be asked for. The answer is
+// the same for an unknown, verified or disabled email (nothing is sent) and while the cooldown or the hourly cap runs
+// (the time left).
+func (s *Service) ResendCode(ip, email string) (time.Duration, error) {
+	if ok, wait := s.codeIPLimit.check(ip); !ok {
+		return 0, &LockedError{RetryAfter: wait}
+	}
+	email = strings.ToLower(strings.TrimSpace(email))
+	var uid int64
+	err := s.db.QueryRow(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL AND email_verified_at IS NULL
+		AND disabled_at IS NULL`, email).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return codeCooldown, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	sent, err := s.sendCode(uid, PurposeSignup, email)
+	var soon *TooSoonError
+	if errors.As(err, &soon) {
+		return soon.RetryAfter, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return sent.ResendAfter, nil
 }

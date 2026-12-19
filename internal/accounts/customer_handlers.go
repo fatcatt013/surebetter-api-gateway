@@ -48,3 +48,35 @@ func (s *Service) handleSignup(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, res)
 }
+
+type codeInput struct {
+	Email string `json:"email"`
+	Code  string `json:"code"`
+}
+
+func (s *Service) handleVerify(w http.ResponseWriter, r *http.Request) {
+	var in codeInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	p, token, err := s.VerifyEmail(clientInfo(r), in.Email, in.Code)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	setSessionCookie(w, r, token)
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Service) handleResendCode(w http.ResponseWriter, r *http.Request) {
+	var in codeInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	d, err := s.ResendCode(clientIP(r), in.Email)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"resend_after": secs(d)})
+}

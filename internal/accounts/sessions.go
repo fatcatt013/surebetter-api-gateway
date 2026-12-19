@@ -43,9 +43,9 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 	}
 	var p Principal
 	var hash string
-	var onboarded, disabled sql.NullInt64
-	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at FROM users
-		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled)
+	var onboarded, disabled, verified sql.NullInt64
+	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at, email_verified_at FROM users
+		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled, &verified)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, "", err
 	}
@@ -73,6 +73,18 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 	}
 	if disabled.Valid {
 		return Principal{}, "", ErrDisabled
+	}
+	if !verified.Valid {
+		s.emailLimit.reset(email)
+		sent, err := s.sendCode(p.UserID, PurposeSignup, p.Email)
+		var soon *TooSoonError
+		switch {
+		case errors.As(err, &soon):
+			return Principal{}, "", &UnverifiedError{Email: p.Email, ResendAfter: soon.RetryAfter}
+		case err != nil:
+			return Principal{}, "", err
+		}
+		return Principal{}, "", &UnverifiedError{Email: p.Email, ResendAfter: sent.ResendAfter}
 	}
 	s.emailLimit.reset(email)
 	token, sid, err := s.createSession(s.db, p.UserID, c)
