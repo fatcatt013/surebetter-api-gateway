@@ -61,18 +61,29 @@ func TestLogin_WrongPasswordAndUnknownEmail(t *testing.T) {
 	}
 }
 
-func TestLogin_LocksPerEmailAcrossIPs(t *testing.T) {
+// Five failures from five addresses lock nothing; 20 within an hour lock the account for 15 minutes, but only from
+// networks where it has no live session: its owner, signed in at home, still gets in.
+func TestLogin_LocksPerAccountExceptKnownNetworks(t *testing.T) {
 	s, clk, _ := newTestService(t)
-	mustUser(t, s, "a@example.com", RoleUser)
+	mustUser(t, s, "a@example.com", RoleUser) // registered from 10.0.0.1: a live session on 10.0.0.xx
 	for i := 0; i < 5; i++ {
-		s.Login(fmt.Sprintf("2.2.2.%d", i), "a@example.com", "wrong password")
+		s.Login(fmt.Sprintf("2.2.%d.1", i), "a@example.com", "wrong password")
+	}
+	if _, _, err := s.Login("3.3.3.3", "a@example.com", testPassword); err != nil {
+		t.Fatalf("five failures from five addresses locked the account: %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		s.Login(fmt.Sprintf("2.3.%d.1", i), "a@example.com", "wrong password")
 	}
 	var locked *LockedError
-	if _, _, err := s.Login("3.3.3.3", "a@example.com", testPassword); !errors.As(err, &locked) || locked.RetryAfter != 15*time.Minute {
-		t.Fatalf("email must be locked for 15m, got %v", err)
+	if _, _, err := s.Login("3.3.4.3", "a@example.com", testPassword); !errors.As(err, &locked) || locked.RetryAfter != 15*time.Minute {
+		t.Fatalf("20 failures: want the account locked for 15 min from a new network, got %v", err)
+	}
+	if _, _, err := s.Login("10.0.0.77", "a@example.com", testPassword); err != nil {
+		t.Fatalf("its own network is locked out: %v", err)
 	}
 	clk.advance(15 * time.Minute)
-	if _, _, err := s.Login("3.3.3.3", "a@example.com", testPassword); err != nil {
+	if _, _, err := s.Login("3.3.4.3", "a@example.com", testPassword); err != nil {
 		t.Fatalf("after the lock: %v", err)
 	}
 }

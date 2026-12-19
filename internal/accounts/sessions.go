@@ -31,34 +31,44 @@ func (s *Service) Login(ip, email, password string) (Principal, string, error) {
 	return s.LoginFrom(ClientInfo{IP: ip}, email, password)
 }
 
-// LoginFrom checks email + password and starts a session. Five failures from one IP, or for one
-// email, lock it for 15 minutes (LockedError).
+// LoginFrom checks email + password and starts a session. Locks (LockedError): 5 failures from one IP in 15 minutes
+// lock that IP for 15 minutes; 20 failures for one account in an hour lock the account for 15 minutes, but neither
+// count nor lock apply from a network where the account has a live session (knownNetwork), so a stranger cannot lock
+// its owner out. A disabled account answers ErrDisabled.
 func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, string, error) {
 	ip := c.IP
 	email = strings.ToLower(strings.TrimSpace(email))
 	if err := s.checkIP(ip); err != nil {
 		return Principal{}, "", err
 	}
-	if ok, wait := s.emailLimit.check(email); !ok {
-		return Principal{}, "", &LockedError{RetryAfter: wait}
-	}
 	var p Principal
 	var hash string
 	var onboarded, disabled sql.NullInt64
-	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at FROM users WHERE email = ?`, email).
-		Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		verifyPassword(password, dummyHash())
-		s.ipLimit.fail(ip)
-		s.emailLimit.fail(email)
-		return Principal{}, "", ErrInvalidCredentials
-	}
-	if err != nil {
+	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at, disabled_at FROM users
+		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded, &disabled)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, "", err
 	}
-	if !verifyPassword(password, hash) {
+	found := err == nil
+	known := false
+	if found {
+		if known, err = s.knownNetwork(p.UserID, c.IP); err != nil {
+			return Principal{}, "", err
+		}
+	}
+	if !known {
+		if ok, wait := s.emailLimit.check(email); !ok {
+			return Principal{}, "", &LockedError{RetryAfter: wait}
+		}
+	}
+	if !found {
+		verifyPassword(password, dummyHash())
+	}
+	if !found || !verifyPassword(password, hash) {
 		s.ipLimit.fail(ip)
-		s.emailLimit.fail(email)
+		if !known {
+			s.emailLimit.fail(email)
+		}
 		return Principal{}, "", ErrInvalidCredentials
 	}
 	if disabled.Valid {
@@ -75,6 +85,18 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 		return Principal{}, "", err
 	}
 	return p, token, nil
+}
+
+// knownNetwork reports whether userID has a live session from ip's network (the masked address sessions store).
+func (s *Service) knownNetwork(userID int64, ip string) (bool, error) {
+	m := maskIP(ip)
+	if m == "" {
+		return false, nil
+	}
+	var known bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM sessions WHERE user_id = ? AND ip = ? AND expires_at > ?)`,
+		userID, m, s.nowMs()).Scan(&known)
+	return known, err
 }
 
 // Logout ends a session and closes its sockets.

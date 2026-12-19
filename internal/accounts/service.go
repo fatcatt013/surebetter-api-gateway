@@ -108,7 +108,7 @@ type Service struct {
 	db          *sql.DB
 	now         func() time.Time
 	conns       Connections
-	emailLimit  *limiter // failed logins per email
+	emailLimit  *limiter // failed logins per account
 	ipLimit     *limiter // failed logins, unknown invite and reset codes per client IP
 	tickets     *tickets
 	stateHook   func(userID int64, key string) // SetStateHook; nil = none
@@ -126,11 +126,13 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
+	// emailLimit (Decision 6): 20 failures within an hour lock the account for 15 min, except from networks where it
+	// has a live session (LoginFrom). Per IP stays 5 in 15 min → 15 min.
 	return &Service{
 		db:         db,
 		now:        now,
 		conns:      noConnections{},
-		emailLimit: newLimiter(5, 15*time.Minute, 15*time.Minute, now),
+		emailLimit: newLimiter(20, time.Hour, 15*time.Minute, now),
 		ipLimit:    newLimiter(5, 15*time.Minute, 15*time.Minute, now),
 		tickets:    newTickets(30*time.Second, now),
 		mailer:     LogMailer{},
