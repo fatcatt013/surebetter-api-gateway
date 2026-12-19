@@ -265,3 +265,45 @@ func TestHTTP_SignupVerifyLogin(t *testing.T) {
 		t.Fatalf("resend: %d %s", code, b)
 	}
 }
+
+func TestRegister_InviteRecordsTermsWhenAccepted(t *testing.T) {
+	s, _, _ := newTestService(t)
+	openSignups(t, s) // publishes Terms and Privacy; the sign-up mode does not matter for invites
+	inv, _ := s.CreateInvite(0, RoleUser)
+	var fe *FieldError
+	in := RegisterInput{Code: inv.Code, Email: "i@example.com", Password: testPassword, AcceptTerms: true}
+	if _, _, err := s.RegisterFrom(ClientInfo{IP: "1.2.3.4"}, in); !errors.As(err, &fe) || fe.Field != "adult" {
+		t.Fatalf("terms without 18+: %v", err)
+	}
+	in.Adult = true
+	p, _, err := s.RegisterFrom(ClientInfo{IP: "1.2.3.4"}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var terms, subs int
+	s.db.QueryRow(`SELECT COUNT(*) FROM terms_acceptances WHERE user_id = ?`, p.UserID).Scan(&terms)
+	s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND state = 'free' AND ended_at IS NULL`, p.UserID).Scan(&subs)
+	if terms != 2 || subs != 1 {
+		t.Fatalf("terms %d free subscriptions %d", terms, subs)
+	}
+	old, _ := s.CreateInvite(0, RoleUser) // today's frontend sends neither field
+	p2, _, err := s.Register("1.2.3.4", old.Code, "j@example.com", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.db.QueryRow(`SELECT COUNT(*) FROM terms_acceptances WHERE user_id = ?`, p2.UserID).Scan(&terms)
+	if terms != 0 {
+		t.Fatalf("an old client recorded terms: %d", terms)
+	}
+}
+
+func TestHTTP_InviteCheckShowsTheGift(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	inv, _ := s.CreateInvite(0, RoleUser)
+	code, b := a.call(newClient(), "POST", "/api/auth/invite/check", map[string]string{"code": inv.Code}, nil)
+	m := obj(t, b)
+	if code != 200 || m["valid"] != true || m["plan"] != "Pro" || m["free"] != "forever" || m["free_until"] != nil {
+		t.Fatalf("check: %d %s", code, b)
+	}
+}

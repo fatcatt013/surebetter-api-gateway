@@ -108,6 +108,14 @@ func (s *Service) handleInviteCheck(w http.ResponseWriter, r *http.Request) {
 	if email != "" {
 		out["email"] = email
 	}
+	if st == InviteValid {
+		plan, free, until, err := s.InviteGift(in.Code)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		out["plan"], out["free"], out["free_until"] = plan, free, until
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

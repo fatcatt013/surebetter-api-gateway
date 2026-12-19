@@ -20,11 +20,14 @@ func normalizeEmail(s string) (string, error) {
 	return e, nil
 }
 
-// RegisterInput is an invite registration.
+// RegisterInput is an invite registration. AcceptTerms (with Adult) records the current Terms and Privacy versions;
+// clients from before Phase 3 send neither and register as before.
 type RegisterInput struct {
-	Code     string `json:"code"`
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	Code        string `json:"code"`
+	Email       string `json:"email"`
+	Password    string `json:"password"`
+	Adult       bool   `json:"adult"`
+	AcceptTerms bool   `json:"accept_terms"`
 }
 
 // Register is RegisterFrom without a user agent (tests).
@@ -46,6 +49,17 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 	}
 	if err := checkPassword(password); err != nil {
 		return Principal{}, "", err
+	}
+	var legal legalVersions
+	if in.AcceptTerms {
+		if !in.Adult {
+			return Principal{}, "", &FieldError{Field: "adult"}
+		}
+		set, err := s.Settings()
+		if err != nil {
+			return Principal{}, "", err
+		}
+		legal = legalIDs(set)
 	}
 	// Check the invite before the expensive hash, so junk codes cost nothing; re-checked in the tx.
 	if pre, status, err := s.inviteByCode(s.db, code); err != nil {
@@ -94,6 +108,9 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 		return Principal{}, "", err
 	}
 	if err := s.setupNewAccount(tx, uid, inv, now); err != nil {
+		return Principal{}, "", err
+	}
+	if err := acceptLegal(tx, uid, legal, now); err != nil {
 		return Principal{}, "", err
 	}
 	token, sid, err := s.createSession(tx, uid, c)

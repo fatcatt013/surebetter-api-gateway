@@ -216,3 +216,24 @@ func (s *Service) EnsureBootstrapInvite() (NewInvite, bool, error) {
 	}
 	return inv, true, tx.Commit()
 }
+
+// InviteGift is what a valid invite gives, for the invite page: its plan's name, its free time as stored ("forever"
+// for none) and that free time's end counted from now (nil = without end).
+func (s *Service) InviteGift(code string) (plan, free string, until *int64, err error) {
+	inv, st, err := s.inviteByCode(s.db, code)
+	if err != nil || st != InviteValid {
+		return "", "", nil, err
+	}
+	planID, until, err := invitePlan(s.db, inv.planID, inv.free, s.nowMs())
+	if err != nil {
+		return "", "", nil, err
+	}
+	if plan, err = planName(s.db, planID); err != nil {
+		return "", "", nil, err
+	}
+	free = "forever"
+	if inv.free.Valid {
+		free = inv.free.String
+	}
+	return plan, free, until, nil
+}
