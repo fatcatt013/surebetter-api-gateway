@@ -54,6 +54,16 @@ func (l *limiter) take(key string) (bool, time.Duration) {
 	return true, 0
 }
 
+// refund takes back the newest attempt take counted for key, when the attempt turned out not to be a failure (a lock
+// it started stays).
+func (l *limiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.entries[key]; e != nil && len(e.fails) > 0 {
+		e.fails = e.fails[:len(e.fails)-1]
+	}
+}
+
 // fail records a failure for key.
 func (l *limiter) fail(key string) {
 	l.mu.Lock()

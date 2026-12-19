@@ -4,22 +4,32 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
 // The customer's own account (Phase 3a): password, email, deletion. Self-actions write no audit row (the spec audits
 // staff actions); an account deletion is on the subscription timeline.
 
-// confirmPassword checks userID's current password; a wrong one counts as a failure for ip.
+// confirmPassword checks userID's current password. A wrong one counts as a failure for ip's lock key (the login IP
+// limit) and for the account (pwLimit: 10 wrong in an hour lock its password checks for 15 min, from any IP, so a stolen
+// session cannot guess the password by rotating addresses); the account's attempt is counted before the hash, so
+// parallel guesses cannot pass the limit, and taken back when the password was right.
 func (s *Service) confirmPassword(userID int64, ip, password string) error {
+	key := strconv.FormatInt(userID, 10)
+	if ok, wait := s.pwLimit.take(key); !ok {
+		return &LockedError{RetryAfter: wait}
+	}
 	var hash string
 	if err := s.db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&hash); err != nil {
+		s.pwLimit.refund(key)
 		return err
 	}
 	if !verifyPassword(password, hash) {
-		s.ipLimit.fail(ip)
+		s.ipLimit.fail(ipKey(ip))
 		return ErrWrongPassword
 	}
+	s.pwLimit.refund(key)
 	return nil
 }
 
