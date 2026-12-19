@@ -672,6 +672,12 @@ var migrations = []string{
 		FROM subscriptions s JOIN users u ON u.id = s.user_id
 		WHERE s.source = 'admin_grant' AND NOT EXISTS (
 			SELECT 1 FROM audit_log a WHERE a.actor_kind = 'system' AND a.action = 'subscription.granted' AND a.target_id = s.user_id);`,
+	// 29: invites carry a plan, free time and an email (Phase 2a, plan 2026-12-19-phase2-admin-redesign-2a.md). email
+	// is lower-cased and registration must use it (NULL = any email); plan_id NULL and free NULL = a Phase 1 invite
+	// (Free · Pro without end); free is forever, 7d, 1m or 3m, counted from sign-up.
+	`ALTER TABLE invites ADD COLUMN email TEXT;
+	ALTER TABLE invites ADD COLUMN plan_id INTEGER REFERENCES plans (id);
+	ALTER TABLE invites ADD COLUMN free TEXT CHECK (free IS NULL OR free IN ('forever', '7d', '1m', '3m'));`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
