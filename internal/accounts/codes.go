@@ -50,9 +50,10 @@ type UnverifiedError struct {
 func (e *UnverifiedError) Error() string { return "email_unverified" }
 
 // codeSent is what issueCode did: Sent false = the cooldown was running and nothing was sent; the durations are then
-// those of the code already out.
+// those of the code already out. Email is the address the open code went to.
 type codeSent struct {
 	Sent        bool
+	Email       string
 	ResendAfter time.Duration
 	ExpiresIn   time.Duration
 }
@@ -71,23 +72,31 @@ func msDur(d int64) time.Duration { return time.Duration(d) * time.Millisecond }
 func secs(d time.Duration) int { return int(math.Ceil(d.Seconds())) }
 
 // issueCode sends userID a new code for purpose to email, inside q (a transaction: call s.wakeMailer after the commit
-// when Sent). Within 60 s of the last code it sends nothing; past 5 codes in an hour it answers TooSoonError.
+// when Sent). Within 60 s of the last code it sends nothing: to the same address it answers that code's timers, to
+// another address TooSoonError with the time left (the open code stays). Past 5 codes in an hour it answers
+// TooSoonError.
 func (s *Service) issueCode(q querier, userID int64, purpose, email string) (codeSent, error) {
 	now := s.nowMs()
 	hourAgo := now - time.Hour.Milliseconds()
 	var lastCreated, lastExpires, oldest sql.NullInt64
+	var lastEmail sql.NullString
 	var inHour int
 	if err := q.QueryRow(`SELECT
 			(SELECT created_at FROM email_codes WHERE user_id = ? AND purpose = ? ORDER BY id DESC LIMIT 1),
 			(SELECT expires_at FROM email_codes WHERE user_id = ? AND purpose = ? ORDER BY id DESC LIMIT 1),
+			(SELECT email FROM email_codes WHERE user_id = ? AND purpose = ? ORDER BY id DESC LIMIT 1),
 			(SELECT COUNT(*) FROM email_codes WHERE user_id = ? AND purpose = ? AND created_at > ?),
 			(SELECT MIN(created_at) FROM email_codes WHERE user_id = ? AND purpose = ? AND created_at > ?)`,
-		userID, purpose, userID, purpose, userID, purpose, hourAgo, userID, purpose, hourAgo).
-		Scan(&lastCreated, &lastExpires, &inHour, &oldest); err != nil {
+		userID, purpose, userID, purpose, userID, purpose, userID, purpose, hourAgo, userID, purpose, hourAgo).
+		Scan(&lastCreated, &lastExpires, &lastEmail, &inHour, &oldest); err != nil {
 		return codeSent{}, err
 	}
 	if lastCreated.Valid && now-lastCreated.Int64 < codeCooldown.Milliseconds() {
-		return codeSent{ResendAfter: msDur(lastCreated.Int64 + codeCooldown.Milliseconds() - now), ExpiresIn: msDur(max(lastExpires.Int64-now, 0))}, nil
+		wait := msDur(lastCreated.Int64 + codeCooldown.Milliseconds() - now)
+		if lastEmail.String != email {
+			return codeSent{}, &TooSoonError{RetryAfter: wait}
+		}
+		return codeSent{Email: email, ResendAfter: wait, ExpiresIn: msDur(max(lastExpires.Int64-now, 0))}, nil
 	}
 	if inHour >= codesPerHour {
 		return codeSent{}, &TooSoonError{RetryAfter: msDur(oldest.Int64 + time.Hour.Milliseconds() - now)}
@@ -109,7 +118,7 @@ func (s *Service) issueCode(q querier, userID int64, purpose, email string) (cod
 		Data: map[string]string{"code": code, "minutes": fmt.Sprint(int(codeTTL.Minutes()))}}); err != nil {
 		return codeSent{}, err
 	}
-	return codeSent{Sent: true, ResendAfter: codeCooldown, ExpiresIn: codeTTL}, nil
+	return codeSent{Sent: true, Email: email, ResendAfter: codeCooldown, ExpiresIn: codeTTL}, nil
 }
 
 // sendCode is issueCode in its own transaction.

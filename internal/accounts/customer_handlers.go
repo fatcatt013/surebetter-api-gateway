@@ -126,8 +126,7 @@ func (s *Service) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	email, _ := normalizeEmail(in.Email)
-	writeJSON(w, http.StatusOK, map[string]any{"email": email, "resend_after": secs(sent.ResendAfter), "expires_in": secs(sent.ExpiresIn)})
+	writeJSON(w, http.StatusOK, map[string]any{"email": sent.Email, "resend_after": secs(sent.ResendAfter), "expires_in": secs(sent.ExpiresIn)})
 }
 
 func (s *Service) handleChangeEmailVerify(w http.ResponseWriter, r *http.Request) {

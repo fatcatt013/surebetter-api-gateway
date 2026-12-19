@@ -125,3 +125,36 @@ func TestDeleteAccount_PlaceholderCannotBeTaken(t *testing.T) {
 		t.Fatalf("placeholder: %q", email)
 	}
 }
+
+// I3 (review 2): asking for a code to another address within the minute answers too_soon (nothing sent, the open code
+// stays); after it a new code goes to the new address; the answer always names the address the open code went to.
+func TestHTTP_ChangeEmailToAnotherAddressWithinTheMinute(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	a := newAPI(t, s)
+	_, tok := mustUser(t, s, "old@example.com", RoleUser)
+	ck := map[string]string{"Cookie": CookieName + "=" + tok}
+	start := func(email string) (int, map[string]any) {
+		code, b := a.call(newClient(), "POST", "/api/me/email", map[string]string{"email": email, "password": testPassword}, ck)
+		return code, obj(t, b)
+	}
+	if code, m := start("a@example.com"); code != 200 || m["email"] != "a@example.com" {
+		t.Fatalf("to a: %d %v", code, m)
+	}
+	clk.advance(20 * time.Second)
+	if code, m := start("b@example.com"); code != 429 || m["error"] != "too_soon" || m["resend_after"] != float64(40) || mailCount(t, s, "b@example.com") != 0 {
+		t.Fatalf("to b within the minute: %d %v", code, m)
+	}
+	if code, m := start("A@example.com"); code != 200 || m["email"] != "a@example.com" || m["resend_after"] != float64(40) || mailCount(t, s, "a@example.com") != 1 {
+		t.Fatalf("to a again within the minute: %d %v", code, m)
+	}
+	clk.advance(41 * time.Second)
+	if code, m := start("b@example.com"); code != 200 || m["email"] != "b@example.com" || mailCount(t, s, "b@example.com") != 1 {
+		t.Fatalf("to b after the minute: %d %v", code, m)
+	}
+	var open int
+	var to string
+	s.db.QueryRow(`SELECT COUNT(*), MAX(email) FROM email_codes WHERE purpose = 'email_change' AND used_at IS NULL AND superseded_at IS NULL`).Scan(&open, &to)
+	if open != 1 || to != "b@example.com" {
+		t.Fatalf("open codes %d to %s", open, to)
+	}
+}
