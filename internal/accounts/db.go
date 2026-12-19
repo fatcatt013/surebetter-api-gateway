@@ -678,6 +678,66 @@ var migrations = []string{
 	`ALTER TABLE invites ADD COLUMN email TEXT;
 	ALTER TABLE invites ADD COLUMN plan_id INTEGER REFERENCES plans (id);
 	ALTER TABLE invites ADD COLUMN free TEXT CHECK (free IS NULL OR free IN ('forever', '7d', '1m', '3m'));`,
+	// 30: email, self sign-up and the customer account (Phase 3a, plan 2026-12-19-phase3-gateway-3a.md). email_log is
+	// the outbox and the delivery log: queueMail inserts a rendered mail queued, RunMailer sends it (sending, then sent,
+	// queued again after its backoff, or failed), Brevo's webhook moves it on (delivered, bounced, complaint); the bodies
+	// hold a code or link and are cleared once it is sent or failed for good; kept 180 days. email_codes are the 6-digit
+	// codes (sign-up, email change): salted hash, 5 attempts, superseded by a newer one; reset_links the emailed
+	// password-reset links (token hash, single use; the staff-issued reset_codes stay as they are); both kept 30 days.
+	// Sessions gain the device's user agent and masked IP (maskIP). Users gain the plan chosen before sign-up
+	// ("slug:period", NULL = none) and the email a deleted account had (its email column is freed).
+	`CREATE TABLE email_log (
+		id              INTEGER PRIMARY KEY,
+		user_id         INTEGER REFERENCES users (id),
+		to_email        TEXT    NOT NULL,
+		kind            TEXT    NOT NULL,
+		subject         TEXT    NOT NULL,
+		body_text       TEXT    NOT NULL DEFAULT '',
+		body_html       TEXT    NOT NULL DEFAULT '',
+		status          TEXT    NOT NULL CHECK (status IN ('queued', 'sending', 'sent', 'delivered', 'failed', 'bounced', 'complaint')),
+		provider        TEXT    NOT NULL DEFAULT '',
+		provider_id     TEXT    NOT NULL DEFAULT '',
+		attempts        INTEGER NOT NULL DEFAULT 0,
+		next_attempt_at INTEGER NOT NULL,
+		last_error      TEXT    NOT NULL DEFAULT '',
+		bounce_kind     TEXT    NOT NULL DEFAULT '',
+		created_at      INTEGER NOT NULL,
+		sent_at         INTEGER,
+		delivered_at    INTEGER,
+		bounced_at      INTEGER,
+		updated_at      INTEGER NOT NULL
+	);
+	CREATE INDEX email_log_due ON email_log (next_attempt_at) WHERE status = 'queued';
+	CREATE INDEX email_log_created ON email_log (created_at);
+	CREATE INDEX email_log_provider ON email_log (provider_id) WHERE provider_id <> '';
+	CREATE TABLE email_codes (
+		id            INTEGER PRIMARY KEY,
+		user_id       INTEGER NOT NULL REFERENCES users (id),
+		purpose       TEXT    NOT NULL CHECK (purpose IN ('signup', 'email_change')),
+		email         TEXT    NOT NULL,
+		code_hash     TEXT    NOT NULL,
+		salt          TEXT    NOT NULL,
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		created_at    INTEGER NOT NULL,
+		expires_at    INTEGER NOT NULL,
+		used_at       INTEGER,
+		superseded_at INTEGER
+	);
+	CREATE INDEX email_codes_user ON email_codes (user_id, purpose, id);
+	CREATE TABLE reset_links (
+		id         INTEGER PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users (id),
+		token_hash TEXT    NOT NULL UNIQUE,
+		ip         TEXT    NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL,
+		used_at    INTEGER
+	);
+	CREATE INDEX reset_links_user ON reset_links (user_id, id);
+	ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT '';
+	ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT '';
+	ALTER TABLE users ADD COLUMN signup_plan TEXT;
+	ALTER TABLE users ADD COLUMN deleted_email TEXT;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
