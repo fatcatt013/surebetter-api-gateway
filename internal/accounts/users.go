@@ -145,6 +145,9 @@ func (s *Service) registerRow(tx querier, email, hash, role string, now int64) (
 	case verified.Valid || disabled.Valid:
 		return 0, ErrEmailTaken
 	}
+	if err := s.endCurrentSubscription(tx, uid, "Sign-up taken over"); err != nil { // staff may have given it Free time
+		return 0, err
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any

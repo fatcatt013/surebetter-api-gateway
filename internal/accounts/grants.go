@@ -285,6 +285,17 @@ func (s *Service) endSubscription(q querier, id, userID int64, state string, act
 	return s.subscriptionEvent(q, id, userID, "ended", actorID, map[string]any{"reason": reason})
 }
 
+// endCurrentSubscription ends userID's current subscription, if any, as cancelled with reason (an "ended" event, no
+// actor): for a stale row that is about to be taken over or released, so its Free time cannot block the UNIQUE
+// current-subscription index or stay current on a soft-deleted row.
+func (s *Service) endCurrentSubscription(q querier, userID int64, reason string) error {
+	cur, ok, err := s.currentSub(q, userID)
+	if err != nil || !ok {
+		return err
+	}
+	return s.endSubscription(q, cur.id, userID, StateCancelled, 0, reason)
+}
+
 // RemoveFreeTime ends userID's Free subscription now (state cancelled), audited (subscription.free_removed). The
 // customer is left without a plan. ErrNoSubscription without a current one, ErrNotFree for a paid one.
 func (s *Service) RemoveFreeTime(a Actor, userID int64, note string) error {

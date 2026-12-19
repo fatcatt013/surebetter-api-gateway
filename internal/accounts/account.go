@@ -148,6 +148,9 @@ func (s *Service) releasePendingEmail(q querier, userID int64, email string, now
 	if err != nil {
 		return err
 	}
+	if err := s.endCurrentSubscription(q, id, "Sign-up released"); err != nil { // staff may have given it Free time
+		return err
+	}
 	for _, st := range []struct {
 		sql  string
 		args []any
