@@ -73,14 +73,14 @@ func TestBotStatus_HumanValidation(t *testing.T) {
 		"acts empty":          acts(`{}`),
 	}
 	for name, body := range ok {
-		if s, b := postStatus(t, srv, code, body); s != 204 {
+		if s, b := postStatus(t, srv, code, body); s != 200 {
 			t.Errorf("%s: %d %s, want 204", name, s, b)
 		}
 	}
 	// human is stored with its window.
 	body := p4Status(fortunaMybets, humanWin("fortuna-1", "idle", "", `,"human":{"activity":"mybets","detail":"ticket 18:02","since":5}`),
 		humanWin("tipsport-1", "off", "sleep", ""))
-	if s, b := postStatus(t, srv, code, body); s != 204 {
+	if s, b := postStatus(t, srv, code, body); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	rows, _ := svc.ListBotAgents(uid)
@@ -119,7 +119,7 @@ func TestBotStatus_HumanChangeAloneDoesNotNotify(t *testing.T) {
 		{"back to idle with human", p4Status("", humanWin("fortuna-1", "idle", "", h("mybets", "", 4))), true},
 	}
 	for _, st := range steps {
-		if s, b := postStatus(t, srv, code, st.body); s != 204 {
+		if s, b := postStatus(t, srv, code, st.body); s != 200 {
 			t.Fatalf("%s: %d %s", st.name, s, b)
 		}
 		if st.notify {
@@ -148,7 +148,7 @@ func TestBotSched_OffWindowsNeverPicked(t *testing.T) {
 	}
 	// betano-1 off, betano-2 busy: the order waits for betano-2, never takes betano-1.
 	off2 := p4Status("", humanWin("tipsport-1", "idle", "", ""), humanWin("betano-1", "off", "inactive", ""), humanWin("betano-2", "busy", "", ""))
-	if s, b := postStatus(t, srv, code, off2); s != 204 {
+	if s, b := postStatus(t, srv, code, off2); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "on status")
@@ -162,7 +162,7 @@ func TestBotSched_OffWindowsNeverPicked(t *testing.T) {
 		t.Fatalf("view: %+v", v)
 	}
 	free := p4Status("", humanWin("tipsport-1", "idle", "", ""), humanWin("betano-1", "off", "inactive", ""), humanWin("betano-2", "idle", "", ""))
-	if s, b := postStatus(t, srv, code, free); s != 204 {
+	if s, b := postStatus(t, srv, code, free); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	o := readOrder(t, bot)

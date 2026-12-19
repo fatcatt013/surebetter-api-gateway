@@ -93,7 +93,7 @@ func TestBot_OrderStartTime(t *testing.T) {
 	code, _ := newBotCode(t, srv, token, "PC")
 	bot := dialBot(t, srv, code)
 	waitBot(t, bots, userID, true)
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	body := strings.TrimSuffix(totalsOrder("arb-st"), "}") + `,"start_time":1795710000000}`

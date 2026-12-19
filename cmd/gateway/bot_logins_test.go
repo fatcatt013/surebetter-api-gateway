@@ -135,7 +135,7 @@ func (r *loginRig) dialAgent(secure bool, proto int) *websocket.Conn {
 	r.t.Cleanup(func() { conn.CloseNow() })
 	expectBot(r.t, r.app, "on agent connect")
 	st := strings.Replace(p2Status("", win("tipsport", 1, "idle"), win("tipsport", 2, "idle")), `"proto":2`, `"proto":`+i64s(int64(proto)), 1)
-	if s, b := postStatus(r.t, r.srv, r.code, st); s != 204 {
+	if s, b := postStatus(r.t, r.srv, r.code, st); s != 200 {
 		r.t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(r.t, r.app, "on status")
@@ -525,7 +525,7 @@ func TestBotLogins_StatusFields(t *testing.T) {
 	}
 	for _, v := range []string{"true", "false", "null"} {
 		st := strings.Replace(p2Status("", win("tipsport", 1, "logging_in")), `"loggedIn":null`, `"loggedIn":`+v, 1)
-		if s, b := postStatus(t, srv, code, st); s != 204 {
+		if s, b := postStatus(t, srv, code, st); s != 200 {
 			t.Fatalf("loggedIn %s: %d %s", v, s, b)
 		}
 	}
@@ -547,7 +547,7 @@ func TestBotLogins_LoggingInWindowMakesTheOrderWait(t *testing.T) {
 	}
 	expectEvent(t, app, a.OrderID, "waiting", "Needs a free Betano window")
 	expectBot(t, app, "on the waiting order")
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if o := readOrder(t, bot); o.OrderID != a.OrderID || o.Legs[1].WindowID != "betano-1" {

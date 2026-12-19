@@ -88,12 +88,12 @@ func TestBotVerbose_PutFleetAndMessages(t *testing.T) {
 	expectBot(t, app, "after the old agent's PUT")
 
 	// The same status again sends nothing; a new socket's first protocol-11 status gets the switch again.
-	if s, b := postStatus(t, srv, code, p11Status); s != 204 {
+	if s, b := postStatus(t, srv, code, p11Status); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	bot2 := dialBot(t, srv, code)
 	expectBot(t, app, "reconnect")
-	if s, b := postStatus(t, srv, code, p11Status); s != 204 {
+	if s, b := postStatus(t, srv, code, p11Status); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "the new socket's first status")

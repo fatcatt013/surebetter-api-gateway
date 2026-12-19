@@ -264,7 +264,7 @@ func TestLoginCodes_LoginCodeOnlyToProtocol6(t *testing.T) {
 	r, agent, _ := newCodeRig(t)
 	r.mustPrompt("tipsport-1", 6)
 	st := strings.Replace(p2Status("", win("tipsport", 1, "logging_in"), win("tipsport", 2, "idle")), `"proto":2`, `"proto":5`, 1)
-	if s, b := postStatus(t, r.srv, r.code, st); s != 204 {
+	if s, b := postStatus(t, r.srv, r.code, st); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if s, b := r.submit("tipsport-1", "123456"); s != 200 {

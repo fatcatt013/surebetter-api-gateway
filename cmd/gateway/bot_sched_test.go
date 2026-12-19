@@ -44,7 +44,7 @@ func startAgentWith(t *testing.T, srv *httptest.Server, code, status string, app
 	if got := readType(t, app); got != "bot" {
 		t.Fatalf("app on agent connect: %s", got)
 	}
-	if s, b := postStatus(t, srv, code, status); s != 204 {
+	if s, b := postStatus(t, srv, code, status); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if got := readType(t, app); got != "bot" {
@@ -195,7 +195,7 @@ func TestBot_StatusAndPresence(t *testing.T) {
 		t.Fatalf("online before any status: %+v", v)
 	}
 	// A Phase 1 status (books only, no proto): its books are listed, none ready.
-	if s, b := postStatus(t, srv, code, `{"books":[{"bookmaker":"tipsport","ready":true}],"dryRun":false}`); s != 204 {
+	if s, b := postStatus(t, srv, code, `{"books":[{"bookmaker":"tipsport","ready":true}],"dryRun":false}`); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "on status change")
@@ -203,7 +203,7 @@ func TestBot_StatusAndPresence(t *testing.T) {
 		t.Fatalf("Phase 1 agent: %+v (dryRun is the setting, not the agent's switch)", v)
 	}
 	// Protocol 2: an idle window makes its bookmaker ready and usable, a busy one usable, a down one neither.
-	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"), win("fortuna", 1, "busy"))); s != 204 {
+	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"), win("fortuna", 1, "busy"))); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "on status change")
@@ -212,7 +212,7 @@ func TestBot_StatusAndPresence(t *testing.T) {
 		t.Fatalf("protocol 2: %+v", v)
 	}
 	// The same status again is not a change.
-	if s, _ := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"), win("fortuna", 1, "busy"))); s != 204 {
+	if s, _ := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"), win("fortuna", 1, "busy"))); s != 200 {
 		t.Fatalf("repeated status: %d", s)
 	}
 	expectNoMessage(t, app, "app socket after an unchanged status")
@@ -298,7 +298,7 @@ func TestBotSched_OnlyProtocol2AgentsWithWindows(t *testing.T) {
 	if s, b := postOrder(t, srv, token, tipBetOrder("k")); s != 409 || !strings.Contains(b, `"bot_offline"`) {
 		t.Fatalf("Phase 1 agent only: %d %s", s, b)
 	}
-	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"))); s != 204 {
+	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "down"))); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "on status")
@@ -309,7 +309,7 @@ func TestBotSched_OnlyProtocol2AgentsWithWindows(t *testing.T) {
 		t.Fatalf("no fortuna window: %d %s", s, b)
 	}
 	// A busy window can become free: the order waits.
-	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "busy"))); s != 204 {
+	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("betano", 1, "busy"))); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(t, app, "on status")
@@ -320,7 +320,7 @@ func TestBotSched_OnlyProtocol2AgentsWithWindows(t *testing.T) {
 	expectEvent(t, app, a.OrderID, "waiting", "Needs a free Betano window")
 	expectBot(t, app, "on the waiting order")
 	// The next status that frees the window sends it.
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if o := readOrder(t, bot); o.OrderID != a.OrderID || o.Legs[1].WindowID != "betano-1" {
@@ -637,7 +637,7 @@ func TestBotSched_ReconnectKeepsTheReservation(t *testing.T) {
 	expectEvent(t, app, a.OrderID, "waiting", "")
 	expectBot(t, app, "on the waiting order")
 	// A status without a boot id ends nothing either (and is no change for the app).
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if s, b := postEvent(t, srv, code, `{"order_id":"`+o.OrderID+`","event":"placed"}`); s != 204 {
@@ -663,7 +663,7 @@ func TestBotSched_NewBootEndsEveryOrderOfTheAgent(t *testing.T) {
 	first := placeOrder(t, srv, token, "arb-1", bot, app)
 	second := placeOrder(t, srv, token, "arb-2", bot, app)
 
-	if s, b := postStatus(t, srv, code, p2Status(bootB, win("tipsport", 1, "idle"), win("betano", 1, "idle"))); s != 204 {
+	if s, b := postStatus(t, srv, code, p2Status(bootB, win("tipsport", 1, "idle"), win("betano", 1, "idle"))); s != 200 {
 		t.Fatalf("status from the restarted process: %d %s", s, b)
 	}
 	expectEvent(t, app, first.OrderID, "outcome_unknown", "agent restarted")
@@ -775,7 +775,7 @@ func TestBotSched_DayLimitAgainWhenAWaitingOrderIsSentLive(t *testing.T) {
 	// The owner switches to Live, then the Betano windows free up.
 	setSettings(t, svc, bots, uid, func(st *accounts.BotSettings) { st.DryRun = false })
 	if s, b := postStatus(t, srv, code, p2Status("", win("tipsport", 1, "idle"), win("tipsport", 2, "idle"),
-		win("betano", 1, "idle"), win("betano", 2, "idle"))); s != 204 {
+		win("betano", 1, "idle"), win("betano", 2, "idle"))); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	// 500 + 202 ≤ 1000: sent live. 500 + 202 + 300 > 1000: ended.
@@ -809,7 +809,7 @@ func TestBotSched_LiveWaitingOrderThatStillFitsIsSent(t *testing.T) {
 	a := postOrderOK(t, srv, token, tipBetOrder("arb-1")) // 202 = the whole day limit
 	expectEvent(t, app, a.OrderID, "waiting", "")
 	expectBot(t, app, "on the waiting order")
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if o := readOrder(t, bot); o.OrderID != a.OrderID || o.DryRun {
@@ -979,7 +979,7 @@ func TestBotSched_PauseAndLimitsAgainWhenAWaitingOrderIsSent(t *testing.T) {
 			expectEvent(t, app, a.OrderID, "waiting", "Needs a free Betano window")
 			expectBot(t, app, "on the waiting order")
 			setSettings(t, svc, bots, uid, c.change)
-			if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+			if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 				t.Fatalf("status: %d %s", s, b)
 			}
 			expectEvent(t, app, a.OrderID, "stopped", c.reason)
@@ -1131,7 +1131,7 @@ func TestBotSched_OrderFieldsReachTheAgent(t *testing.T) {
 		t.Fatalf("settings: %d %s", s, b)
 	}
 	expectBot(t, app, "on the settings change")
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	o := readOrderJSON(t, bot)
@@ -1546,7 +1546,7 @@ func TestBotSched_OddsDropReachesTheAgent(t *testing.T) {
 		t.Fatalf("settings: %d %s", s, b)
 	}
 	expectBot(t, app, "on the settings change")
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	o := readOrderJSON(t, bot)

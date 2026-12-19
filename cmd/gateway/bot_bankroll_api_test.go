@@ -44,7 +44,7 @@ func TestBankroll_BalanceRows(t *testing.T) {
 	const t0, minute, hour = int64(1795710000000), int64(60000), int64(3600000)
 	post := func(proto int, balance string) {
 		t.Helper()
-		if s, b := postStatus(t, srv, code, protoStatus(proto, winBal("tipsport", 1, "idle", balance), winBal("betano", 1, "idle", "null"))); s != 204 {
+		if s, b := postStatus(t, srv, code, protoStatus(proto, winBal("tipsport", 1, "idle", balance), winBal("betano", 1, "idle", "null"))); s != 200 {
 			t.Fatalf("status: %d %s", s, b)
 		}
 	}
@@ -121,7 +121,7 @@ func liveAgent(t *testing.T, srv *httptest.Server, svc *accounts.Service, bots *
 	code, codeID := newBotCode(t, srv, token, "PC")
 	dialBot(t, srv, code)
 	waitBot(t, bots, userID, true)
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	setSettings(t, svc, bots, userID, func(st *accounts.BotSettings) { st.DryRun = false })
@@ -561,7 +561,7 @@ func TestBankroll_Get(t *testing.T) {
 	dialBot(t, srv, code)
 	waitBot(t, bots, userID, true)
 	for _, at := range []int64{now - hour, now - 5*60000} { // the second read: same amount, not stored
-		if s, b := postStatus(t, srv, code, protoStatus(7, winBal("tipsport", 1, "idle", bal(6060, at)))); s != 204 {
+		if s, b := postStatus(t, srv, code, protoStatus(7, winBal("tipsport", 1, "idle", bal(6060, at)))); s != 200 {
 			t.Fatalf("status: %d %s", s, b)
 		}
 	}

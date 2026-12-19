@@ -56,7 +56,7 @@ func TestBotBalance_FleetEncoding(t *testing.T) {
 	readType(t, app)
 	post := func(body string) {
 		t.Helper()
-		if s, b := postStatus(t, srv, code, body); s != 204 {
+		if s, b := postStatus(t, srv, code, body); s != 200 {
 			t.Fatalf("status %s: %d %s", body, s, b)
 		}
 	}
@@ -179,7 +179,7 @@ func TestBotSched_WaitsForMoneyThenGoes(t *testing.T) {
 	expectBot(t, app, "on the waiting order")
 	post := func(body string) {
 		t.Helper()
-		if s, b := postStatus(t, srv, code, body); s != 204 {
+		if s, b := postStatus(t, srv, code, body); s != 200 {
 			t.Fatalf("status: %d %s", s, b)
 		}
 	}
@@ -204,7 +204,7 @@ func TestBotSched_WaitsForMoneyThenGoes(t *testing.T) {
 // status7 posts the agent's windows as a protocol-7 status.
 func (e *autoEnv) status7(windows ...string) {
 	e.t.Helper()
-	if s, b := postStatus(e.t, e.srv, e.code, protoStatus(7, windows...)); s != 204 {
+	if s, b := postStatus(e.t, e.srv, e.code, protoStatus(7, windows...)); s != 200 {
 		e.t.Fatalf("status: %d %s", s, b)
 	}
 }
@@ -253,7 +253,7 @@ func TestAuto_BalanceReasons(t *testing.T) {
 	e.sendNext(e.arb2("tennis-live:ok", "T", 1))
 	e2 := newAutoEnv(t, "B")
 	e2.agent()
-	if s, b := postStatus(t, e2.srv, e2.code, protoStatus(6, tip("idle", bal(1, 0)), fort("idle", "null"))); s != 204 {
+	if s, b := postStatus(t, e2.srv, e2.code, protoStatus(6, tip("idle", bal(1, 0)), fort("idle", "null"))); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	e2.setAuto("dry", "", `{"mode":"split","total":25000,"max_leg":0,"anchor_book":null,"rounding":1}`, "")

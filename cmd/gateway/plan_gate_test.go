@@ -194,7 +194,7 @@ func TestPlan_CodeSocketsNeedTheirEntitlement(t *testing.T) {
 	openAgentSockets := func(what string) {
 		t.Helper()
 		sock := dialBot(t, srv, bot)
-		if s, b := postStatus(t, srv, bot, tipBetIdle); s != 204 {
+		if s, b := postStatus(t, srv, bot, tipBetIdle); s != 200 {
 			t.Fatalf("%s: agent status with its bot socket open: %d %s", what, s, b)
 		}
 		sock.Close(websocket.StatusNormalClosure, "")
@@ -299,7 +299,7 @@ func TestPlan_LosingBotsPausesAndTheBotSocketStaysOpen(t *testing.T) {
 	if !st.Paused || st.PausedReason != planPauseReason {
 		t.Fatalf("a second plan change: paused %v reason %q", st.Paused, st.PausedReason)
 	}
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("agent status after the plan lost bots: %d %s (its bot socket must stay open)", s, b)
 	}
 	// Longer than the 2 s after which the first version closed the bot socket: nothing arrives, no close either.
@@ -471,7 +471,7 @@ func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
 	var s int
 	var b string
 	waitFor(t, func() bool { s, b = postStatus(t, srv, botCode, tipBetIdle); return s != 409 }, "the bot socket attached")
-	if s != 204 {
+	if s != 200 {
 		t.Fatalf("agent status after bots were lost in the window: %d %s (its bot socket must stay open)", s, b)
 	}
 	expectNoMessage(t, bot, "the bot socket after its first protocol-2 status while plan-paused")
@@ -679,7 +679,7 @@ func TestPlan_PlanPauseIsQuietTowardsAgents(t *testing.T) {
 	var s int
 	var b string
 	waitFor(t, func() bool { s, b = postStatus(t, srv, code, withBoot); return s != 409 }, "the bot socket attached")
-	if s != 204 {
+	if s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if m := readJSON(t, bot); m["type"] != "pause" || m["id"] != id {
@@ -746,7 +746,7 @@ func TestPlan_BotRelaysFollowAPlanChange(t *testing.T) {
 func agentUpQuiet(t *testing.T, srv *httptest.Server, code, status string) *websocket.Conn {
 	t.Helper()
 	bot := dialBot(t, srv, code)
-	waitFor(t, func() bool { s, _ := postStatus(t, srv, code, status); return s == 204 }, "the bot socket attached")
+	waitFor(t, func() bool { s, _ := postStatus(t, srv, code, status); return s == 200 }, "the bot socket attached")
 	return bot
 }
 
@@ -807,5 +807,27 @@ func TestPlan_FreeTimeBackKeepsBotsPaused(t *testing.T) {
 	d, err := svc.Customer(uid)
 	if err != nil || !d.BotsPaused || d.BotsPausedReason != "Plan ended" {
 		t.Fatalf("customer page: %+v %v", d.BotsPaused, err)
+	}
+}
+
+// The reply to a bot agent's status post carries the user's pause state (Phase 3c): a quiet plan-end pause sends the
+// agent no pause message, so this is how it learns it. Nothing else is in the body.
+func TestPlan_StatusReplyCarriesThePause(t *testing.T) {
+	srv, svc, db, reg, _, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	app := appSocket(t, srv, tok)
+	code := newCode(t, srv, tok, "bot")
+	startBot(t, srv, code, app)
+
+	s, body := postStatus(t, srv, code, `{"books":[],"dryRun":true}`)
+	if s != 200 || strings.TrimSpace(body) != `{"paused":false,"pausedReason":""}` {
+		t.Fatalf("status before the pause: %d %q", s, body)
+	}
+	setPlan(t, db, uid, "live")
+	reg.AccessChanged(uid)
+	s, body = postStatus(t, srv, code, `{"books":[],"dryRun":true}`)
+	if s != 200 || strings.TrimSpace(body) != `{"paused":true,"pausedReason":"Plan ended"}` {
+		t.Fatalf("status after the plan pause: %d %q", s, body)
 	}
 }

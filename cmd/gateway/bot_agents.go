@@ -258,7 +258,15 @@ func (b *botHub) handleStatus(w http.ResponseWriter, r *http.Request) {
 		accounts.WriteError(w, http.StatusConflict, "bot_offline")
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	// The reply tells the agent the user's pause (a plan-end pause sends it no pause message). Nothing else.
+	b.mu.Lock()
+	st := b.settingsLocked(p.UserID)
+	b.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Paused       bool   `json:"paused"`
+		PausedReason string `json:"pausedReason"`
+	}{st.Paused, st.PausedReason})
 }
 
 // agentView is one agent in the GET /api/me/bot/agents body.

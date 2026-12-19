@@ -169,7 +169,7 @@ func TestBotSched_LimitLevelFromTheChosenAgentsIndexAtSend(t *testing.T) {
 		`{"bookmaker":"betano","sport":"football","marketTypes":["TOTAL_GOALS"],"level":1},`+
 		`{"bookmaker":"betano","sport":"football","marketTypes":["TOTAL_GOALS","TOTAL_CORNERS"],"level":2},`+
 		`{"bookmaker":"betano","sport":"football","marketTypes":["TOTAL_CORNERS"],"level":0}]`)
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	o := readOrderJSON(t, bot)

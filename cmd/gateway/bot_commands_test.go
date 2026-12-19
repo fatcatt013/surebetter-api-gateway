@@ -252,7 +252,7 @@ func TestBotCommands_PendingCommandMakesAnOrderWait(t *testing.T) {
 	if r := <-done; r.status != 200 {
 		t.Fatalf("command: %+v", r)
 	}
-	if s, b := postStatus(t, srv, code, tipBetIdle); s != 204 {
+	if s, b := postStatus(t, srv, code, tipBetIdle); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	if o := readOrder(t, bot); o.OrderID != a.OrderID || o.Legs[0].WindowID != "tipsport-1" {

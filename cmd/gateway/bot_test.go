@@ -239,7 +239,7 @@ func TestBot_StatusOnlyFromTheConnectedCode(t *testing.T) {
 	if s, b := postStatus(t, srv, second, `{"books":[],"dryRun":true}`); s != 409 || !strings.Contains(b, `"bot_offline"`) {
 		t.Fatalf("status from a code without the socket: %d %s", s, b)
 	}
-	if s, _ := postStatus(t, srv, first, `{"books":[],"dryRun":true}`); s != 204 {
+	if s, _ := postStatus(t, srv, first, `{"books":[],"dryRun":true}`); s != 200 {
 		t.Fatalf("status from the connected code: %d", s)
 	}
 }
@@ -426,7 +426,7 @@ func TestBot_SeveralAgentsOnline(t *testing.T) {
 		t.Fatalf("registry: %+v %v", rows, err)
 	}
 	// Another code's socket does not close the first agent's.
-	if s, _ := postStatus(t, srv, home, `{"books":[],"dryRun":true}`); s != 204 {
+	if s, _ := postStatus(t, srv, home, `{"books":[],"dryRun":true}`); s != 200 {
 		t.Fatalf("first agent's status after the second connected: %d", s)
 	}
 	vpsSock.Close(websocket.StatusNormalClosure, "")
@@ -467,7 +467,7 @@ func TestBot_StatusBootValidation(t *testing.T) {
 		t.Errorf("boot a number: %d %s", s, b)
 	}
 	for _, body := range []string{bootStatus(bootA), bootStatus(""), `{"books":[],"boot":""}`} {
-		if s, b := postStatus(t, srv, code, body); s != 204 {
+		if s, b := postStatus(t, srv, code, body); s != 200 {
 			t.Errorf("%s: %d %s", body, s, b)
 		}
 	}

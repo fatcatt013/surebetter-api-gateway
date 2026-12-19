@@ -49,7 +49,7 @@ func (e *autoEnv) proto(n string) {
 	e.t.Helper()
 	body := strings.Replace(p2Status("", win("tipsport", 1, "idle"), win("fortuna", 1, "idle"), win("tipsport", 2, "idle"), win("fortuna", 2, "idle")),
 		`"proto":2`, `"proto":`+n, 1)
-	if s, b := postStatus(e.t, e.srv, e.code, body); s != 204 {
+	if s, b := postStatus(e.t, e.srv, e.code, body); s != 200 {
 		e.t.Fatalf("status: %d %s", s, b)
 	}
 }

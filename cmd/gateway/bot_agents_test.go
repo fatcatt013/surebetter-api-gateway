@@ -66,7 +66,7 @@ func TestBotStatus_Validation(t *testing.T) {
 	// later field order too: JSON key order does not matter).
 	ok := `{"windows":[{"id":"betano-1","bookmaker":"betano","number":1,"device":"phone","state":"logged_out","extension":true,"loggedIn":false,"proxy":"socks5 · cz-1","reason":""},` +
 		`{"reason":"","proxy":null,"loggedIn":true,"extension":true,"state":"blocked","device":"desktop","number":2,"bookmaker":"betano","id":"betano-2"}]}`
-	if s, b := postStatus(t, srv, code, ok); s != 204 {
+	if s, b := postStatus(t, srv, code, ok); s != 200 {
 		t.Fatalf("valid status: %d %s", s, b)
 	}
 }
@@ -80,7 +80,7 @@ func TestBotStatus_StoredInTheRegistry(t *testing.T) {
 	dialBot(t, srv, code)
 	readType(t, app)
 
-	if s, b := postStatus(t, srv, code, fullStatus("0.9.0+e9ed9d2", 23, 41, "idle")); s != 204 {
+	if s, b := postStatus(t, srv, code, fullStatus("0.9.0+e9ed9d2", 23, 41, "idle")); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	rows, err := svc.ListBotAgents(uid)
@@ -91,7 +91,7 @@ func TestBotStatus_StoredInTheRegistry(t *testing.T) {
 		t.Fatalf("stored: %+v", r)
 	}
 	// An older agent (no version, host or windows) still works; the stored fields become empty.
-	if s, b := postStatus(t, srv, code, `{"books":[{"bookmaker":"tipsport","ready":true}],"dryRun":true}`); s != 204 {
+	if s, b := postStatus(t, srv, code, `{"books":[{"bookmaker":"tipsport","ready":true}],"dryRun":true}`); s != 200 {
 		t.Fatalf("old-style status: %d %s", s, b)
 	}
 	rows, _ = svc.ListBotAgents(uid)
@@ -119,7 +119,7 @@ func TestBotStatus_NotifiesOnChangesButNotForCPUAndMemory(t *testing.T) {
 		{"back to home-pc", fullStatus("0.9.1", 10, 20, "busy"), true},
 	}
 	for _, st := range steps {
-		if s, b := postStatus(t, srv, code, st.body); s != 204 {
+		if s, b := postStatus(t, srv, code, st.body); s != 200 {
 			t.Fatalf("%s: %d %s", st.name, s, b)
 		}
 		if got := readType(t, app); got != "bot" {
@@ -127,7 +127,7 @@ func TestBotStatus_NotifiesOnChangesButNotForCPUAndMemory(t *testing.T) {
 		}
 	}
 	// cpu/mem only: no message (expectNoMessage must be the last read on app).
-	if s, b := postStatus(t, srv, code, fullStatus("0.9.1", 77, 88, "busy")); s != 204 {
+	if s, b := postStatus(t, srv, code, fullStatus("0.9.1", 77, 88, "busy")); s != 200 {
 		t.Fatalf("cpu/mem status: %d %s", s, b)
 	}
 	expectNoMessage(t, app, "app socket after a cpu/mem-only status")
@@ -164,7 +164,7 @@ func TestBotAgents_Fleet(t *testing.T) {
 	// VPS Praha: connected, reported two windows, went offline.
 	vpsSock := dialBot(t, srv, vps)
 	readType(t, app)
-	if s, b := postStatus(t, srv, vps, fullStatus("0.8.0", 5, 6, "idle")); s != 204 {
+	if s, b := postStatus(t, srv, vps, fullStatus("0.8.0", 5, 6, "idle")); s != 200 {
 		t.Fatalf("vps status: %d %s", s, b)
 	}
 	readType(t, app)
@@ -176,7 +176,7 @@ func TestBotAgents_Fleet(t *testing.T) {
 	homeSock := dialBot(t, srv, home)
 	readType(t, app)
 	live := strings.Replace(fullStatus("0.9.0+e9ed9d2", 23, 41, "idle"), `"dryRun":true`, `"dryRun":false`, 1)
-	if s, b := postStatus(t, srv, home, live); s != 204 {
+	if s, b := postStatus(t, srv, home, live); s != 200 {
 		t.Fatalf("home status: %d %s", s, b)
 	}
 	readType(t, app)
@@ -266,7 +266,7 @@ func TestBotStatus_ProtoAndWindowMode(t *testing.T) {
 		t.Fatalf("before a status: %+v", a)
 	}
 	for _, mode := range []string{"bot", "login", "stopped"} {
-		if s, b := postStatus(t, srv, code, `{"proto":2,"windows":[`+fmt.Sprintf(win, mode)+`]}`); s != 204 {
+		if s, b := postStatus(t, srv, code, `{"proto":2,"windows":[`+fmt.Sprintf(win, mode)+`]}`); s != 200 {
 			t.Fatalf("mode %s: %d %s", mode, s, b)
 		}
 		if got := readType(t, app); got != "bot" {
@@ -278,7 +278,7 @@ func TestBotStatus_ProtoAndWindowMode(t *testing.T) {
 		}
 	}
 	// Going back to an older agent (no proto) is a change and needs an update; no mode → no "mode" key.
-	if s, b := postStatus(t, srv, code, `{"windows":[{"id":"tipsport-1","bookmaker":"tipsport","number":1,"device":"desktop","state":"down","reason":"Stopped"}]}`); s != 204 {
+	if s, b := postStatus(t, srv, code, `{"windows":[{"id":"tipsport-1","bookmaker":"tipsport","number":1,"device":"desktop","state":"down","reason":"Stopped"}]}`); s != 200 {
 		t.Fatalf("older status: %d %s", s, b)
 	}
 	if got := readType(t, app); got != "bot" {

@@ -287,7 +287,7 @@ func (r *remoteRig) postProto(code string, proto int, windows ...string) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		s, b := postStatus(r.t, r.srv, code, body)
-		if s == 204 {
+		if s == 200 {
 			return
 		}
 		if s != 409 || time.Now().After(deadline) {

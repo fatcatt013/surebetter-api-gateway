@@ -63,7 +63,7 @@ func (r *lateRig) proto13() {
 
 func (r *lateRig) status(body string) {
 	r.t.Helper()
-	if s, b := postStatus(r.t, r.srv, r.code, body); s != 204 {
+	if s, b := postStatus(r.t, r.srv, r.code, body); s != 200 {
 		r.t.Fatalf("status: %d %s", s, b)
 	}
 }

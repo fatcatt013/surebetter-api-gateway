@@ -23,7 +23,7 @@ func (f *fakeClocks) Prefetch(context.Context, string)       {}
 func (e *autoEnv) statusProto(proto int, windows ...string) {
 	e.t.Helper()
 	body := strings.Replace(p2Status("", windows...), `"proto":2`, fmt.Sprintf(`"proto":%d`, proto), 1)
-	if s, b := postStatus(e.t, e.srv, e.code, body); s != 204 {
+	if s, b := postStatus(e.t, e.srv, e.code, body); s != 200 {
 		e.t.Fatalf("status: %d %s", s, b)
 	}
 }

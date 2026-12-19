@@ -60,7 +60,7 @@ func (r *proxyRig) dialCode(code string, proto int, windows ...string) *websocke
 	r.t.Cleanup(func() { conn.CloseNow() })
 	expectBot(r.t, r.app, "on agent connect")
 	st := strings.Replace(p2Status("", windows...), `"proto":2`, `"proto":`+i64s(int64(proto)), 1)
-	if s, b := postStatus(r.t, r.srv, code, st); s != 204 {
+	if s, b := postStatus(r.t, r.srv, code, st); s != 200 {
 		r.t.Fatalf("status: %d %s", s, b)
 	}
 	expectBot(r.t, r.app, "on status")
@@ -1073,7 +1073,7 @@ func TestBotProxies_AgentRestartDropsPendingCommands(t *testing.T) {
 	px := r.create("home", "", "")
 	expectBot(t, r.app, "POST")
 	bootA, bootB := strings.Repeat("a", 16), strings.Repeat("b", 16)
-	if s, b := postStatus(t, r.srv, r.code, statusWithBoot(bootA)); s != 204 {
+	if s, b := postStatus(t, r.srv, r.code, statusWithBoot(bootA)); s != 200 {
 		t.Fatalf("status: %d %s", s, b)
 	}
 	commandWait = 200 * time.Millisecond

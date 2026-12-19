@@ -170,7 +170,7 @@ func TestBotSettings_PauseReachesAnAgentThatReconnects(t *testing.T) {
 	if m := readJSON(t, bot); m["type"] != "pause" {
 		t.Fatalf("agent got %v, want pause", m)
 	}
-	if s, b := postStatus(t, srv, code, withBoot); s != 204 {
+	if s, b := postStatus(t, srv, code, withBoot); s != 200 {
 		t.Fatalf("second status: %d %s", s, b)
 	}
 	expectNoMessage(t, bot, "the agent on its second status")

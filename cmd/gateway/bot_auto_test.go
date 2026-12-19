@@ -56,7 +56,7 @@ func (e *autoEnv) agent(windows ...string) {
 // status posts the agent's windows.
 func (e *autoEnv) status(windows ...string) {
 	e.t.Helper()
-	if s, b := postStatus(e.t, e.srv, e.code, p2Status("", windows...)); s != 204 {
+	if s, b := postStatus(e.t, e.srv, e.code, p2Status("", windows...)); s != 200 {
 		e.t.Fatalf("status: %d %s", s, b)
 	}
 }
