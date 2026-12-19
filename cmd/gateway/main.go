@@ -941,6 +941,8 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		mux.Handle("/api/admin/", accountsAPI)
 		// Provider callbacks (Brevo delivery events): no session, no CSRF, their own secret.
 		mux.Handle("/api/hooks/", gate.acc.HooksHandler())
+		// Guests' read-only data (plans, prices, legal versions): no credential.
+		mux.Handle("/api/public/", gate.acc.PublicHandler())
 		mux.Handle("/api/stats/", gate.acc.RequireEntitlement(accounts.EntStatistics, newStatsAPI(gate.acc)))
 		if gate.rdb != nil {
 			// More specific than /api/me/: Check score (matchstats.go).

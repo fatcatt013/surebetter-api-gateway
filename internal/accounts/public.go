@@ -1,0 +1,103 @@
+package accounts
+
+import (
+	"math"
+	"net/http"
+)
+
+// PublicPlan is one plan as guests see it on /plans.
+type PublicPlan struct {
+	Slug                 string       `json:"slug"`
+	Name                 string       `json:"name"`
+	MostPopular          bool         `json:"most_popular"`
+	TrialDays            int          `json:"trial_days"`  // 0 = no trial
+	TrialPrice           int64        `json:"trial_price"` // whole Kč
+	PriceMonthly         int64        `json:"price_monthly"`
+	PriceQuarterly       *int64       `json:"price_quarterly"`        // null = not sold quarterly
+	QuarterlyDiscountPct int          `json:"quarterly_discount_pct"` // against three months, rounded; 0 without quarterly
+	Entitlements         Entitlements `json:"entitlements"`
+}
+
+// LegalDoc is the current version of a legal document.
+type LegalDoc struct {
+	Version string `json:"version"`
+	URL     string `json:"url"`
+}
+
+// PublicLegal is the current Terms, Privacy notice and withdrawal form (null = none published).
+type PublicLegal struct {
+	Terms      *LegalDoc `json:"terms"`
+	Privacy    *LegalDoc `json:"privacy"`
+	Withdrawal *LegalDoc `json:"withdrawal"`
+}
+
+// PublicPlans is GET /api/public/plans.
+type PublicPlans struct {
+	SignupMode string       `json:"signup_mode"` // open, invite_only
+	Plans      []PublicPlan `json:"plans"`
+	Legal      PublicLegal  `json:"legal"`
+}
+
+// PublicPlans lists the plans a guest may choose: public, not archived, with a monthly price, in their order.
+func (s *Service) PublicPlans() (PublicPlans, error) {
+	set, err := s.Settings()
+	if err != nil {
+		return PublicPlans{}, err
+	}
+	out := PublicPlans{SignupMode: set.SignupMode, Plans: []PublicPlan{}, Legal: legalOf(set)}
+	rows, err := s.db.Query(planSelect + ` WHERE p.visibility = 'public' AND p.archived_at IS NULL ORDER BY p.sort_order, p.id`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		p, err := scanPlan(rows)
+		if err != nil {
+			return out, err
+		}
+		if p.PriceMonthly <= 0 {
+			continue
+		}
+		pp := PublicPlan{Slug: p.Slug, Name: p.Name, MostPopular: p.MostPopular, TrialDays: p.TrialDays, TrialPrice: p.TrialPrice,
+			PriceMonthly: p.PriceMonthly, PriceQuarterly: p.PriceQuarterly, Entitlements: p.Entitlements}
+		if p.PriceQuarterly != nil {
+			pp.QuarterlyDiscountPct = int(math.Round((1 - float64(*p.PriceQuarterly)/float64(p.PriceMonthly*3)) * 100))
+		}
+		out.Plans = append(out.Plans, pp)
+	}
+	return out, rows.Err()
+}
+
+// legalOf picks the current version of each legal document from the settings.
+func legalOf(set AdminSettings) PublicLegal {
+	var out PublicLegal
+	for _, v := range set.TermsVersions {
+		if !v.Current {
+			continue
+		}
+		d := &LegalDoc{Version: v.Version, URL: v.URL}
+		switch v.Kind {
+		case "terms":
+			out.Terms = d
+		case "privacy":
+			out.Privacy = d
+		case "withdrawal":
+			out.Withdrawal = d
+		}
+	}
+	return out
+}
+
+// PublicHandler serves /api/public/*: read-only, no credential. Mount it on /api/public/.
+func (s *Service) PublicHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/public/plans", func(w http.ResponseWriter, r *http.Request) {
+		out, err := s.PublicPlans()
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	return mux
+}
