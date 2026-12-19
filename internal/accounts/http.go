@@ -359,6 +359,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrTooLarge):
 		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
 	case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrWeakPassword), errors.Is(err, ErrResetInvalid),
+		errors.Is(err, ErrResetExpired), errors.Is(err, ErrResetUsed),
 		errors.Is(err, ErrUnknownKey), errors.Is(err, ErrBadValue), errors.Is(err, ErrBadName),
 		errors.Is(err, ErrBadRole), errors.Is(err, ErrSelf), errors.Is(err, ErrBadKind), errors.Is(err, ErrInviteEmail),
 		errors.Is(err, ErrCurrentSession):

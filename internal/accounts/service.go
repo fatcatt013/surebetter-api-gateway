@@ -63,6 +63,8 @@ var (
 	ErrInvalidEmail       = errors.New("invalid_email")
 	ErrWeakPassword       = errors.New("weak_password")
 	ErrResetInvalid       = errors.New("reset_invalid")
+	ErrResetExpired       = errors.New("reset_expired") // an emailed reset link past its 60 minutes
+	ErrResetUsed          = errors.New("reset_used")    // an emailed reset link already used
 	ErrNotFound           = errors.New("not_found")
 	ErrSelf               = errors.New("cannot_change_self")
 	ErrCurrentSession     = errors.New("current_session") // Sessions list: this browser's own session

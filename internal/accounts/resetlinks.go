@@ -1,0 +1,204 @@
+package accounts
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Emailed password-reset links (Forgot password). Staff-issued reset codes (resets.go, XXXX-XXXX-XXXX, 24 h, shown to
+// the staff member) are separate and unchanged; the same page and endpoints take both, told apart by shape.
+const (
+	ResetLinkTTL      = 60 * time.Minute
+	resetLinksPerHour = 5
+)
+
+// isLinkToken reports whether code is an emailed reset token (64 lower-case hex), not a staff code.
+func isLinkToken(code string) bool {
+	if len(code) != 64 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if c := code[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// Forgot emails a reset link to an enabled, verified account and answers the same for every email: the seconds until
+// the page may offer Resend. At most one link a minute and 5 an hour per account; 10 requests per IP an hour.
+func (s *Service) Forgot(ip, email string) (time.Duration, error) {
+	if ok, wait := s.forgotIPLimit.check(ip); !ok {
+		return 0, &LockedError{RetryAfter: wait}
+	}
+	s.forgotIPLimit.fail(ip) // counts requests
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return codeCooldown, nil
+	}
+	if err := s.sendResetLink(ip, email); err != nil {
+		return 0, err
+	}
+	return codeCooldown, nil
+}
+
+func (s *Service) sendResetLink(ip, email string) error {
+	var uid int64
+	err := s.db.QueryRow(`SELECT id FROM users WHERE email = ? AND deleted_at IS NULL AND disabled_at IS NULL
+		AND email_verified_at IS NOT NULL`, email).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := s.nowMs()
+	var last sql.NullInt64
+	var inHour int
+	if err := s.db.QueryRow(`SELECT (SELECT MAX(created_at) FROM reset_links WHERE user_id = ?),
+			(SELECT COUNT(*) FROM reset_links WHERE user_id = ? AND created_at > ?)`, uid, uid, now-time.Hour.Milliseconds()).
+		Scan(&last, &inHour); err != nil {
+		return err
+	}
+	if last.Valid && now-last.Int64 < codeCooldown.Milliseconds() || inHour >= resetLinksPerHour {
+		return nil
+	}
+	token := newSessionToken()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, now, uid, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO reset_links (user_id, token_hash, ip, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		uid, hashSecret(token), maskIP(ip), now, now+ResetLinkTTL.Milliseconds()); err != nil {
+		return err
+	}
+	if _, err := s.queueMail(tx, Mail{Kind: MailResetLink, To: email, UserID: uid, Data: map[string]string{
+		"link": s.appURL + "/app/reset?code=" + token, "minutes": fmt.Sprint(int(ResetLinkTTL.Minutes()))}}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.wakeMailer()
+	return nil
+}
+
+// resetLink finds an emailed link: its id, account and email, or ErrResetInvalid (unknown; account disabled or deleted:
+// no email), ErrResetUsed or ErrResetExpired (with the email, for "Send a new link").
+func (s *Service) resetLink(q querier, token string) (id, userID int64, email string, err error) {
+	var exp int64
+	var used, disabled, deleted sql.NullInt64
+	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.deleted_at FROM reset_links r
+		JOIN users u ON u.id = r.user_id WHERE r.token_hash = ?`, hashSecret(token)).
+		Scan(&id, &userID, &email, &exp, &used, &disabled, &deleted)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, 0, "", ErrResetInvalid
+	case err != nil:
+		return 0, 0, "", err
+	case disabled.Valid || deleted.Valid:
+		return 0, 0, "", ErrResetInvalid
+	case used.Valid:
+		return id, userID, email, ErrResetUsed
+	case s.nowMs() >= exp:
+		return id, userID, email, ErrResetExpired
+	}
+	return id, userID, email, nil
+}
+
+// ResetCheck is POST /api/auth/reset/check for an emailed link.
+type ResetCheck struct {
+	Valid  bool   `json:"valid"`
+	Reason string `json:"reason,omitempty"` // expired, used, unknown
+	Email  string `json:"email,omitempty"`  // also for expired and used links
+}
+
+// CheckResetLink reports whether an emailed link can set a password. Unknown tokens count as failures for ip.
+func (s *Service) CheckResetLink(ip, token string) (ResetCheck, error) {
+	if err := s.checkIP(ip); err != nil {
+		return ResetCheck{}, err
+	}
+	_, _, email, err := s.resetLink(s.db, token)
+	switch {
+	case err == nil:
+		return ResetCheck{Valid: true, Email: email}, nil
+	case errors.Is(err, ErrResetUsed):
+		return ResetCheck{Reason: "used", Email: email}, nil
+	case errors.Is(err, ErrResetExpired):
+		return ResetCheck{Reason: "expired", Email: email}, nil
+	case errors.Is(err, ErrResetInvalid):
+		s.ipLimit.fail(ip)
+		return ResetCheck{Reason: "unknown"}, nil
+	}
+	return ResetCheck{}, err
+}
+
+// ResetWithLink sets a new password from an emailed link: the link is used, the account's other links and staff codes
+// are void, every session ends and its sockets close (spec), and the requester is signed in.
+func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal, string, error) {
+	if err := s.checkIP(c.IP); err != nil {
+		return Principal{}, "", err
+	}
+	if err := checkPassword(password); err != nil {
+		return Principal{}, "", err
+	}
+	if _, _, _, err := s.resetLink(s.db, token); err != nil { // before the expensive hash; re-checked in the tx
+		if errors.Is(err, ErrResetInvalid) {
+			s.ipLimit.fail(c.IP)
+		}
+		return Principal{}, "", err
+	}
+	hash, err := hashPassword(password)
+	if err != nil {
+		return Principal{}, "", err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Principal{}, "", err
+	}
+	defer tx.Rollback()
+	rid, uid, _, err := s.resetLink(tx, token)
+	if err != nil {
+		return Principal{}, "", err
+	}
+	var p Principal
+	var onboarded sql.NullInt64
+	if err := tx.QueryRow(`SELECT id, email, role, onboarded_at FROM users WHERE id = ?`, uid).
+		Scan(&p.UserID, &p.Email, &p.Role, &onboarded); err != nil {
+		return Principal{}, "", err
+	}
+	now := s.nowMs()
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE users SET password_hash = ? WHERE id = ?`, []any{hash, uid}},
+		{`UPDATE reset_links SET used_at = ? WHERE id = ?`, []any{now, rid}},
+		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
+		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, uid}},
+		{`DELETE FROM sessions WHERE user_id = ?`, []any{uid}},
+	} {
+		if _, err := tx.Exec(q.sql, q.args...); err != nil {
+			return Principal{}, "", err
+		}
+	}
+	tok, sid, err := s.createSession(tx, uid, c)
+	if err != nil {
+		return Principal{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return Principal{}, "", err
+	}
+	s.conns.CloseUser(uid)
+	p.SessionID, p.Onboarded = sid, onboarded.Valid
+	if err := s.fillAccess(&p); err != nil {
+		return Principal{}, "", err
+	}
+	return p, tok, nil
+}

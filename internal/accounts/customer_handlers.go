@@ -80,3 +80,16 @@ func (s *Service) handleResendCode(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"resend_after": secs(d)})
 }
+
+func (s *Service) handleForgot(w http.ResponseWriter, r *http.Request) {
+	var in codeInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	d, err := s.Forgot(clientIP(r), in.Email)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "resend_after": secs(d)})
+}

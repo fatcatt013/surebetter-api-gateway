@@ -29,6 +29,7 @@ func (s *Service) Handler() http.Handler {
 	open("POST /api/auth/login", s.handleLogin)
 	open("POST /api/auth/reset/check", s.handleResetCheck)
 	open("POST /api/auth/reset", s.handleReset)
+	open("POST /api/auth/forgot", s.handleForgot)
 	session("POST /api/auth/logout", s.handleLogout)
 	auth("GET /api/auth/me", s.handleMe)
 	auth("POST /api/auth/ws-ticket", s.handleTicket)
@@ -152,6 +153,15 @@ func (s *Service) handleResetCheck(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
+	if code := strings.TrimSpace(in.Code); isLinkToken(code) {
+		chk, err := s.CheckResetLink(clientIP(r), code)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, chk)
+		return
+	}
 	email, ok, err := s.CheckReset(clientIP(r), in.Code)
 	if err != nil {
 		writeServiceError(w, err)
@@ -169,7 +179,14 @@ func (s *Service) handleReset(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	p, token, err := s.ResetPasswordFrom(clientInfo(r), in.Code, in.Password)
+	var p Principal
+	var token string
+	var err error
+	if code := strings.TrimSpace(in.Code); isLinkToken(code) {
+		p, token, err = s.ResetWithLink(clientInfo(r), code, in.Password)
+	} else {
+		p, token, err = s.ResetPasswordFrom(clientInfo(r), in.Code, in.Password)
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return
