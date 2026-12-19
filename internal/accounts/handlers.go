@@ -85,7 +85,7 @@ func (s *Service) handleInviteCheck(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	st, err := s.CheckInvite(clientIP(r), in.Code)
+	st, email, err := s.CheckInviteEmail(clientIP(r), in.Code)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -93,6 +93,9 @@ func (s *Service) handleInviteCheck(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"valid": st == InviteValid}
 	if st != InviteValid {
 		out["reason"] = st
+	}
+	if email != "" {
+		out["email"] = email
 	}
 	writeJSON(w, http.StatusOK, out)
 }

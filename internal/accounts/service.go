@@ -59,6 +59,7 @@ var (
 	ErrDisabled           = errors.New("disabled")
 	ErrUserDisabled       = errors.New("user_disabled")
 	ErrEmailTaken         = errors.New("email_taken")
+	ErrInviteEmail        = errors.New("invite_email_mismatch") // the invite names another email
 	ErrInvalidEmail       = errors.New("invalid_email")
 	ErrWeakPassword       = errors.New("weak_password")
 	ErrResetInvalid       = errors.New("reset_invalid")

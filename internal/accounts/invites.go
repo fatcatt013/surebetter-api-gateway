@@ -86,17 +86,29 @@ func (s *Service) inviteByCode(q querier, code string) (inviteRow, InviteStatus,
 	return r, inviteStatus(s.nowMs(), exp, usedAt, revokedAt), nil
 }
 
-// CheckInvite reports an invite code's status (onboarding step 1). Unknown codes count as
-// failures for ip, so codes cannot be guessed.
+// CheckInvite reports an invite code's status (onboarding step 1). Unknown codes count as failures for ip, so codes
+// cannot be guessed.
 func (s *Service) CheckInvite(ip, code string) (InviteStatus, error) {
+	st, _, err := s.CheckInviteEmail(ip, code)
+	return st, err
+}
+
+// CheckInviteEmail is CheckInvite plus the email a valid invite is for ("" = any email, or the invite is not valid).
+func (s *Service) CheckInviteEmail(ip, code string) (InviteStatus, string, error) {
 	if err := s.checkIP(ip); err != nil {
-		return "", err
+		return "", "", err
 	}
-	_, st, err := s.inviteByCode(s.db, code)
-	if err == nil && st == InviteUnknown {
+	inv, st, err := s.inviteByCode(s.db, code)
+	if err != nil {
+		return "", "", err
+	}
+	if st == InviteUnknown {
 		s.ipLimit.fail(ip)
 	}
-	return st, err
+	if st != InviteValid {
+		return st, "", nil
+	}
+	return st, inv.email.String, nil
 }
 
 // CreateInvite makes a Phase 1 invite for role (empty = user): 14 days, no email, plan or free time. createdBy 0 = no

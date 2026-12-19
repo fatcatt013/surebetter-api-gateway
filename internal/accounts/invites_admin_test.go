@@ -128,3 +128,108 @@ func TestInvite_HTTPCreate(t *testing.T) {
 		t.Fatalf("list rows: %s", b)
 	}
 }
+
+func TestInvite_RegisterStartsTheInvitesFreeTime(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := testActor(t, s)
+	live := planID(t, s, "live")
+	inv, err := s.CreateInviteAs(a, InviteInput{PlanID: live, Free: "1m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signup := s.nowMs()
+	p, _, err := s.Register("10.0.0.2", inv.Code, "new@example.com", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := s.Subscription(p.UserID)
+	if err != nil || sub == nil {
+		t.Fatalf("subscription: %v %v", sub, err)
+	}
+	want, _ := grantUntil(signup, "1m")
+	if sub.PlanName != "Live" || sub.State != StateFree || sub.Source != SourceInvite || sub.CurrentPeriodEnd == nil || *sub.CurrentPeriodEnd != *want {
+		t.Fatalf("subscription = %+v, want Live free until %d", sub, *want)
+	}
+	// A Phase 1 invite still gives Free · Pro without end.
+	old, _ := mustUser(t, s, "old@example.com", RoleUser)
+	if sub, _ := s.Subscription(old.UserID); sub == nil || sub.PlanName != "Pro" || sub.CurrentPeriodEnd != nil {
+		t.Fatalf("legacy subscription = %+v", sub)
+	}
+}
+
+func TestInvite_EmailInviteLocksRegistration(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := testActor(t, s)
+	inv, err := s.CreateInviteAs(a, InviteInput{Email: "radek@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, email, err := s.CheckInviteEmail("10.0.0.3", inv.Code)
+	if err != nil || st != InviteValid || email != "radek@example.com" {
+		t.Fatalf("check = %s %q %v", st, email, err)
+	}
+	if _, _, err := s.Register("10.0.0.3", inv.Code, "other@example.com", testPassword); !errors.Is(err, ErrInviteEmail) {
+		t.Fatalf("other email: %v, want ErrInviteEmail", err)
+	}
+	p, _, err := s.Register("10.0.0.3", inv.Code, "Radek@Example.com", testPassword)
+	if err != nil || p.Email != "radek@example.com" {
+		t.Fatalf("invited email: %+v %v", p, err)
+	}
+	plain, _ := s.CreateInviteAs(a, InviteInput{})
+	if _, email, _ := s.CheckInviteEmail("10.0.0.3", plain.Code); email != "" {
+		t.Fatalf("a plain invite returned email %q", email)
+	}
+	if _, email, _ := s.CheckInviteEmail("10.0.0.3", inv.Code); email != "" {
+		t.Fatalf("a used invite returned email %q", email)
+	}
+}
+
+func TestInvite_HTTPCheckAndRegisterEmail(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := newAPI(t, s)
+	inv, err := s.CreateInviteAs(testActor(t, s), InviteInput{Email: "radek@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, b := a.call(newClient(), "POST", "/api/auth/invite/check", map[string]any{"code": inv.Code}, nil)
+	if m := obj(t, b); code != 200 || m["valid"] != true || m["email"] != "radek@example.com" {
+		t.Fatalf("check: %d %s", code, b)
+	}
+	code, b = a.call(newClient(), "POST", "/api/auth/register", map[string]any{"code": inv.Code, "email": "x@example.com", "password": testPassword}, nil)
+	if code != 400 || obj(t, b)["error"] != "invite_email_mismatch" {
+		t.Fatalf("mismatch: %d %s", code, b)
+	}
+}
+
+func TestRepair_FollowsTheInviteFromSignUp(t *testing.T) {
+	s, clk, rec := newTestService(t)
+	a := testActor(t, s)
+	inv, _ := s.CreateInviteAs(a, InviteInput{PlanID: planID(t, s, "live"), Free: "7d"})
+	signup := s.nowMs()
+	p, _, err := s.Register("10.0.0.4", inv.Code, "lost@example.com", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{`DELETE FROM subscription_events WHERE user_id = ?`, `DELETE FROM subscriptions WHERE user_id = ?`} {
+		if _, err := s.db.Exec(q, p.UserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.advance(24 * time.Hour)
+	n, err := s.RepairMissingSubscriptions()
+	if err != nil || n != 1 {
+		t.Fatalf("repair = %d %v", n, err)
+	}
+	sub, _ := s.Subscription(p.UserID)
+	want, _ := grantUntil(signup, "7d")
+	if sub == nil || sub.PlanName != "Live" || sub.CurrentPeriodEnd == nil || *sub.CurrentPeriodEnd != *want {
+		t.Fatalf("repaired = %+v, want Live until %d", sub, *want)
+	}
+	var detail string
+	if err := s.db.QueryRow(`SELECT detail FROM audit_log WHERE action = 'subscription.repaired'`).Scan(&detail); err != nil || detail != "No subscription at start; gave Free · Live" {
+		t.Fatalf("audit detail %q (%v)", detail, err)
+	}
+	if len(rec.access) == 0 {
+		t.Fatal("AccessChanged was not called")
+	}
+}

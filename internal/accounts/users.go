@@ -34,11 +34,13 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 		return Principal{}, "", err
 	}
 	// Check the invite before the expensive hash, so junk codes cost nothing; re-checked in the tx.
-	if _, status, err := s.inviteByCode(s.db, code); err != nil {
+	if pre, status, err := s.inviteByCode(s.db, code); err != nil {
 		return Principal{}, "", err
 	} else if status != InviteValid {
 		s.ipLimit.fail(ip)
 		return Principal{}, "", &InviteError{Status: status}
+	} else if pre.email.Valid && pre.email.String != email {
+		return Principal{}, "", ErrInviteEmail // the code is right: not a guess, no IP failure
 	}
 	hash, err := hashPassword(password)
 	if err != nil {
@@ -57,6 +59,9 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 	if status != InviteValid {
 		s.ipLimit.fail(ip)
 		return Principal{}, "", &InviteError{Status: status}
+	}
+	if inv.email.Valid && inv.email.String != email {
+		return Principal{}, "", ErrInviteEmail
 	}
 	now := s.nowMs()
 	res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,

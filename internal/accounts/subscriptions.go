@@ -79,20 +79,38 @@ func staffRoleForInvite(inv inviteRow) string {
 	return ""
 }
 
-// setupNewAccount is what Register adds to a new account. Phase 1 invites carry no plan (Phase 2 adds plan and free
-// time), so every invited account starts like the accounts the cut-over moved: email counted as verified (the invite
-// reached it), the invite's staff role, a Free subscription without end on Pro. tx is Register's transaction.
+// setupNewAccount is what Register adds to a new account: email counted as verified (the invite reached it), the
+// invite's staff role, and the invite's Free time on its plan counted from sign-up (a Phase 1 invite: Pro without
+// end). tx is Register's transaction.
 func (s *Service) setupNewAccount(tx querier, userID int64, inv inviteRow, now int64) error {
 	if _, err := tx.Exec(`UPDATE users SET email_verified_at = ?, staff_role = ? WHERE id = ?`,
 		now, nullString(staffRoleForInvite(inv)), userID); err != nil {
 		return err
 	}
-	planID, err := planIDBySlug(tx, "pro")
+	planID, until, err := invitePlan(tx, inv.planID, inv.free, now)
 	if err != nil {
 		return err
 	}
-	_, err = s.startFreeSubscription(tx, userID, planID, nil, SourceInvite, 0, "")
+	_, err = s.startFreeSubscription(tx, userID, planID, until, SourceInvite, 0, "")
 	return err
+}
+
+// invitePlan is what an invite gives from sign-up time from: its plan (archived or not, the invite promised it; Pro
+// for a Phase 1 invite) and the end of its free time (nil = without end).
+func invitePlan(q querier, planID sql.NullInt64, free sql.NullString, from int64) (int64, *int64, error) {
+	id := planID.Int64
+	if !planID.Valid {
+		var err error
+		if id, err = planIDBySlug(q, "pro"); err != nil {
+			return 0, nil, err
+		}
+	}
+	d := "forever"
+	if free.Valid {
+		d = free.String
+	}
+	until, err := grantUntil(from, d)
+	return id, until, err
 }
 
 // endReason is the audit detail of a subscription the sweep ends; it mirrors effectiveState's expired branches.
@@ -284,8 +302,8 @@ func (s *Service) SweepOnce() {
 }
 
 // RepairMissingSubscriptions gives every non-deleted, invite-registered user (an invite names them in used_by; self
-// sign-ups never get Pro here) with no subscriptions row at all the Free · Pro row
-// setupNewAccount gives (same plan and source, its "created" event with the note "repaired", a system audit row
+// sign-ups never get Pro here) with no subscriptions row at all the latest used invite's plan and free time, counted
+// from sign-up (the row setupNewAccount gives: same source, its "created" event with the note "repaired", a system audit row
 // subscription.repaired), all in one transaction; the count is logged when > 0. The trap it closes: the gateway rolled back
 // to an image before migrations 27/28, accounts registered meanwhile, then rolled forward. A user with any row, ended
 // ones included (free time removed, expired), is never touched. After the commit AccessChanged runs for each repaired
@@ -296,20 +314,22 @@ func (s *Service) RepairMissingSubscriptions() (int, error) {
 		return 0, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT u.id, u.email FROM users u WHERE u.deleted_at IS NULL
-		AND EXISTS (SELECT 1 FROM invites i WHERE i.used_by = u.id)
-		AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.id) ORDER BY u.id`)
+	rows, err := tx.Query(`SELECT u.id, u.email, u.created_at, i.plan_id, i.free FROM users u
+		JOIN invites i ON i.id = (SELECT MAX(x.id) FROM invites x WHERE x.used_by = u.id)
+		WHERE u.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = u.id) ORDER BY u.id`)
 	if err != nil {
 		return 0, err
 	}
 	type miss struct {
-		id    int64
-		email string
+		id, createdAt int64
+		email         string
+		planID        sql.NullInt64
+		free          sql.NullString
 	}
 	var list []miss
 	for rows.Next() {
 		var m miss
-		if err := rows.Scan(&m.id, &m.email); err != nil {
+		if err := rows.Scan(&m.id, &m.email, &m.createdAt, &m.planID, &m.free); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -321,23 +341,28 @@ func (s *Service) RepairMissingSubscriptions() (int, error) {
 	if len(list) == 0 {
 		return 0, nil
 	}
-	planID, err := planIDBySlug(tx, "pro")
-	if err != nil {
-		return 0, err
-	}
 	for _, m := range list {
-		if _, err := s.startFreeSubscription(tx, m.id, planID, nil, SourceInvite, 0, "repaired"); err != nil {
+		// The invite's offer from sign-up; if it is already over, the sweep right after the repair expires it.
+		planID, until, err := invitePlan(tx, m.planID, m.free, m.createdAt)
+		if err != nil {
+			return 0, err
+		}
+		name, err := planName(tx, planID)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := s.startFreeSubscription(tx, m.id, planID, until, SourceInvite, 0, "repaired"); err != nil {
 			return 0, err
 		}
 		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, Action: "subscription.repaired", TargetKind: "user",
-			TargetID: m.id, TargetLabel: m.email, Detail: "No subscription at start; gave Free · Pro"}); err != nil {
+			TargetID: m.id, TargetLabel: m.email, Detail: "No subscription at start; gave Free · " + name}); err != nil {
 			return 0, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	log.Warn().Int("accounts", len(list)).Msg("accounts without a subscription were given Free · Pro")
+	log.Warn().Int("accounts", len(list)).Msg("accounts without a subscription were given their invite's Free time")
 	for _, m := range list {
 		s.conns.AccessChanged(m.id)
 	}
