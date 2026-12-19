@@ -113,6 +113,10 @@ type Service struct {
 	stateHook  func(userID int64, key string) // SetStateHook; nil = none
 	codes      CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
 	codesHTTP  bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
+	mailer     Mailer                         // SetMailer; LogMailer by default
+	mailWake   chan struct{}                  // wakeMailer → RunMailer
+	appURL     string                         // SetAppURL: https://host for links in emails ("" = paths only)
+	mailFrom   string                         // SetMailSender: the sender the admin email card shows
 }
 
 // NewService wraps an opened database (OpenDB). now may be nil (time.Now).
@@ -127,6 +131,8 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 		emailLimit: newLimiter(5, 15*time.Minute, 15*time.Minute, now),
 		ipLimit:    newLimiter(5, 15*time.Minute, 15*time.Minute, now),
 		tickets:    newTickets(30*time.Second, now),
+		mailer:     LogMailer{},
+		mailWake:   make(chan struct{}, 1),
 	}
 }
 
