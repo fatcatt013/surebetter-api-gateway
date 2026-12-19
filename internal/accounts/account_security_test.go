@@ -3,6 +3,7 @@ package accounts
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 )
@@ -93,5 +94,34 @@ func TestConfirmPassword_TenWrongAnHourLockTheAccount(t *testing.T) {
 		if err := s.ChangePassword(p, "10.1.0.5", "a new password 42", "a new password 42"); err != nil {
 			t.Fatalf("right password %d: %v", i+1, err)
 		}
+	}
+}
+
+// I2 (review 2): nobody can register a deleted account's placeholder address (the whole .invalid TLD is refused), and
+// the placeholder carries a random part, so a deletion never collides with an existing row.
+func TestDeleteAccount_PlaceholderCannotBeTaken(t *testing.T) {
+	s, _, _ := newTestService(t)
+	openSignups(t, s)
+	p, _ := mustUser(t, s, "d@example.com", RoleUser)
+	squat := fmt.Sprintf("deleted-%d@deleted.invalid", p.UserID)
+	for _, e := range []string{squat, "someone@example.INVALID"} {
+		if _, err := s.Signup("1.1.1.1", validSignup(e)); !errors.Is(err, ErrInvalidEmail) {
+			t.Fatalf("sign up as %s: %v", e, err)
+		}
+		inv, _ := s.CreateInvite(0, RoleUser)
+		if _, _, err := s.Register("1.1.1.2", inv.Code, e, testPassword); !errors.Is(err, ErrInvalidEmail) {
+			t.Fatalf("register as %s: %v", e, err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO users (email, password_hash, role, created_at) VALUES (?, '!', 'user', 1)`, squat); err != nil {
+		t.Fatal(err) // a row from before the rule
+	}
+	if err := s.DeleteAccount(p, "1.1.1.3", testPassword); err != nil {
+		t.Fatalf("delete with the old placeholder taken: %v", err)
+	}
+	var email string
+	s.db.QueryRow(`SELECT email FROM users WHERE id = ?`, p.UserID).Scan(&email)
+	if !regexp.MustCompile(fmt.Sprintf(`^deleted-%d-[0-9a-f]{12}@deleted\.invalid$`, p.UserID)).MatchString(email) {
+		t.Fatalf("placeholder: %q", email)
 	}
 }

@@ -161,6 +161,12 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	return p, nil
 }
 
+// deletedPlaceholder is the email a deleted (or released) account's row gets: the .invalid TLD, which normalizeEmail
+// refuses, and a random part, so it never collides with another row.
+func deletedPlaceholder(uid int64) string {
+	return fmt.Sprintf("deleted-%d-%s@deleted.invalid", uid, newSessionToken()[:12])
+}
+
 // DeleteAccount soft-deletes p's account after checking its password: the email is freed (kept in deleted_email), the
 // password and staff role are cleared, a Free subscription ends (cancelled, "Account deleted"), sessions end, extension
 // and bot codes are revoked, bot logins and proxies are deleted, open codes and links are void, and its sockets close.
@@ -218,7 +224,7 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	}
 	now := s.nowMs()
 	if _, err := tx.Exec(`UPDATE users SET deleted_at = ?, deleted_email = email, email = ?, password_hash = '!', staff_role = NULL,
-		role = ? WHERE id = ?`, now, fmt.Sprintf("deleted-%d@deleted.invalid", uid), RoleUser, uid); err != nil {
+		role = ? WHERE id = ?`, now, deletedPlaceholder(uid), RoleUser, uid); err != nil {
 		return err
 	}
 	codes, err := returningIDs(tx, `UPDATE extension_codes SET revoked_at = ?, code_enc = NULL WHERE user_id = ? AND revoked_at IS NULL

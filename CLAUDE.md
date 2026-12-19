@@ -117,7 +117,7 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
   `SetConnections`). Shutdown order: `cancel()` the context, wait for the mailer goroutine at most 25 s (`mailerDone`),
   then `srv.Shutdown`; the deferred `accountsDB.Close()` runs last, so a send in flight settles before the DB closes.
 - Account deletion (`DeleteAccount`): refused `409 bot_orders_open` while a bot order is waiting or running (also
-  `last_owner`, `paid_subscription`); the row's email becomes `deleted-<id>@deleted.invalid` and the old address is kept
+  `last_owner`, `paid_subscription`); the row's email becomes `deleted-<id>-<12 hex>@deleted.invalid` (normalizeEmail refuses the `.invalid` TLD) and the old address is kept
   in `users.deleted_email`, which feeds `trial_eligible` (a deleted account's trial still counts). It revokes bot codes
   but never pauses bots. `AuthenticateCode` and `validity` (`StillValid`, tickets) require `u.deleted_at IS NULL`.
 - Extension codes: an extension code whose account lacks `extension` is not "invalid": `AuthenticateCode` answers

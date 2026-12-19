@@ -6,7 +6,8 @@ import (
 	"strings"
 )
 
-// normalizeEmail lower-cases and trims; it rejects anything that is not one local@domain.tld.
+// normalizeEmail lower-cases and trims; it rejects anything that is not one local@domain.tld, and the reserved .invalid
+// TLD (RFC 2606), which deleted accounts' placeholder addresses use.
 func normalizeEmail(s string) (string, error) {
 	e := strings.ToLower(strings.TrimSpace(s))
 	at := strings.IndexByte(e, '@')
@@ -14,7 +15,8 @@ func normalizeEmail(s string) (string, error) {
 		return "", ErrInvalidEmail
 	}
 	domain := e[at+1:]
-	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") ||
+		strings.HasSuffix(domain, ".invalid") {
 		return "", ErrInvalidEmail
 	}
 	return e, nil

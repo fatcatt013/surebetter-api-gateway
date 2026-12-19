@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -119,7 +120,8 @@ func TestDeleteAccount(t *testing.T) {
 	var email, deletedEmail, hash string
 	var deletedAt *int64
 	s.db.QueryRow(`SELECT email, deleted_email, deleted_at, password_hash FROM users WHERE id = ?`, p.UserID).Scan(&email, &deletedEmail, &deletedAt, &hash)
-	if email != fmt.Sprintf("deleted-%d@deleted.invalid", p.UserID) || deletedEmail != "d@example.com" || deletedAt == nil || hash != "!" {
+	if !strings.HasPrefix(email, fmt.Sprintf("deleted-%d-", p.UserID)) || !strings.HasSuffix(email, "@deleted.invalid") ||
+		deletedEmail != "d@example.com" || deletedAt == nil || hash != "!" {
 		t.Fatalf("row: %q %q %v %q", email, deletedEmail, deletedAt, hash)
 	}
 	var state string
