@@ -55,11 +55,15 @@ type codeInput struct {
 }
 
 func (s *Service) handleVerify(w http.ResponseWriter, r *http.Request) {
-	var in codeInput
+	var in struct {
+		Email    string `json:"email"`
+		Code     string `json:"code"`
+		Password string `json:"password"`
+	}
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	p, token, err := s.VerifyEmail(clientInfo(r), in.Email, in.Code)
+	p, token, err := s.VerifyEmail(clientInfo(r), in.Email, in.Code, in.Password)
 	if err != nil {
 		writeServiceError(w, err)
 		return

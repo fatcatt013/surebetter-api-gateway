@@ -120,11 +120,18 @@ func TestSignup_CreatesAnUnverifiedAccountAndSendsACode(t *testing.T) {
 		t.Fatalf("the code is not stored hashed: %q", hash)
 	}
 
-	clk.advance(20 * time.Second) // signing up again within the minute: no new mail, the countdown goes on
+	clk.advance(20 * time.Second) // signing up again within the minute: refused, nothing changes (security review C1)
 	again := validSignup("new@example.com")
 	again.Password = "another password 1"
-	if res, err := s.Signup("1.1.1.1", again); err != nil || res.ResendAfter != 40 || res.Plan != nil || mailCount(t, s, "new@example.com") != 1 {
-		t.Fatalf("again at once: %+v %v", res, err)
+	var soon *TooSoonError
+	if _, err := s.Signup("1.1.1.1", again); !errors.As(err, &soon) || soon.RetryAfter != 40*time.Second || mailCount(t, s, "new@example.com") != 1 {
+		t.Fatalf("again at once: %v", err)
+	}
+	var stillPlan sql.NullString
+	var hashNow string
+	s.db.QueryRow(`SELECT signup_plan, password_hash FROM users WHERE id = ?`, uid).Scan(&stillPlan, &hashNow)
+	if stillPlan.String != "live:quarterly" || !verifyPassword(testPassword, hashNow) {
+		t.Fatalf("a refused re-sign-up changed the account: %v", stillPlan)
 	}
 	clk.advance(time.Minute)
 	if _, err := s.Signup("1.1.1.1", again); err != nil || mailCount(t, s, "new@example.com") != 2 {
@@ -168,16 +175,16 @@ func TestVerify_WrongLockedExpiredThenSignedIn(t *testing.T) {
 		wrong = "111111"
 	}
 	var cw *CodeWrongError
-	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong); !errors.As(err, &cw) || cw.AttemptsLeft != 4 {
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong, testPassword); !errors.As(err, &cw) || cw.AttemptsLeft != 4 {
 		t.Fatalf("first wrong: %v", err)
 	}
 	for i := 0; i < 3; i++ {
-		s.VerifyEmail(ip, "v@example.com", wrong)
+		s.VerifyEmail(ip, "v@example.com", wrong, testPassword)
 	}
-	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong); !errors.Is(err, ErrCodeLocked) {
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", wrong, testPassword); !errors.Is(err, ErrCodeLocked) {
 		t.Fatalf("fifth wrong: %v", err)
 	}
-	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrCodeLocked) {
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code, testPassword); !errors.Is(err, ErrCodeLocked) {
 		t.Fatalf("the right code after five wrong: %v", err)
 	}
 	clk.advance(time.Minute)
@@ -186,22 +193,22 @@ func TestVerify_WrongLockedExpiredThenSignedIn(t *testing.T) {
 	}
 	code = lastCode(t, s, "v@example.com")
 	clk.advance(16 * time.Minute)
-	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrCodeExpired) {
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code, testPassword); !errors.Is(err, ErrCodeExpired) {
 		t.Fatalf("after 16 min: %v", err)
 	}
 	s.ResendCode("5.5.5.5", "v@example.com")
 	code = lastCode(t, s, "v@example.com")
-	p, token, err := s.VerifyEmail(ClientInfo{IP: "5.5.5.5", UserAgent: chromeUA}, " V@example.com ", code)
+	p, token, err := s.VerifyEmail(ClientInfo{IP: "5.5.5.5", UserAgent: chromeUA}, " V@example.com ", code, testPassword)
 	if err != nil || token == "" || p.Email != "v@example.com" || p.SessionID == 0 {
 		t.Fatalf("verify: %+v %v", p, err)
 	}
-	if _, _, err := s.VerifyEmail(ip, "v@example.com", code); !errors.Is(err, ErrAlreadyVerified) {
-		t.Fatalf("again: %v", err)
+	if _, _, err := s.VerifyEmail(ip, "v@example.com", code, testPassword); !errors.Is(err, ErrCodeInvalid) {
+		t.Fatalf("again (a verified email answers like an unusable code): %v", err)
 	}
 	if _, _, err := s.Login("5.5.5.5", "v@example.com", testPassword); err != nil {
 		t.Fatalf("log in after verifying: %v", err)
 	}
-	if _, _, err := s.VerifyEmail(ip, "nobody@example.com", code); !errors.Is(err, ErrCodeInvalid) {
+	if _, _, err := s.VerifyEmail(ip, "nobody@example.com", code, testPassword); !errors.Is(err, ErrCodeInvalid) {
 		t.Fatalf("an unknown email: %v", err)
 	}
 }
@@ -245,7 +252,7 @@ func TestHTTP_SignupVerifyLogin(t *testing.T) {
 	if m := obj(t, b); code != 201 || m["resend_after"] != float64(60) || m["plan"].(map[string]any)["slug"] != "live" {
 		t.Fatalf("signup: %d %s", code, b)
 	}
-	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": "12345x"}, nil); code != 400 ||
+	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": "12345x", "password": testPassword}, nil); code != 400 ||
 		obj(t, b)["error"] != "code_wrong" || obj(t, b)["attempts_left"] != float64(4) {
 		t.Fatalf("wrong: %d %s", code, b)
 	}
@@ -253,7 +260,7 @@ func TestHTTP_SignupVerifyLogin(t *testing.T) {
 		obj(t, b)["error"] != "email_unverified" || obj(t, b)["email"] != "h@example.com" {
 		t.Fatalf("login unverified: %d %s", code, b)
 	}
-	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": lastCode(t, s, "h@example.com")}, nil); code != 200 ||
+	if code, b := a.call(c, "POST", "/api/auth/verify", map[string]string{"email": "h@example.com", "code": lastCode(t, s, "h@example.com"), "password": testPassword}, nil); code != 200 ||
 		obj(t, b)["email"] != "h@example.com" {
 		t.Fatalf("verify: %d %s", code, b)
 	}

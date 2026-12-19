@@ -25,7 +25,7 @@ func TestVerify_ParallelWrongGuessesSpendAtMostFiveAttempts(t *testing.T) {
 	code := lastCode(t, s, "p@example.com")
 	var wrongs atomic.Int64
 	parallel(300, func(i int) {
-		_, _, err := s.VerifyEmail(ClientInfo{IP: fmt.Sprintf("10.%d.%d.1", i/200, i%200)}, "p@example.com", wrongCode(code))
+		_, _, err := s.VerifyEmail(ClientInfo{IP: fmt.Sprintf("10.%d.%d.1", i/200, i%200)}, "p@example.com", wrongCode(code), testPassword)
 		var cw *CodeWrongError
 		if errors.As(err, &cw) {
 			wrongs.Add(1)
@@ -38,7 +38,7 @@ func TestVerify_ParallelWrongGuessesSpendAtMostFiveAttempts(t *testing.T) {
 	if attempts != codeAttempts || wrongs.Load() != codeAttempts-1 {
 		t.Fatalf("300 parallel wrong guesses: %d attempts counted, %d answered code_wrong (want 5 and 4)", attempts, wrongs.Load())
 	}
-	if _, _, err := s.VerifyEmail(ClientInfo{IP: "9.9.9.9"}, "p@example.com", code); !errors.Is(err, ErrCodeLocked) {
+	if _, _, err := s.VerifyEmail(ClientInfo{IP: "9.9.9.9"}, "p@example.com", code, testPassword); !errors.Is(err, ErrCodeLocked) {
 		t.Fatalf("the right code after the guesses: %v", err)
 	}
 }
@@ -48,7 +48,7 @@ func TestVerify_ParallelRequestsFromOneIPStopAtTwenty(t *testing.T) {
 	s, _, _ := newTestService(t)
 	var through atomic.Int64
 	parallel(200, func(i int) {
-		_, _, err := s.VerifyEmail(ClientInfo{IP: "7.7.7.7"}, fmt.Sprintf("n%d@example.com", i), "123456")
+		_, _, err := s.VerifyEmail(ClientInfo{IP: "7.7.7.7"}, fmt.Sprintf("n%d@example.com", i), "123456", testPassword)
 		var locked *LockedError
 		if !errors.As(err, &locked) {
 			through.Add(1)

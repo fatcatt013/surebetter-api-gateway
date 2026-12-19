@@ -325,7 +325,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.As(err, &soon):
 		n := secs(soon.RetryAfter)
 		w.Header().Set("Retry-After", strconv.Itoa(n))
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too_soon", "retry_after": n})
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too_soon", "retry_after": n, "resend_after": n})
 	case errors.As(err, &unverified):
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "email_unverified", "email": unverified.Email,
 			"resend_after": secs(unverified.ResendAfter)})
@@ -333,8 +333,6 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrTermsUnpublished):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
-	case errors.Is(err, ErrAlreadyVerified):
-		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrCodeExpired), errors.Is(err, ErrCodeLocked), errors.Is(err, ErrCodeInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrForbidden):

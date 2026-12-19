@@ -25,10 +25,9 @@ const (
 )
 
 var (
-	ErrCodeExpired     = errors.New("code_expired")
-	ErrCodeLocked      = errors.New("code_locked")  // 5 wrong attempts: a new code is needed
-	ErrCodeInvalid     = errors.New("code_invalid") // no open code (none sent, or already used)
-	ErrAlreadyVerified = errors.New("already_verified")
+	ErrCodeExpired = errors.New("code_expired")
+	ErrCodeLocked  = errors.New("code_locked")  // 5 wrong attempts: a new code is needed
+	ErrCodeInvalid = errors.New("code_invalid") // no open code (none sent, or already used); also a verified, disabled or unknown email
 )
 
 // CodeWrongError is a wrong code with attempts left.

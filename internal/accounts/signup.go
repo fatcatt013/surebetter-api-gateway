@@ -97,8 +97,9 @@ func (p *SignupPlan) stored() sql.NullString {
 }
 
 // Signup creates an unverified account (no subscription: the paywall after the code) and emails it a 6-digit code.
-// An unverified account with the email is taken over: new password, new chosen plan, a code unless one went out less
-// than a minute ago. Only with Settings → Sign-ups Open and a published Terms version; 10 sign-ups per IP an hour.
+// An unverified account with the email is taken over (new password, new chosen plan) only together with a new code to
+// the mailbox: within a minute of the last code it changes nothing and answers TooSoonError, so a password is never
+// replaced silently. Only with Settings → Sign-ups Open and a published Terms version; 10 sign-ups per IP an hour.
 func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	set, err := s.Settings()
 	if err != nil {
@@ -175,44 +176,45 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	if err != nil {
 		return SignupResult{}, err
 	}
+	if !sent.Sent { // within the minute of the last code: nothing changes (the rollback undoes the new password)
+		return SignupResult{}, &TooSoonError{RetryAfter: sent.ResendAfter}
+	}
 	if err := tx.Commit(); err != nil {
 		return SignupResult{}, err
 	}
 	s.signupIPLimit.fail(ip) // counts sign-ups, not failures
-	if sent.Sent {
-		s.wakeMailer()
-	}
+	s.wakeMailer()
 	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, nil
 }
 
-// VerifyEmail checks a sign-up code and, when it is right, marks the email verified and signs the account in. Every
-// request counts on c.IP (20 in 15 min) before any work; every comparison spends one of the code's 5 attempts.
-func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, string, error) {
+// VerifyEmail checks a sign-up code together with the account's password and, when both are right, marks the email
+// verified and signs the account in. The password proves the verifier is the one who set it (a re-sign-up may have
+// replaced it); a wrong password answers like a wrong code and spends the attempt. A verified, disabled or unknown email
+// answers ErrCodeInvalid, like an email with no open code. Every request counts on c.IP (20 in 15 min) before any work;
+// every comparison spends one of the code's 5 attempts.
+func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Principal, string, error) {
 	if ok, wait := s.codeIPLimit.take(c.IP); !ok {
 		return Principal{}, "", &LockedError{RetryAfter: wait}
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
 	var p Principal
-	var verified, disabled, onboarded sql.NullInt64
-	err := s.db.QueryRow(`SELECT id, email, role, email_verified_at, disabled_at, onboarded_at FROM users
-		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &verified, &disabled, &onboarded)
+	var hash string
+	var onboarded sql.NullInt64
+	err := s.db.QueryRow(`SELECT id, email, role, password_hash, onboarded_at FROM users
+		WHERE email = ? AND deleted_at IS NULL AND email_verified_at IS NULL AND disabled_at IS NULL`, email).
+		Scan(&p.UserID, &p.Email, &p.Role, &hash, &onboarded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, "", ErrCodeInvalid
 	}
 	if err != nil {
 		return Principal{}, "", err
 	}
-	if verified.Valid {
-		return Principal{}, "", ErrAlreadyVerified
-	}
-	if disabled.Valid {
-		return Principal{}, "", ErrDisabled
-	}
 	try, err := s.tryCode(p.UserID, PurposeSignup, code)
 	if err != nil {
 		return Principal{}, "", err
 	}
-	if !try.right {
+	// The password is checked on every counted attempt, right code or not, so the time taken tells neither apart.
+	if passwordOK := verifyPassword(password, hash); !try.right || !passwordOK {
 		return Principal{}, "", try.wrong()
 	}
 	tx, err := s.db.Begin()
@@ -224,8 +226,16 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, stri
 	if err := useCode(tx, try.id, now); err != nil {
 		return Principal{}, "", err
 	}
-	if _, err := tx.Exec(`UPDATE users SET email_verified_at = ?, last_seen_at = ? WHERE id = ?`, now, now, p.UserID); err != nil {
+	// Only the password just checked: a re-sign-up that replaced it meanwhile also superseded the code (useCode).
+	res, err := tx.Exec(`UPDATE users SET email_verified_at = ?, last_seen_at = ? WHERE id = ? AND password_hash = ?
+		AND email_verified_at IS NULL AND disabled_at IS NULL AND deleted_at IS NULL`, now, now, p.UserID, hash)
+	if err != nil {
 		return Principal{}, "", err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return Principal{}, "", err
+	} else if n != 1 {
+		return Principal{}, "", ErrCodeInvalid
 	}
 	token, sid, err := s.createSession(tx, p.UserID, c)
 	if err != nil {

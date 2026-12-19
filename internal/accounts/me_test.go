@@ -26,7 +26,7 @@ func TestMe_PlanTrialAndSignupPlan(t *testing.T) {
 	in := validSignup("n@example.com")
 	in.Plan, in.Period = "live", "quarterly"
 	s.Signup("1.1.1.1", in)
-	pv, _, err := s.VerifyEmail(ClientInfo{IP: "1.1.1.1"}, "n@example.com", lastCode(t, s, "n@example.com"))
+	pv, _, err := s.VerifyEmail(ClientInfo{IP: "1.1.1.1"}, "n@example.com", lastCode(t, s, "n@example.com"), testPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
