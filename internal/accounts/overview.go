@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"database/sql"
+	"fmt"
 	"time"
 )
 
@@ -86,8 +87,18 @@ func (s *Service) Attention() (int, error) {
 	return len(rows), err
 }
 
-// attention is Needs attention at now, soonest first.
+// attention is Needs attention at now: system problems first (the email bounce rate over its limit), then Free time
+// ending within 48 h on enabled accounts, soonest first.
 func (s *Service) attention(now int64) ([]AttentionRow, error) {
+	out := []AttentionRow{}
+	st, err := s.EmailStatus()
+	if err != nil {
+		return nil, err
+	}
+	if st.Status == "bounces_high" {
+		out = append(out, AttentionRow{Kind: "email_bounces", At: now,
+			Detail: fmt.Sprintf("Email bounces %.1f%% · 7 days · limit %.0f%%", st.BounceRatePct, st.BounceLimitPct)})
+	}
 	rows, err := s.db.Query(`SELECT u.id, u.email, p.name, s.state, s.current_period_end, s.cancel_at FROM users u
 		JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL JOIN plans p ON p.id = s.plan_id
 		WHERE u.deleted_at IS NULL AND u.disabled_at IS NULL AND s.state = 'free' AND s.current_period_end IS NOT NULL
@@ -96,7 +107,6 @@ func (s *Service) attention(now int64) ([]AttentionRow, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []AttentionRow{}
 	for rows.Next() {
 		var r AttentionRow
 		var plan, state string

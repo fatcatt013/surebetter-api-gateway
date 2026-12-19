@@ -73,6 +73,9 @@ func (s *Service) Handler() http.Handler {
 	staff(PermTeam, "GET /api/admin/settings", s.handleGetSettings)
 	staff(PermTeam, "PUT /api/admin/settings", s.handlePutSettings)
 	staff(PermTeam, "POST /api/admin/terms-versions", s.handlePublishTerms)
+	staff(PermTeam, "GET /api/admin/email", s.handleEmailStatus)
+	staff(PermTeam, "POST /api/admin/email/test", s.handleEmailTest)
+	staff(PermTeam, "GET /api/admin/email/log", s.handleEmailLog)
 	return CSRF(mux)
 }
 

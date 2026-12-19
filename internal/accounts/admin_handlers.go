@@ -386,3 +386,37 @@ func (s *Service) handleAttention(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"count": n})
 }
+func (s *Service) handleEmailStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := s.EmailStatus()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Service) handleEmailTest(w http.ResponseWriter, r *http.Request) {
+	id, err := s.SendTestMail(ActorOf(r))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]int64{"id": id})
+}
+
+func (s *Service) handleEmailLog(w http.ResponseWriter, r *http.Request) {
+	before, ok := queryInt(w, r, "before")
+	if !ok {
+		return
+	}
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	rows, next, err := s.EmailLog(before, int(limit))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "next_before": next})
+}
