@@ -44,10 +44,11 @@ type InviteInfo struct {
 	CreatedAt int64        `json:"created_at"`
 	ExpiresAt int64        `json:"expires_at"`
 	UsedBy    *string      `json:"used_by"`
-	Email     *string      `json:"email"`     // the email registration must use; null = any
-	PlanID    *int64       `json:"plan_id"`   // null = a Phase 1 invite
-	PlanName  string       `json:"plan_name"` // "" for a Phase 1 invite
-	Free      *string      `json:"free"`      // forever, 7d, 1m, 3m; null for a Phase 1 invite
+	UsedByID  *int64       `json:"used_by_id"` // the account that used it (the admin list links to the customer)
+	Email     *string      `json:"email"`      // the email registration must use; null = any
+	PlanID    *int64       `json:"plan_id"`    // null = a Phase 1 invite
+	PlanName  string       `json:"plan_name"`  // "" for a Phase 1 invite
+	Free      *string      `json:"free"`       // forever, 7d, 1m, 3m; null for a Phase 1 invite
 }
 
 type inviteRow struct {
@@ -153,7 +154,7 @@ func (s *Service) insertInvite(q querier, in inviteSpec) (NewInvite, error) {
 
 // ListInvites returns every invite, newest first.
 func (s *Service) ListInvites() ([]InviteInfo, error) {
-	rows, err := s.db.Query(`SELECT i.id, i.hint, i.role, i.created_at, i.expires_at, i.used_at, i.revoked_at, u.email,
+	rows, err := s.db.Query(`SELECT i.id, i.hint, i.role, i.created_at, i.expires_at, i.used_at, i.revoked_at, u.email, u.id,
 		i.email, i.plan_id, COALESCE(p.name, ''), i.free
 		FROM invites i LEFT JOIN users u ON u.id = i.used_by LEFT JOIN plans p ON p.id = i.plan_id
 		ORDER BY i.created_at DESC, i.id DESC`)
@@ -165,14 +166,15 @@ func (s *Service) ListInvites() ([]InviteInfo, error) {
 	out := []InviteInfo{}
 	for rows.Next() {
 		var in InviteInfo
-		var usedAt, revokedAt, planID sql.NullInt64
+		var usedAt, revokedAt, usedByID, planID sql.NullInt64
 		var usedBy, email, free sql.NullString
-		if err := rows.Scan(&in.ID, &in.Hint, &in.Role, &in.CreatedAt, &in.ExpiresAt, &usedAt, &revokedAt, &usedBy,
+		if err := rows.Scan(&in.ID, &in.Hint, &in.Role, &in.CreatedAt, &in.ExpiresAt, &usedAt, &revokedAt, &usedBy, &usedByID,
 			&email, &planID, &in.PlanName, &free); err != nil {
 			return nil, err
 		}
 		in.Status = inviteStatus(now, in.ExpiresAt, usedAt, revokedAt)
-		in.UsedBy, in.Email, in.Free, in.PlanID = nullableString(usedBy), nullableString(email), nullableString(free), nullable(planID)
+		in.UsedBy, in.UsedByID = nullableString(usedBy), nullable(usedByID)
+		in.Email, in.Free, in.PlanID = nullableString(email), nullableString(free), nullable(planID)
 		out = append(out, in)
 	}
 	return out, rows.Err()

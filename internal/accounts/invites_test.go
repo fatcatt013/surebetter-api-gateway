@@ -113,3 +113,19 @@ func TestInvite_Bootstrap(t *testing.T) {
 		t.Fatalf("no bootstrap invite once a user exists: %v %v", created, err)
 	}
 }
+
+func TestInvite_ListCarriesTheUserID(t *testing.T) {
+	s, _, _ := newTestService(t)
+	admin, _ := mustUser(t, s, "admin@example.com", RoleAdmin)
+	if _, err := s.CreateInvite(admin.UserID, RoleUser); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.ListInvites()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// newest first: the open one (no user yet), then the one mustUser used
+	if len(list) != 2 || list[0].UsedByID != nil || list[1].UsedByID == nil || *list[1].UsedByID != admin.UserID {
+		t.Fatalf("used_by_id: %+v", list)
+	}
+}
