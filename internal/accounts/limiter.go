@@ -43,25 +43,48 @@ func (l *limiter) check(key string) (bool, time.Duration) {
 // otherwise it counts one attempt (which may start the lock) and answers true. Use it to count an attempt before the
 // work it guards, so parallel requests cannot all pass the check before any of them is counted.
 func (l *limiter) take(key string) (bool, time.Duration) {
+	ok, wait, _ := l.takeRefundable(key)
+	return ok, wait
+}
+
+// takeRefundable is take that also returns a function taking this very attempt back (for an attempt that turned out
+// not to be a failure): the attempt leaves the failures, and a lock this attempt started is lifted with the failures
+// it had cleared restored. Another attempt's lock is never touched. The function may be called once; nil when refused.
+func (l *limiter) takeRefundable(key string) (bool, time.Duration, func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if e := l.entries[key]; e != nil {
 		if now := l.now(); now.Before(e.lockedUntil) {
-			return false, e.lockedUntil.Sub(now)
+			return false, e.lockedUntil.Sub(now), nil
 		}
 	}
-	l.record(key)
-	return true, 0
-}
-
-// refund takes back the newest attempt take counted for key, when the attempt turned out not to be a failure (a lock
-// it started stays).
-func (l *limiter) refund(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e := l.entries[key]; e != nil && len(e.fails) > 0 {
-		e.fails = e.fails[:len(e.fails)-1]
+	prev, locked := l.record(key)
+	var at time.Time
+	if locked.IsZero() {
+		at = l.entries[key].fails[len(l.entries[key].fails)-1]
 	}
+	refund := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		e := l.entries[key]
+		if e == nil {
+			return
+		}
+		if !locked.IsZero() {
+			if e.lockedUntil.Equal(locked) {
+				e.lockedUntil = time.Time{}
+				e.fails = prev
+			}
+			return
+		}
+		for i := len(e.fails) - 1; i >= 0; i-- {
+			if e.fails[i].Equal(at) {
+				e.fails = append(e.fails[:i:i], e.fails[i+1:]...)
+				return
+			}
+		}
+	}
+	return true, 0, refund
 }
 
 // fail records a failure for key.
@@ -71,12 +94,13 @@ func (l *limiter) fail(key string) {
 	l.record(key)
 }
 
-// record counts one failure for key (l.mu held).
-func (l *limiter) record(key string) {
+// record counts one failure for key (l.mu held). When it starts the lock it answers the lock's end and the failures
+// the lock cleared (for takeRefundable); otherwise a zero time.
+func (l *limiter) record(key string) (prev []time.Time, lockedUntil time.Time) {
 	now := l.now()
 	e := l.entries[key]
 	if e != nil && now.Before(e.lockedUntil) {
-		return // already locked: failures during the lock must not extend it
+		return nil, time.Time{} // already locked: failures during the lock must not extend it
 	}
 	if e == nil {
 		if len(l.entries) >= 10000 {
@@ -93,9 +117,12 @@ func (l *limiter) record(key string) {
 	}
 	e.fails = append(kept, now)
 	if len(e.fails) >= l.max {
+		prev = append([]time.Time(nil), e.fails[:len(e.fails)-1]...)
 		e.lockedUntil = now.Add(l.lock)
 		e.fails = nil
+		return prev, e.lockedUntil
 	}
+	return nil, time.Time{}
 }
 
 // reset forgets key's failures (after a successful login).

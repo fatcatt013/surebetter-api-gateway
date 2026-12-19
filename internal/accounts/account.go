@@ -17,19 +17,20 @@ import (
 // parallel guesses cannot pass the limit, and taken back when the password was right.
 func (s *Service) confirmPassword(userID int64, ip, password string) error {
 	key := strconv.FormatInt(userID, 10)
-	if ok, wait := s.pwLimit.take(key); !ok {
+	ok, wait, refund := s.pwLimit.takeRefundable(key)
+	if !ok {
 		return &LockedError{RetryAfter: wait}
 	}
 	var hash string
 	if err := s.db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&hash); err != nil {
-		s.pwLimit.refund(key)
+		refund()
 		return err
 	}
 	if !verifyPassword(password, hash) {
 		s.ipLimit.fail(ipKey(ip))
 		return ErrWrongPassword
 	}
-	s.pwLimit.refund(key)
+	refund()
 	return nil
 }
 
