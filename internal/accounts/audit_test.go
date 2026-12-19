@@ -128,3 +128,40 @@ func TestAudit_Query(t *testing.T) {
 		t.Fatalf("customer: %d", code)
 	}
 }
+
+func TestAudit_Total(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	api := newAPI(t, s)
+	_, support := staffUser(t, s, "support@example.com", StaffSupport)
+	for i := 0; i < 5; i++ {
+		clk.advance(time.Minute)
+		e := AuditEntry{ActorKind: ActorSystem, Action: "subscription.expired", TargetKind: "user", TargetID: int64(7 + i%2), TargetLabel: "petr@example.com"}
+		if err := s.writeAudit(s.db, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var page struct {
+		Rows       []AuditRow `json:"rows"`
+		NextBefore int64      `json:"next_before"`
+		Total      int        `json:"total"`
+	}
+	code, b := api.call(newClient(), "GET", "/api/admin/audit?actor=system&limit=2", nil, support)
+	if code != 200 || json.Unmarshal(b, &page) != nil || len(page.Rows) != 2 || page.Total != 5 {
+		t.Fatalf("page 1: %d %s", code, b)
+	}
+	// total ignores before: every matching row, on every page
+	code, b = api.call(newClient(), "GET", fmt.Sprintf("/api/admin/audit?actor=system&limit=2&before=%d", page.NextBefore), nil, support)
+	if json.Unmarshal(b, &page); code != 200 || len(page.Rows) != 2 || page.Total != 5 {
+		t.Fatalf("page 2: %d %s", code, b)
+	}
+	code, b = api.call(newClient(), "GET", "/api/admin/audit?actor=system&target=7", nil, support)
+	if json.Unmarshal(b, &page); code != 200 || len(page.Rows) != 3 || page.Total != 3 {
+		t.Fatalf("target: %d %s", code, b)
+	}
+	if n, err := s.CountAudit(AuditQuery{Actor: ActorWebhook}); err != nil || n != 0 {
+		t.Fatalf("webhook count: %d %v", n, err)
+	}
+	if _, err := s.CountAudit(AuditQuery{Group: "money"}); err == nil {
+		t.Fatal("bad group must fail")
+	}
+}

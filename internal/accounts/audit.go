@@ -121,21 +121,20 @@ func (s *Service) QueryAudit(f AuditQuery) ([]AuditRow, error) {
 	return rows, err
 }
 
-// QueryAuditPage is QueryAudit plus nextBefore: the id to pass as Before for the next page, 0 when no further row
-// matches (it fetches Limit+1 rows to know).
-func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int64, err error) {
+// auditWhere is the WHERE clause (without the keyword) and its arguments for f; Before only when withBefore.
+func auditWhere(f AuditQuery, withBefore bool) (string, []any, error) {
 	where := []string{"1 = 1"}
 	var args []any
 	if f.Actor != "" {
 		if f.Actor != ActorStaff && f.Actor != ActorSystem && f.Actor != ActorWebhook {
-			return nil, 0, &FieldError{Field: "actor"}
+			return "", nil, &FieldError{Field: "actor"}
 		}
 		where, args = append(where, "actor_kind = ?"), append(args, f.Actor)
 	}
 	if f.Group != "" {
 		prefixes, ok := auditGroups[f.Group]
 		if !ok {
-			return nil, 0, &FieldError{Field: "group"}
+			return "", nil, &FieldError{Field: "group"}
 		}
 		var or []string
 		for _, p := range prefixes {
@@ -152,7 +151,7 @@ func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int6
 	if f.Target > 0 {
 		where, args = append(where, "target_kind = 'user' AND target_id = ?"), append(args, f.Target)
 	}
-	if f.Before > 0 {
+	if withBefore && f.Before > 0 {
 		where, args = append(where, "id < ?"), append(args, f.Before)
 	}
 	if q := strings.TrimSpace(f.Q); q != "" {
@@ -160,13 +159,23 @@ func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int6
 		args = append(args, q)
 	}
 	if f.From > 0 && f.To > 0 && f.From > f.To {
-		return nil, 0, &FieldError{Field: "from"}
+		return "", nil, &FieldError{Field: "from"}
+	}
+	return strings.Join(where, " AND "), args, nil
+}
+
+// QueryAuditPage is QueryAudit plus nextBefore: the id to pass as Before for the next page, 0 when no further row
+// matches (it fetches Limit+1 rows to know).
+func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int64, err error) {
+	where, args, err := auditWhere(f, true)
+	if err != nil {
+		return nil, 0, err
 	}
 	if f.Limit < 1 || f.Limit > 200 {
 		f.Limit = 50
 	}
 	r, err := s.db.Query(`SELECT id, at, actor_kind, actor_id, actor_email, action, target_kind, target_id, target_label, detail, ip
-		FROM audit_log WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit+1)...)
+		FROM audit_log WHERE `+where+` ORDER BY id DESC LIMIT ?`, append(args, f.Limit+1)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -190,4 +199,15 @@ func (s *Service) QueryAuditPage(f AuditQuery) (rows []AuditRow, nextBefore int6
 		nextBefore = out[len(out)-1].ID
 	}
 	return out, nextBefore, nil
+}
+
+// CountAudit is how many rows match f, ignoring Before and Limit (the admin pager's "of N").
+func (s *Service) CountAudit(f AuditQuery) (int, error) {
+	where, args, err := auditWhere(f, false)
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	err = s.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE `+where, args...).Scan(&n)
+	return n, err
 }

@@ -221,7 +221,7 @@ func (s *Service) handleAddNote(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAudit is GET /api/admin/audit?actor=&group=&from=&to=&q=&target=&before=&limit= →
-// {"rows": [...], "next_before": id} (next_before 0 on the last page; limit 1–200, default 50, above 200 clamped).
+// {"rows": [...], "next_before": id, "total": n} (next_before 0 on the last page; total = every matching row, before ignored; limit 1–200, default 50, above 200 clamped).
 func (s *Service) handleAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := AuditQuery{Actor: q.Get("actor"), Group: q.Get("group"), Q: q.Get("q")}
@@ -249,7 +249,12 @@ func (s *Service) handleAudit(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "next_before": next})
+	total, err := s.CountAudit(f)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rows": rows, "next_before": next, "total": total})
 }
 
 func (s *Service) handleCustomer(w http.ResponseWriter, r *http.Request) {
