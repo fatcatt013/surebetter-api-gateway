@@ -27,21 +27,90 @@ func checkText(v *string, max int, field string) error {
 	return nil
 }
 
-// CreateInviteAs is CreateInvite by staff member a, audited (invite.created).
-func (s *Service) CreateInviteAs(a Actor, role string) (NewInvite, error) {
-	if role == RoleAdmin && !Can(a.Role, PermTeam) {
+// InviteInput is the admin invite form: role (user; admin = an Admin invite, which needs the team permission), an
+// optional email the account must use, the plan (0 = Pro) with its free time from sign-up (forever, 7d, 1m, 3m; "" =
+// forever) and how long the link works (24h, 7d, 30d; "" = 7d).
+type InviteInput struct {
+	Role      string `json:"role"`
+	Email     string `json:"email"`
+	PlanID    int64  `json:"plan_id"`
+	Free      string `json:"free"`
+	ExpiresIn string `json:"expires_in"`
+}
+
+// CreateInviteAs creates an invite for staff member a, audited (invite.created: the email or "User invite" / "Admin
+// invite", detail "<Plan> · <free time>") in the same transaction. An archived plan is refused (ErrPlanArchived), an
+// unknown one is FieldError plan_id, an email that already has an account ErrEmailTaken.
+func (s *Service) CreateInviteAs(a Actor, in InviteInput) (NewInvite, error) {
+	if in.Role == "" {
+		in.Role = RoleUser
+	}
+	if !validRole(in.Role) {
+		return NewInvite{}, ErrBadRole
+	}
+	if in.Role == RoleAdmin && !Can(a.Role, PermTeam) {
 		return NewInvite{}, ErrForbidden
 	}
-	inv, err := s.CreateInvite(a.ID, role)
+	if in.Free == "" {
+		in.Free = "forever"
+	}
+	if _, ok := inviteFreeLabels[in.Free]; !ok {
+		return NewInvite{}, &FieldError{Field: "free"}
+	}
+	if in.ExpiresIn == "" {
+		in.ExpiresIn = "7d"
+	}
+	ttl, ok := inviteTTLs[in.ExpiresIn]
+	if !ok {
+		return NewInvite{}, &FieldError{Field: "expires_in"}
+	}
+	email := ""
+	if strings.TrimSpace(in.Email) != "" {
+		e, err := normalizeEmail(in.Email)
+		if err != nil {
+			return NewInvite{}, &FieldError{Field: "email"}
+		}
+		email = e
+	}
+	tx, err := s.db.Begin()
 	if err != nil {
-		return inv, err
+		return NewInvite{}, err
 	}
-	label := "User invite"
-	if role == RoleAdmin {
-		label = "Admin invite"
+	defer tx.Rollback()
+	planID := in.PlanID
+	if planID == 0 {
+		if planID, err = planIDBySlug(tx, "pro"); err != nil {
+			return NewInvite{}, err
+		}
 	}
-	s.logAudit(a.entry("invite.created", "invite", inv.ID, label, ""))
-	return inv, nil
+	name, err := grantablePlan(tx, planID)
+	if err != nil {
+		return NewInvite{}, err
+	}
+	if email != "" {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE email = ?`, email).Scan(&n); err != nil {
+			return NewInvite{}, err
+		}
+		if n > 0 {
+			return NewInvite{}, ErrEmailTaken
+		}
+	}
+	inv, err := s.insertInvite(tx, inviteSpec{createdBy: a.ID, role: in.Role, ttl: ttl, email: email, planID: planID, free: in.Free})
+	if err != nil {
+		return NewInvite{}, err
+	}
+	label := email
+	if label == "" {
+		label = "User invite"
+		if in.Role == RoleAdmin {
+			label = "Admin invite"
+		}
+	}
+	if err := s.writeAudit(tx, a.entry("invite.created", "invite", inv.ID, label, name+" · "+inviteFreeLabels[in.Free])); err != nil {
+		return NewInvite{}, err
+	}
+	return inv, tx.Commit()
 }
 
 // RevokeInviteAs is RevokeInvite by a, audited (invite.revoked).

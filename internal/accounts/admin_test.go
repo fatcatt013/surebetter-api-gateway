@@ -48,7 +48,7 @@ func TestAdmin_OldRoutesFollowStaffRoles(t *testing.T) {
 		}
 	}
 	want := "support@example.com:user.password_reset_sent:cust@example.com:Code issued:185.62.40.xx | " +
-		"admin@example.com:invite.created:User invite::185.62.40.xx | " +
+		"admin@example.com:invite.created:User invite:Pro · free without end:185.62.40.xx | " +
 		"admin@example.com:user.disabled:cust@example.com:Chargeback:185.62.40.xx | " +
 		"admin@example.com:user.enabled:cust@example.com::185.62.40.xx | " +
 		"owner@example.com:user.disabled:admin@example.com::185.62.40.xx"

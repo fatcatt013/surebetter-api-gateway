@@ -297,13 +297,11 @@ func (s *Service) handleListInvites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleCreateInvite(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Role string `json:"role"`
-	}
+	var in InviteInput
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	inv, err := s.CreateInviteAs(ActorOf(r), in.Role)
+	inv, err := s.CreateInviteAs(ActorOf(r), in)
 	if err != nil {
 		writeServiceError(w, err)
 		return

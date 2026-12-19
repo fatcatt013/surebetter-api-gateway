@@ -18,6 +18,14 @@ const (
 	InviteTTL = 14 * 24 * time.Hour
 )
 
+// inviteFreeLabels is an invite's free time from sign-up as the audit log and the invite list read it (Phase 2a).
+var inviteFreeLabels = map[string]string{
+	"forever": "free without end", "7d": "7 days free from sign-up", "1m": "1 month free from sign-up", "3m": "3 months free from sign-up",
+}
+
+// inviteTTLs is how long a new invite link works (the invite form's Link expires).
+var inviteTTLs = map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour}
+
 // NewInvite is returned once, when an invite is created: the code is never stored in clear.
 type NewInvite struct {
 	ID        int64  `json:"id"`
@@ -26,7 +34,8 @@ type NewInvite struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
-// InviteInfo is one row of the admin invite list.
+// InviteInfo is one row of the admin invite list. A Phase 1 invite has no email, plan or free time (it gives Free ·
+// Pro without end).
 type InviteInfo struct {
 	ID        int64        `json:"id"`
 	Hint      string       `json:"hint"`
@@ -35,12 +44,19 @@ type InviteInfo struct {
 	CreatedAt int64        `json:"created_at"`
 	ExpiresAt int64        `json:"expires_at"`
 	UsedBy    *string      `json:"used_by"`
+	Email     *string      `json:"email"`     // the email registration must use; null = any
+	PlanID    *int64       `json:"plan_id"`   // null = a Phase 1 invite
+	PlanName  string       `json:"plan_name"` // "" for a Phase 1 invite
+	Free      *string      `json:"free"`      // forever, 7d, 1m, 3m; null for a Phase 1 invite
 }
 
 type inviteRow struct {
 	id        int64
 	role      string
 	bootstrap bool
+	email     sql.NullString
+	planID    sql.NullInt64
+	free      sql.NullString
 }
 
 func inviteStatus(now, expiresAt int64, usedAt, revokedAt sql.NullInt64) InviteStatus {
@@ -59,8 +75,8 @@ func (s *Service) inviteByCode(q querier, code string) (inviteRow, InviteStatus,
 	var r inviteRow
 	var exp int64
 	var usedAt, revokedAt sql.NullInt64
-	err := q.QueryRow(`SELECT id, role, bootstrap, expires_at, used_at, revoked_at FROM invites WHERE code_hash = ?`,
-		hashSecret(normalizeCode(code))).Scan(&r.id, &r.role, &r.bootstrap, &exp, &usedAt, &revokedAt)
+	err := q.QueryRow(`SELECT id, role, bootstrap, email, plan_id, free, expires_at, used_at, revoked_at FROM invites WHERE code_hash = ?`,
+		hashSecret(normalizeCode(code))).Scan(&r.id, &r.role, &r.bootstrap, &r.email, &r.planID, &r.free, &exp, &usedAt, &revokedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, InviteUnknown, nil
 	}
@@ -83,7 +99,8 @@ func (s *Service) CheckInvite(ip, code string) (InviteStatus, error) {
 	return st, err
 }
 
-// CreateInvite makes an invite for role (empty = user). createdBy 0 = no creator.
+// CreateInvite makes a Phase 1 invite for role (empty = user): 14 days, no email, plan or free time. createdBy 0 = no
+// creator. Staff use CreateInviteAs.
 func (s *Service) CreateInvite(createdBy int64, role string) (NewInvite, error) {
 	if role == "" {
 		role = RoleUser
@@ -91,15 +108,27 @@ func (s *Service) CreateInvite(createdBy int64, role string) (NewInvite, error) 
 	if !validRole(role) {
 		return NewInvite{}, ErrBadRole
 	}
-	return s.insertInvite(s.db, createdBy, role, false)
+	return s.insertInvite(s.db, inviteSpec{createdBy: createdBy, role: role, ttl: InviteTTL})
 }
 
-func (s *Service) insertInvite(q querier, createdBy int64, role string, bootstrap bool) (NewInvite, error) {
+// inviteSpec is one invite to insert. email "" and planID 0 store NULL (any email; a Phase 1 invite), free "" too.
+type inviteSpec struct {
+	createdBy int64
+	role      string
+	bootstrap bool
+	ttl       time.Duration
+	email     string
+	planID    int64
+	free      string
+}
+
+func (s *Service) insertInvite(q querier, in inviteSpec) (NewInvite, error) {
 	code := newShortCode()
 	now := s.nowMs()
-	exp := now + InviteTTL.Milliseconds()
-	res, err := q.Exec(`INSERT INTO invites (code_hash, hint, role, created_by, created_at, expires_at, bootstrap)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, hashSecret(code), hint(code), role, nullID(createdBy), now, exp, bootstrap)
+	exp := now + in.ttl.Milliseconds()
+	res, err := q.Exec(`INSERT INTO invites (code_hash, hint, role, created_by, created_at, expires_at, bootstrap, email, plan_id, free)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, hashSecret(code), hint(code), in.role, nullID(in.createdBy), now, exp, in.bootstrap,
+		nullString(in.email), nullID(in.planID), nullString(in.free))
 	if err != nil {
 		return NewInvite{}, err
 	}
@@ -112,8 +141,10 @@ func (s *Service) insertInvite(q querier, createdBy int64, role string, bootstra
 
 // ListInvites returns every invite, newest first.
 func (s *Service) ListInvites() ([]InviteInfo, error) {
-	rows, err := s.db.Query(`SELECT i.id, i.hint, i.role, i.created_at, i.expires_at, i.used_at, i.revoked_at, u.email
-		FROM invites i LEFT JOIN users u ON u.id = i.used_by ORDER BY i.created_at DESC, i.id DESC`)
+	rows, err := s.db.Query(`SELECT i.id, i.hint, i.role, i.created_at, i.expires_at, i.used_at, i.revoked_at, u.email,
+		i.email, i.plan_id, COALESCE(p.name, ''), i.free
+		FROM invites i LEFT JOIN users u ON u.id = i.used_by LEFT JOIN plans p ON p.id = i.plan_id
+		ORDER BY i.created_at DESC, i.id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -122,16 +153,14 @@ func (s *Service) ListInvites() ([]InviteInfo, error) {
 	out := []InviteInfo{}
 	for rows.Next() {
 		var in InviteInfo
-		var usedAt, revokedAt sql.NullInt64
-		var usedBy sql.NullString
-		if err := rows.Scan(&in.ID, &in.Hint, &in.Role, &in.CreatedAt, &in.ExpiresAt, &usedAt, &revokedAt, &usedBy); err != nil {
+		var usedAt, revokedAt, planID sql.NullInt64
+		var usedBy, email, free sql.NullString
+		if err := rows.Scan(&in.ID, &in.Hint, &in.Role, &in.CreatedAt, &in.ExpiresAt, &usedAt, &revokedAt, &usedBy,
+			&email, &planID, &in.PlanName, &free); err != nil {
 			return nil, err
 		}
 		in.Status = inviteStatus(now, in.ExpiresAt, usedAt, revokedAt)
-		if usedBy.Valid {
-			e := usedBy.String
-			in.UsedBy = &e
-		}
+		in.UsedBy, in.Email, in.Free, in.PlanID = nullableString(usedBy), nullableString(email), nullableString(free), nullable(planID)
 		out = append(out, in)
 	}
 	return out, rows.Err()
@@ -167,7 +196,7 @@ func (s *Service) EnsureBootstrapInvite() (NewInvite, bool, error) {
 	if _, err := tx.Exec(`UPDATE invites SET revoked_at = ? WHERE bootstrap = 1 AND used_at IS NULL AND revoked_at IS NULL`, s.nowMs()); err != nil {
 		return NewInvite{}, false, err
 	}
-	inv, err := s.insertInvite(tx, 0, RoleAdmin, true)
+	inv, err := s.insertInvite(tx, inviteSpec{role: RoleAdmin, bootstrap: true, ttl: InviteTTL})
 	if err != nil {
 		return NewInvite{}, false, err
 	}
