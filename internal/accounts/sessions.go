@@ -138,7 +138,7 @@ func (s *Service) authenticateSession(token, ip string) (Principal, bool, error)
 	var lastSeen, expires int64
 	var onboarded, disabled sql.NullInt64
 	err := s.db.QueryRow(`SELECT s.id, s.last_seen_at, s.expires_at, u.id, u.email, u.role, u.onboarded_at, u.disabled_at
-		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, hashSecret(token)).
+		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.deleted_at IS NULL`, hashSecret(token)).
 		Scan(&p.SessionID, &lastSeen, &expires, &p.UserID, &p.Email, &p.Role, &onboarded, &disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, false, nil

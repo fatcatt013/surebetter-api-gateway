@@ -186,7 +186,7 @@ func (s *Service) RedeemTicket(t string) (Principal, bool) {
 // any) is not revoked, and an extension code's account still has the extension entitlement.
 func (s *Service) StillValid(p Principal) bool {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users u WHERE u.id = ? AND u.disabled_at IS NULL
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM users u WHERE u.id = ? AND u.disabled_at IS NULL AND u.deleted_at IS NULL
 		AND (? = 0 OR EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = u.id))
 		AND (? = 0 OR EXISTS (SELECT 1 FROM extension_codes WHERE id = ? AND user_id = u.id AND revoked_at IS NULL))`,
 		p.UserID, p.SessionID, p.SessionID, p.CodeID, p.CodeID).Scan(&n)

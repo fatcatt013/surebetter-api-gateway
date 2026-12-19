@@ -138,3 +138,18 @@ func (s *Service) handleChangeEmailVerify(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, p)
 }
+
+func (s *Service) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if err := s.DeleteAccount(principal(r), clientIP(r), in.Password); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	clearSessionCookie(w, r)
+	w.WriteHeader(http.StatusNoContent)
+}

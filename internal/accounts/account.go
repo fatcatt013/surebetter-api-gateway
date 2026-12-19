@@ -1,7 +1,9 @@
 package accounts
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -146,4 +148,95 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	}
 	p.Email = email
 	return p, nil
+}
+
+// DeleteAccount soft-deletes p's account after checking its password: the email is freed (kept in deleted_email), the
+// password and staff role are cleared, a Free subscription ends (cancelled, "Account deleted"), sessions end, extension
+// and bot codes are revoked, bot logins and proxies are deleted, open codes and links are void, and its sockets close.
+// Refused: the last enabled Owner (ErrLastOwner), a waiting or running bot order (ErrBotOrdersOpen), a paid
+// subscription (ErrPaidSubscription: Phase 4 cancels it at the payment provider first).
+func (s *Service) DeleteAccount(p Principal, ip, password string) error {
+	if err := s.checkIP(ip); err != nil {
+		return err
+	}
+	if err := s.confirmPassword(p.UserID, ip, password); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	uid := p.UserID
+	var staffRole sql.NullString
+	err = tx.QueryRow(`SELECT staff_role FROM users WHERE id = ? AND deleted_at IS NULL`, uid).Scan(&staffRole)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if staffRole.String == StaffOwner {
+		others, err := enabledOwnersExcept(tx, uid)
+		if err != nil {
+			return err
+		}
+		if others == 0 {
+			return ErrLastOwner
+		}
+	}
+	var open bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM bot_orders WHERE user_id = ? AND state IN ('waiting', 'running'))`, uid).Scan(&open); err != nil {
+		return err
+	}
+	if open {
+		return ErrBotOrdersOpen
+	}
+	cur, ok, err := s.currentSub(tx, uid)
+	if err != nil {
+		return err
+	}
+	if ok {
+		switch cur.state {
+		case StateTrialing, StateActive, StatePastDue:
+			return ErrPaidSubscription
+		}
+		if err := s.endSubscription(tx, cur.id, uid, StateCancelled, 0, "Account deleted"); err != nil {
+			return err
+		}
+	}
+	now := s.nowMs()
+	if _, err := tx.Exec(`UPDATE users SET deleted_at = ?, deleted_email = email, email = ?, password_hash = '!', staff_role = NULL,
+		role = ? WHERE id = ?`, now, fmt.Sprintf("deleted-%d@deleted.invalid", uid), RoleUser, uid); err != nil {
+		return err
+	}
+	codes, err := returningIDs(tx, `UPDATE extension_codes SET revoked_at = ?, code_enc = NULL WHERE user_id = ? AND revoked_at IS NULL
+		RETURNING id`, now, uid)
+	if err != nil {
+		return err
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`DELETE FROM sessions WHERE user_id = ?`, []any{uid}},
+		{`DELETE FROM bot_logins WHERE user_id = ?`, []any{uid}},
+		{`DELETE FROM bot_window_proxies WHERE user_id = ?`, []any{uid}}, // before the proxies they reference
+		{`DELETE FROM bot_proxies WHERE user_id = ?`, []any{uid}},
+		{`UPDATE email_codes SET superseded_at = ? WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, []any{now, uid}},
+		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
+		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, uid}},
+	} {
+		if _, err := tx.Exec(q.sql, q.args...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, id := range codes {
+		s.conns.CloseCode(id)
+	}
+	s.conns.CloseUser(uid)
+	return nil
 }

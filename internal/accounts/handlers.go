@@ -47,6 +47,7 @@ func (s *Service) Handler() http.Handler {
 	session("PUT /api/me/password", s.handleChangePassword)
 	session("POST /api/me/email", s.handleChangeEmail)
 	session("POST /api/me/email/verify", s.handleChangeEmailVerify)
+	session("POST /api/me/account/delete", s.handleDeleteAccount)
 
 	staff(PermInvites, "GET /api/admin/invites", s.handleListInvites)
 	staff(PermInvites, "POST /api/admin/invites", s.handleCreateInvite)
