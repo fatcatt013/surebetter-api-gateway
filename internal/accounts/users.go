@@ -35,7 +35,8 @@ func (s *Service) Register(ip, code, email, password string) (Principal, string,
 	return s.RegisterFrom(ClientInfo{IP: ip}, RegisterInput{Code: code, Email: email, Password: password})
 }
 
-// RegisterFrom uses up an invite and creates its user with the invite's role, signed in.
+// RegisterFrom uses up an invite and creates its user with the invite's role, signed in. An unverified account with the
+// email (an abandoned self sign-up) is taken over; a verified or disabled one answers ErrEmailTaken.
 // ip is rate-limited: unusable invite codes count as failures.
 func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, string, error) {
 	ip, code, email, password := c.IP, in.Code, in.Email, in.Password
@@ -92,15 +93,7 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 		return Principal{}, "", ErrInviteEmail
 	}
 	now := s.nowMs()
-	res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
-		email, hash, inv.role, now, now)
-	if isUnique(err) {
-		return Principal{}, "", ErrEmailTaken
-	}
-	if err != nil {
-		return Principal{}, "", err
-	}
-	uid, err := res.LastInsertId()
+	uid, err := s.registerRow(tx, email, hash, inv.role, now)
 	if err != nil {
 		return Principal{}, "", err
 	}
@@ -125,6 +118,44 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 		return Principal{}, "", err
 	}
 	return p, token, nil
+}
+
+// registerRow inserts the invite registration's user, or takes over an unverified, enabled account with the email:
+// the new password and role, the chosen plan and the earlier Terms acceptances cleared, its open codes void.
+func (s *Service) registerRow(tx querier, email, hash, role string, now int64) (int64, error) {
+	var uid int64
+	var verified, disabled sql.NullInt64
+	err := tx.QueryRow(`SELECT id, email_verified_at, disabled_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
+		Scan(&uid, &verified, &disabled)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
+			email, hash, role, now, now)
+		if isUnique(err) {
+			return 0, ErrEmailTaken
+		}
+		if err != nil {
+			return 0, err
+		}
+		return res.LastInsertId()
+	case err != nil:
+		return 0, err
+	case verified.Valid || disabled.Valid:
+		return 0, ErrEmailTaken
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE users SET password_hash = ?, role = ?, last_seen_at = ?, signup_plan = NULL WHERE id = ?`, []any{hash, role, now, uid}},
+		{`UPDATE email_codes SET superseded_at = ? WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, []any{now, uid}},
+		{`DELETE FROM terms_acceptances WHERE user_id = ?`, []any{uid}},
+	} {
+		if _, err := tx.Exec(q.sql, q.args...); err != nil {
+			return 0, err
+		}
+	}
+	return uid, nil
 }
 
 // UserInfo is one row of the admin user list.

@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -116,5 +117,55 @@ func TestResend_AlwaysSixtyAndCountedPerIP(t *testing.T) {
 	var locked *LockedError
 	if _, err := s.ResendCode("8.8.8.2", "nobody@example.com"); !errors.As(err, &locked) {
 		t.Fatalf("the 21st resend from one IP: %v", err)
+	}
+}
+
+// I5: an abandoned unverified sign-up does not block an invite registration of its email: the invite takes the row
+// over (new password, verified, the invite's gift) and voids its open codes. Verified or disabled rows stay 409.
+func TestRegister_InviteTakesOverAnUnverifiedAccount(t *testing.T) {
+	s, _, _ := newTestService(t)
+	openSignups(t, s)
+	in := validSignup("pending@example.com")
+	in.Password = "abandoned password 1"
+	in.Plan = "live"
+	if _, err := s.Signup("1.1.1.1", in); err != nil {
+		t.Fatal(err)
+	}
+	code := lastCode(t, s, "pending@example.com")
+	var pendingID int64
+	s.db.QueryRow(`SELECT id FROM users WHERE email = 'pending@example.com'`).Scan(&pendingID)
+	inv, _ := s.CreateInvite(0, RoleUser)
+	p, token, err := s.Register("2.2.2.2", inv.Code, "pending@example.com", testPassword)
+	if err != nil || token == "" || p.UserID != pendingID {
+		t.Fatalf("register over the pending row: %+v %v", p, err)
+	}
+	var verified, plan sql.NullString
+	var subs, openCodes int
+	s.db.QueryRow(`SELECT email_verified_at, signup_plan FROM users WHERE id = ?`, pendingID).Scan(&verified, &plan)
+	s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND state = 'free' AND ended_at IS NULL`, pendingID).Scan(&subs)
+	s.db.QueryRow(`SELECT COUNT(*) FROM email_codes WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, pendingID).Scan(&openCodes)
+	if !verified.Valid || plan.Valid || subs != 1 || openCodes != 0 {
+		t.Fatalf("verified %v, plan %v, free subscriptions %d, open codes %d", verified, plan, subs, openCodes)
+	}
+	if _, _, err := s.VerifyEmail(ClientInfo{IP: "3.3.3.3"}, "pending@example.com", code, "abandoned password 1"); !errors.Is(err, ErrCodeInvalid) {
+		t.Fatalf("the old code: %v", err)
+	}
+	if _, _, err := s.Login("3.3.3.3", "pending@example.com", "abandoned password 1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("the abandoned password: %v", err)
+	}
+	if _, _, err := s.Login("3.3.3.3", "pending@example.com", testPassword); err != nil {
+		t.Fatalf("the invite's password: %v", err)
+	}
+	inv2, _ := s.CreateInvite(0, RoleUser)
+	if _, _, err := s.Register("2.2.2.2", inv2.Code, "pending@example.com", testPassword); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("a verified account: %v", err)
+	}
+	off, _ := mustUser(t, s, "off@example.com", RoleUser)
+	s.SetDisabled(0, off.UserID, true)
+	if _, err := s.db.Exec(`UPDATE users SET email_verified_at = NULL WHERE id = ?`, off.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Register("2.2.2.2", inv2.Code, "off@example.com", testPassword); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("a disabled account: %v", err)
 	}
 }
