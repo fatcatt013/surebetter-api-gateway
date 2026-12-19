@@ -8,6 +8,10 @@ import (
 
 const ResetTTL = 24 * time.Hour
 
+// ErrUserUnverified: a staff reset code for an account whose email is not verified (the code goes to the staff member,
+// not the mailbox, so it would prove no ownership).
+var ErrUserUnverified = errors.New("user_unverified")
+
 // NewReset is returned once, when an admin issues a password reset.
 type NewReset struct {
 	Code      string `json:"code"`
@@ -15,14 +19,19 @@ type NewReset struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
-// CreateReset issues a one-time password reset code for userID.
+// CreateReset issues a one-time password reset code for userID; ErrUserUnverified for an account whose email is not
+// verified.
 func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, userID).Scan(&n); err != nil {
+	var verified sql.NullInt64
+	err := s.db.QueryRow(`SELECT email_verified_at FROM users WHERE id = ?`, userID).Scan(&verified)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NewReset{}, ErrNotFound
+	}
+	if err != nil {
 		return NewReset{}, err
 	}
-	if n == 0 {
-		return NewReset{}, ErrNotFound
+	if !verified.Valid {
+		return NewReset{}, ErrUserUnverified
 	}
 	code := newShortCode()
 	now := s.nowMs()
@@ -46,20 +55,21 @@ func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
 	return NewReset{Code: code, Path: "/app/reset?code=" + code, ExpiresAt: exp}, nil
 }
 
-// resetByCode finds a reset code; usable = not used, not expired, and the user not disabled.
+// resetByCode finds a reset code; usable = not used, not expired, and the user enabled with a verified email (a staff
+// code proves no ownership of the mailbox, so it never verifies or takes over a pending account).
 func (s *Service) resetByCode(q querier, code string) (id, userID int64, email string, usable bool, err error) {
 	var exp int64
-	var used, disabled sql.NullInt64
-	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at FROM reset_codes r
+	var used, disabled, verified sql.NullInt64
+	err = q.QueryRow(`SELECT r.id, r.user_id, u.email, r.expires_at, r.used_at, u.disabled_at, u.email_verified_at FROM reset_codes r
 		JOIN users u ON u.id = r.user_id WHERE r.code_hash = ?`, hashSecret(normalizeCode(code))).
-		Scan(&id, &userID, &email, &exp, &used, &disabled)
+		Scan(&id, &userID, &email, &exp, &used, &disabled, &verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, "", false, nil
 	}
 	if err != nil {
 		return 0, 0, "", false, err
 	}
-	return id, userID, email, !used.Valid && !disabled.Valid && s.nowMs() < exp, nil
+	return id, userID, email, !used.Valid && !disabled.Valid && verified.Valid && s.nowMs() < exp, nil
 }
 
 // CheckReset returns the email a usable reset code belongs to (for the "New password" page).
@@ -84,8 +94,8 @@ func (s *Service) ResetPassword(ip, code, password string) (Principal, string, e
 	return s.ResetPasswordFrom(ClientInfo{IP: ip}, code, password)
 }
 
-// ResetPasswordFrom sets a new password from a reset code, ends the user's sessions, closes their
-// sockets and starts a new session.
+// ResetPasswordFrom sets a new password from a reset code, voids the account's open emailed links, ends the user's
+// sessions, closes their sockets and starts a new session.
 func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Principal, string, error) {
 	ip := c.IP
 	if err := s.checkIP(ip); err != nil {
@@ -134,6 +144,7 @@ func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Princi
 	}{
 		{`UPDATE users SET password_hash = ? WHERE id = ?`, []any{hash, uid}},
 		{`UPDATE reset_codes SET used_at = ? WHERE id = ?`, []any{now, rid}},
+		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
 		{`DELETE FROM sessions WHERE user_id = ?`, []any{uid}},
 	} {
 		if _, err := tx.Exec(q.sql, q.args...); err != nil {

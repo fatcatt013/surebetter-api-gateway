@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -16,17 +17,18 @@ const (
 	resetLinksPerHour = 5
 )
 
-// isLinkToken reports whether code is an emailed reset token (64 lower-case hex), not a staff code.
-func isLinkToken(code string) bool {
+// linkToken lower-cases and trims code and reports whether it is an emailed reset token (64 hex), not a staff code.
+func linkToken(code string) (string, bool) {
+	code = strings.ToLower(strings.TrimSpace(code))
 	if len(code) != 64 {
-		return false
+		return code, false
 	}
 	for i := 0; i < len(code); i++ {
 		if c := code[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
+			return code, false
 		}
 	}
-	return true
+	return code, true
 }
 
 // Forgot emails a reset link to an enabled, verified account and answers the same for every email: the seconds until

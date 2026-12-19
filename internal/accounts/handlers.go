@@ -157,8 +157,8 @@ func (s *Service) handleResetCheck(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	if code := strings.TrimSpace(in.Code); isLinkToken(code) {
-		chk, err := s.CheckResetLink(clientIP(r), code)
+	if tok, ok := linkToken(in.Code); ok {
+		chk, err := s.CheckResetLink(clientIP(r), tok)
 		if err != nil {
 			writeServiceError(w, err)
 			return
@@ -186,8 +186,8 @@ func (s *Service) handleReset(w http.ResponseWriter, r *http.Request) {
 	var p Principal
 	var token string
 	var err error
-	if code := strings.TrimSpace(in.Code); isLinkToken(code) {
-		p, token, err = s.ResetWithLink(clientInfo(r), code, in.Password)
+	if tok, ok := linkToken(in.Code); ok {
+		p, token, err = s.ResetWithLink(clientInfo(r), tok, in.Password)
 	} else {
 		p, token, err = s.ResetPasswordFrom(clientInfo(r), in.Code, in.Password)
 	}
