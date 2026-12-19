@@ -341,6 +341,7 @@ func writePlanDetails(q querier, id int64, in PlanInput, ents Entitlements) erro
 
 // CreatePlan adds a plan at the end of the order, audited (plan.created). Most popular moves to it when set.
 func (s *Service) CreatePlan(a Actor, in PlanInput) (PlanView, error) {
+	defer s.clearPublicPlans()
 	ents, err := in.check()
 	if err != nil {
 		return PlanView{}, err
@@ -389,6 +390,7 @@ func (s *Service) CreatePlan(a Actor, in PlanInput) (PlanView, error) {
 // (plan.updated). New prices apply to new subscriptions only (a subscription keeps its locked price); new entitlements
 // apply to every current subscriber at once. An archived plan is refused (restore it first).
 func (s *Service) UpdatePlan(a Actor, id int64, in PlanInput) (PlanView, error) {
+	defer s.clearPublicPlans()
 	ents, err := in.check()
 	if err != nil {
 		return PlanView{}, err
@@ -470,6 +472,7 @@ func planSubscribers(q rowsQuerier, id int64) ([]int64, error) {
 // end of the order) plan id, audited (plan.archived / plan.restored). Archiving an archived plan or restoring an
 // offered one changes nothing.
 func (s *Service) SetPlanArchived(a Actor, id int64, archive bool) (PlanView, error) {
+	defer s.clearPublicPlans()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return PlanView{}, err
@@ -511,6 +514,7 @@ func (s *Service) SetPlanArchived(a Actor, id int64, archive bool) (PlanView, er
 // ReorderPlans sets the order of the offered (not archived) plans: ids must list each of them once (FieldError "ids"
 // otherwise). Audited (plan.reordered, the names in their new order).
 func (s *Service) ReorderPlans(a Actor, ids []int64) error {
+	defer s.clearPublicPlans()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err

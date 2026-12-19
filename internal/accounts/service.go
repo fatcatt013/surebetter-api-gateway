@@ -132,6 +132,7 @@ type Service struct {
 	brevoSecret   string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
 	bg            sync.WaitGroup                 // background work started by requests (Forgot's link)
 	bgHook        func()                         // tests: runs first in each background job
+	public        publicCache                    // GET /api/public/plans, 30 s (public.go)
 }
 
 // background runs f in its own goroutine (the request has already been answered); waitBackground waits for every job.

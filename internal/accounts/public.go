@@ -3,6 +3,8 @@ package accounts
 import (
 	"math"
 	"net/http"
+	"sync"
+	"time"
 )
 
 // PublicPlan is one plan as guests see it on /plans.
@@ -38,8 +40,53 @@ type PublicPlans struct {
 	Legal      PublicLegal  `json:"legal"`
 }
 
-// PublicPlans lists the plans a guest may choose: public, not archived, with a monthly price, in their order.
+// publicPlansTTL is how long GET /api/public/plans is served from memory (an unauthenticated route: the cache keeps a
+// flood of guests off SQLite). Plan, settings and Terms writes clear it at once.
+const publicPlansTTL = 30 * time.Second
+
+// publicCache holds the last PublicPlans answer. gen grows at each clear, so a read that started before a write is never
+// stored after it.
+type publicCache struct {
+	mu  sync.Mutex
+	gen uint64
+	at  time.Time
+	val *PublicPlans
+}
+
+// clearPublicPlans drops the cached /api/public/plans answer (deferred by every plan, settings and Terms write, so it
+// runs after the commit).
+func (s *Service) clearPublicPlans() {
+	s.public.mu.Lock()
+	s.public.gen++
+	s.public.val = nil
+	s.public.mu.Unlock()
+}
+
+// PublicPlans is the guests' plan list, from the 30 s cache when it is fresh.
 func (s *Service) PublicPlans() (PublicPlans, error) {
+	c := &s.public
+	c.mu.Lock()
+	if c.val != nil && s.now().Sub(c.at) < publicPlansTTL {
+		v := *c.val
+		c.mu.Unlock()
+		return v, nil
+	}
+	gen := c.gen
+	c.mu.Unlock()
+	v, err := s.readPublicPlans()
+	if err != nil {
+		return v, err
+	}
+	c.mu.Lock()
+	if c.gen == gen {
+		c.val, c.at = &v, s.now()
+	}
+	c.mu.Unlock()
+	return v, nil
+}
+
+// readPublicPlans lists the plans a guest may choose: public, not archived, with a monthly price, in their order.
+func (s *Service) readPublicPlans() (PublicPlans, error) {
 	set, err := s.Settings()
 	if err != nil {
 		return PublicPlans{}, err

@@ -113,6 +113,7 @@ func listLabel(v []string) string {
 
 // UpdateSettings writes the settings in changes, one audit row per changed setting (settings.updated).
 func (s *Service) UpdateSettings(a Actor, in SettingsInput) (AdminSettings, error) {
+	defer s.clearPublicPlans()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return AdminSettings{}, err
@@ -177,6 +178,7 @@ var termsLabels = map[string]string{"terms": "Terms", "privacy": "Privacy notice
 // PublishTerms records a new version of a legal document (kind terms, privacy, withdrawal; version 1–20 characters;
 // url "" or an https:// or site path), audited (terms.published). ErrVersionExists for a version already recorded.
 func (s *Service) PublishTerms(a Actor, kind, version, url string) (TermsVersion, error) {
+	defer s.clearPublicPlans()
 	label, ok := termsLabels[kind]
 	if !ok {
 		return TermsVersion{}, &FieldError{Field: "kind"}
