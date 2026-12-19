@@ -1,9 +1,11 @@
 package accounts
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -156,5 +158,66 @@ func TestHTTP_ChangeEmailToAnotherAddressWithinTheMinute(t *testing.T) {
 	s.db.QueryRow(`SELECT COUNT(*), MAX(email) FROM email_codes WHERE purpose = 'email_change' AND used_at IS NULL AND superseded_at IS NULL`).Scan(&open, &to)
 	if open != 1 || to != "b@example.com" {
 		t.Fatalf("open codes %d to %s", open, to)
+	}
+}
+
+// I4 (review 2): a pending (unverified) sign-up does not block an email change: the address counts as free at start,
+// and the verify takes it over, releasing the stale row (soft-deleted under a placeholder) in the same transaction.
+func TestChangeEmail_TakesOverAPendingSignup(t *testing.T) {
+	s, _, _ := newTestService(t)
+	openSignups(t, s)
+	p, _ := mustUser(t, s, "old@example.com", RoleUser)
+	pending := validSignup("pending@example.com")
+	pending.Password = "pending password 1"
+	if _, err := s.Signup("1.1.1.1", pending); err != nil {
+		t.Fatal(err)
+	}
+	signupCode := lastCode(t, s, "pending@example.com")
+	var pendingID int64
+	s.db.QueryRow(`SELECT id FROM users WHERE email = 'pending@example.com'`).Scan(&pendingID)
+	if _, err := s.ChangeEmailStart(p, "9.9.9.9", "pending@example.com", testPassword); err != nil {
+		t.Fatalf("start to a pending address: %v", err)
+	}
+	np, err := s.ChangeEmailVerify(p, "9.9.9.9", lastCode(t, s, "pending@example.com"))
+	if err != nil || np.Email != "pending@example.com" {
+		t.Fatalf("verify: %+v %v", np, err)
+	}
+	var email string
+	var deletedAt sql.NullInt64
+	var openCodes int
+	s.db.QueryRow(`SELECT email, deleted_at FROM users WHERE id = ?`, pendingID).Scan(&email, &deletedAt)
+	s.db.QueryRow(`SELECT COUNT(*) FROM email_codes WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, pendingID).Scan(&openCodes)
+	if !strings.HasSuffix(email, "@deleted.invalid") || !deletedAt.Valid || openCodes != 0 {
+		t.Fatalf("the stale row: %q %v, open codes %d", email, deletedAt, openCodes)
+	}
+	if _, _, err := s.VerifyEmail(ClientInfo{IP: "2.2.2.2"}, "pending@example.com", signupCode, "pending password 1"); !errors.Is(err, ErrCodeInvalid) {
+		t.Fatalf("the pending sign-up's code: %v", err)
+	}
+	if _, _, err := s.Login("2.2.2.2", "pending@example.com", testPassword); err != nil {
+		t.Fatalf("log in with the new address: %v", err)
+	}
+}
+
+// I4 (review 2): email_taken answers at the start count per account and per IP (10 an hour), so the step cannot be
+// used to list registered emails.
+func TestChangeEmail_TakenAnswersAreLimited(t *testing.T) {
+	s, _, _ := newTestService(t)
+	p, _ := mustUser(t, s, "a@example.com", RoleUser)
+	q, _ := mustUser(t, s, "b@example.com", RoleUser)
+	for i := 0; i < 10; i++ {
+		mustUser(t, s, fmt.Sprintf("t%d@example.com", i), RoleUser)
+		if _, err := s.ChangeEmailStart(p, "9.9.9.9", fmt.Sprintf("t%d@example.com", i), testPassword); !errors.Is(err, ErrEmailTaken) {
+			t.Fatalf("taken %d: %v", i, err)
+		}
+	}
+	var locked *LockedError
+	if _, err := s.ChangeEmailStart(p, "9.9.9.8", "free@example.com", testPassword); !errors.As(err, &locked) {
+		t.Fatalf("the account after 10 taken: %v", err)
+	}
+	if _, err := s.ChangeEmailStart(q, "9.9.9.9", "free@example.com", testPassword); !errors.As(err, &locked) {
+		t.Fatalf("the IP after 10 taken: %v", err)
+	}
+	if _, err := s.ChangeEmailStart(q, "9.9.9.7", "free@example.com", testPassword); err != nil {
+		t.Fatalf("another account from another IP: %v", err)
 	}
 }

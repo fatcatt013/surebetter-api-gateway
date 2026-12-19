@@ -96,7 +96,9 @@ func (s *Service) ChangePassword(p Principal, ip, current, password string) erro
 }
 
 // ChangeEmailStart checks p's password and the new address (free, different) and emails a 6-digit code to it (the
-// sign-up code rules; within the minute nothing new is sent and the timers of the code already out are returned).
+// sign-up code rules; within the minute nothing new is sent and the timers of the code already out are returned, or
+// TooSoonError when that code went to another address). An address held only by a pending sign-up counts as free.
+// email_taken answers count per account and per IP (10 an hour, then 429 locked for an hour).
 func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (codeSent, error) {
 	if err := s.checkIP(ip); err != nil {
 		return codeSent{}, err
@@ -111,17 +113,58 @@ func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (cod
 	if err := s.confirmPassword(p.UserID, ip, password); err != nil {
 		return codeSent{}, err
 	}
+	keys := []string{"u:" + strconv.FormatInt(p.UserID, 10), "ip:" + ipKey(ip)}
+	for _, k := range keys {
+		if ok, wait := s.takenLimit.check(k); !ok {
+			return codeSent{}, &LockedError{RetryAfter: wait}
+		}
+	}
+	// A pending sign-up (unverified, enabled) does not hold its address: whoever proves the mailbox gets it (verify).
 	var taken bool
-	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ?)`, email).Scan(&taken); err != nil {
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ?
+		AND (email_verified_at IS NOT NULL OR disabled_at IS NOT NULL OR deleted_at IS NOT NULL))`, email).Scan(&taken); err != nil {
 		return codeSent{}, err
 	}
 	if taken {
+		for _, k := range keys {
+			s.takenLimit.fail(k)
+		}
 		return codeSent{}, ErrEmailTaken
 	}
 	return s.sendCode(p.UserID, PurposeEmailChange, email)
 }
 
-// ChangeEmailVerify checks the email-change code and moves p's account to the new address (verified). Attempts count
+// releasePendingEmail frees email for userID's email change: an unverified, enabled sign-up holding it is released in
+// q (soft-deleted under a placeholder, like a deleted account: many tables reference users, so the row stays), its open
+// codes and staff reset codes void. A verified or disabled holder is left alone (the UPDATE then fails UNIQUE).
+func (s *Service) releasePendingEmail(q querier, userID int64, email string, now int64) error {
+	var id int64
+	err := q.QueryRow(`SELECT id FROM users WHERE email = ? AND id <> ? AND deleted_at IS NULL AND email_verified_at IS NULL
+		AND disabled_at IS NULL`, email, userID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, st := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE users SET deleted_at = ?, deleted_email = email, email = ?, password_hash = '!', signup_plan = NULL WHERE id = ?`,
+			[]any{now, deletedPlaceholder(id), id}},
+		{`UPDATE email_codes SET superseded_at = ? WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, []any{now, id}},
+		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, id}},
+	} {
+		if _, err := q.Exec(st.sql, st.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ChangeEmailVerify checks the email-change code and moves p's account to the new address (verified), releasing a
+// pending sign-up that holds it and voiding open reset links. Attempts count
 // as in VerifyEmail (each request on ip, each comparison on the code); an address taken meanwhile answers ErrEmailTaken.
 func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, error) {
 	if ok, wait := s.codeIPLimit.take(ip); !ok {
@@ -140,6 +183,9 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
+	if err := s.releasePendingEmail(tx, p.UserID, try.email, now); err != nil {
+		return Principal{}, err
+	}
 	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?`, try.email, now, p.UserID)
 	if isUnique(err) {
 		return Principal{}, ErrEmailTaken

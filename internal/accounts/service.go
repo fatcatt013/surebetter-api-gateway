@@ -120,6 +120,7 @@ type Service struct {
 	codeIPLimit   *limiter // wrong 6-digit codes per IP: 20 in 15 min
 	forgotIPLimit *limiter // forgot-password requests per IP: 10 an hour
 	pwLimit       *limiter // wrong current passwords per account (change password, change email, delete): 10 an hour
+	takenLimit    *limiter // email_taken answers of a change-email start, per account ("u:id") and IP ("ip:key"): 10 an hour
 	tickets       *tickets
 	stateHook     func(userID int64, key string) // SetStateHook; nil = none
 	codes         CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
@@ -169,6 +170,7 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 		codeIPLimit:   newLimiter(20, 15*time.Minute, 15*time.Minute, now),
 		forgotIPLimit: newLimiter(10, time.Hour, time.Hour, now),
 		pwLimit:       newLimiter(10, time.Hour, 15*time.Minute, now),
+		takenLimit:    newLimiter(10, time.Hour, time.Hour, now),
 		tickets:       newTickets(30*time.Second, now),
 		mailer:        LogMailer{},
 		mailWake:      make(chan struct{}, 1),
