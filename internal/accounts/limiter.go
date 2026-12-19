@@ -39,10 +39,30 @@ func (l *limiter) check(key string) (bool, time.Duration) {
 	return true, 0
 }
 
+// take checks and counts key in one step: when key is locked it answers false and the time left and counts nothing;
+// otherwise it counts one attempt (which may start the lock) and answers true. Use it to count an attempt before the
+// work it guards, so parallel requests cannot all pass the check before any of them is counted.
+func (l *limiter) take(key string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.entries[key]; e != nil {
+		if now := l.now(); now.Before(e.lockedUntil) {
+			return false, e.lockedUntil.Sub(now)
+		}
+	}
+	l.record(key)
+	return true, 0
+}
+
 // fail records a failure for key.
 func (l *limiter) fail(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.record(key)
+}
+
+// record counts one failure for key (l.mu held).
+func (l *limiter) record(key string) {
 	now := l.now()
 	e := l.entries[key]
 	if e != nil && now.Before(e.lockedUntil) {

@@ -185,10 +185,10 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, nil
 }
 
-// VerifyEmail checks a sign-up code and, when it is right, marks the email verified and signs the account in. Wrong
-// codes count for the code (5) and for c.IP (20 in 15 min).
+// VerifyEmail checks a sign-up code and, when it is right, marks the email verified and signs the account in. Every
+// request counts on c.IP (20 in 15 min) before any work; every comparison spends one of the code's 5 attempts.
 func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, string, error) {
-	if ok, wait := s.codeIPLimit.check(c.IP); !ok {
+	if ok, wait := s.codeIPLimit.take(c.IP); !ok {
 		return Principal{}, "", &LockedError{RetryAfter: wait}
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -197,7 +197,6 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, stri
 	err := s.db.QueryRow(`SELECT id, email, role, email_verified_at, disabled_at, onboarded_at FROM users
 		WHERE email = ? AND deleted_at IS NULL`, email).Scan(&p.UserID, &p.Email, &p.Role, &verified, &disabled, &onboarded)
 	if errors.Is(err, sql.ErrNoRows) {
-		s.codeIPLimit.fail(c.IP)
 		return Principal{}, "", ErrCodeInvalid
 	}
 	if err != nil {
@@ -209,23 +208,20 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code string) (Principal, stri
 	if disabled.Valid {
 		return Principal{}, "", ErrDisabled
 	}
+	try, err := s.tryCode(p.UserID, PurposeSignup, code)
+	if err != nil {
+		return Principal{}, "", err
+	}
+	if !try.right {
+		return Principal{}, "", try.wrong()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Principal{}, "", err
 	}
 	defer tx.Rollback()
-	id, _, err := s.checkCode(tx, p.UserID, PurposeSignup, code)
-	var wrong *CodeWrongError
-	if errors.As(err, &wrong) {
-		tx.Rollback() // one connection: end the transaction before codeFailed writes
-		s.codeIPLimit.fail(c.IP)
-		return Principal{}, "", s.codeFailed(id)
-	}
-	if err != nil {
-		return Principal{}, "", err
-	}
 	now := s.nowMs()
-	if _, err := tx.Exec(`UPDATE email_codes SET used_at = ? WHERE id = ?`, now, id); err != nil {
+	if err := useCode(tx, try.id, now); err != nil {
 		return Principal{}, "", err
 	}
 	if _, err := tx.Exec(`UPDATE users SET email_verified_at = ?, last_seen_at = ? WHERE id = ?`, now, now, p.UserID); err != nil {

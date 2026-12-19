@@ -133,43 +133,75 @@ func (s *Service) sendCode(userID int64, purpose, email string) (codeSent, error
 	return sent, nil
 }
 
-// checkCode compares code with userID's open code for purpose (the newest, not used, not superseded) and returns its
-// id and email. It writes nothing: on a CodeWrongError the caller ends its transaction and calls codeFailed(id).
-func (s *Service) checkCode(q querier, userID int64, purpose, code string) (int64, string, error) {
-	var id, expires int64
-	var email, hash, salt string
-	var attempts int
-	err := q.QueryRow(`SELECT id, email, code_hash, salt, attempts, expires_at FROM email_codes
-		WHERE user_id = ? AND purpose = ? AND used_at IS NULL AND superseded_at IS NULL ORDER BY id DESC LIMIT 1`, userID, purpose).
-		Scan(&id, &email, &hash, &salt, &attempts, &expires)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", ErrCodeInvalid
-	}
-	if err != nil {
-		return 0, "", err
-	}
-	switch {
-	case attempts >= codeAttempts:
-		return id, email, ErrCodeLocked
-	case s.nowMs() >= expires:
-		return id, email, ErrCodeExpired
-	}
-	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
-	if subtle.ConstantTimeCompare([]byte(hashSecret(salt+":"+code)), []byte(hash)) != 1 {
-		return id, email, &CodeWrongError{AttemptsLeft: codeAttempts - attempts - 1}
-	}
-	return id, email, nil
+// codeTry is one counted attempt on an open code: its id, the address it went to, the attempts spent on it (this one
+// included) and whether the code was right.
+type codeTry struct {
+	id       int64
+	email    string
+	attempts int
+	right    bool
 }
 
-// codeFailed counts a wrong attempt on code id (outside every transaction): CodeWrongError with the attempts left, or
-// ErrCodeLocked after the fifth.
-func (s *Service) codeFailed(id int64) error {
-	var attempts int
-	if err := s.db.QueryRow(`UPDATE email_codes SET attempts = attempts + 1 WHERE id = ? RETURNING attempts`, id).Scan(&attempts); err != nil {
-		return err
-	}
-	if attempts >= codeAttempts {
+// wrong is the answer to a wrong attempt: CodeWrongError with the attempts left, or ErrCodeLocked after the fifth.
+func (t codeTry) wrong() error {
+	if t.attempts >= codeAttempts {
 		return ErrCodeLocked
 	}
-	return &CodeWrongError{AttemptsLeft: codeAttempts - attempts}
+	return &CodeWrongError{AttemptsLeft: codeAttempts - t.attempts}
+}
+
+// tryCode spends one attempt on userID's open code for purpose (the newest, not used, not superseded) and then compares
+// code with it. The attempt is counted and committed before the comparison by one conditional statement (attempts < 5),
+// so parallel guesses get at most 5 comparisons per code. ErrCodeInvalid: no open code; ErrCodeLocked: the 5 attempts
+// are spent; ErrCodeExpired. A right code is not used yet: the caller marks it with useCode in its own transaction.
+func (s *Service) tryCode(userID int64, purpose, code string) (codeTry, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return codeTry{}, err
+	}
+	defer tx.Rollback()
+	var t codeTry
+	var expires int64
+	err = tx.QueryRow(`SELECT id, attempts, expires_at FROM email_codes
+		WHERE user_id = ? AND purpose = ? AND used_at IS NULL AND superseded_at IS NULL ORDER BY id DESC LIMIT 1`, userID, purpose).
+		Scan(&t.id, &t.attempts, &expires)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return codeTry{}, ErrCodeInvalid
+	case err != nil:
+		return codeTry{}, err
+	case t.attempts >= codeAttempts:
+		return codeTry{}, ErrCodeLocked
+	case s.nowMs() >= expires:
+		return codeTry{}, ErrCodeExpired
+	}
+	var hash, salt string
+	err = tx.QueryRow(`UPDATE email_codes SET attempts = attempts + 1 WHERE id = ? AND attempts < ? RETURNING attempts, email, code_hash, salt`,
+		t.id, codeAttempts).Scan(&t.attempts, &t.email, &hash, &salt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return codeTry{}, ErrCodeLocked
+	}
+	if err != nil {
+		return codeTry{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return codeTry{}, err
+	}
+	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
+	t.right = subtle.ConstantTimeCompare([]byte(hashSecret(salt+":"+code)), []byte(hash)) == 1
+	return t, nil
+}
+
+// useCode marks code id used inside q; ErrCodeInvalid when it was used or superseded since tryCode read it.
+func useCode(q querier, id, now int64) error {
+	res, err := q.Exec(`UPDATE email_codes SET used_at = ? WHERE id = ? AND used_at IS NULL AND superseded_at IS NULL`, now, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrCodeInvalid
+	}
+	return nil
 }

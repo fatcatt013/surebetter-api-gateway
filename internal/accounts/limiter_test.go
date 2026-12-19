@@ -1,6 +1,8 @@
 package accounts
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -70,4 +72,41 @@ func TestLimiter_FailuresDuringLockDoNotExtendIt(t *testing.T) {
 	if ok, _ := l.check("k"); !ok {
 		t.Fatal("failures recorded while locked must not extend the lock")
 	}
+}
+
+func TestLimiter_TakeChecksAndCountsAtOnce(t *testing.T) {
+	clk := newClock()
+	l := newLimiter(5, 15*time.Minute, 15*time.Minute, clk.now)
+	var allowed atomic.Int64
+	parallel(200, func(int) {
+		if ok, _ := l.take("k"); ok {
+			allowed.Add(1)
+		}
+	})
+	if n := allowed.Load(); n != 5 {
+		t.Fatalf("200 parallel takes let %d through, want 5", n)
+	}
+	if ok, wait := l.take("k"); ok || wait != 15*time.Minute {
+		t.Fatalf("locked: ok=%v wait=%v", ok, wait)
+	}
+	clk.advance(15 * time.Minute)
+	if ok, _ := l.take("k"); !ok {
+		t.Fatal("the lock must end after 15 minutes")
+	}
+}
+
+// parallel runs f(0..n-1) in n goroutines released together and waits for all of them.
+func parallel(n int, f func(i int)) {
+	var start, done sync.WaitGroup
+	start.Add(1)
+	done.Add(n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer done.Done()
+			start.Wait()
+			f(i)
+		}(i)
+	}
+	start.Done()
+	done.Wait()
 }

@@ -111,42 +111,39 @@ func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (cod
 	return s.sendCode(p.UserID, PurposeEmailChange, email)
 }
 
-// ChangeEmailVerify checks the email-change code and moves p's account to the new address (verified). Wrong codes count
-// as in VerifyEmail; an address taken meanwhile answers ErrEmailTaken.
+// ChangeEmailVerify checks the email-change code and moves p's account to the new address (verified). Attempts count
+// as in VerifyEmail (each request on ip, each comparison on the code); an address taken meanwhile answers ErrEmailTaken.
 func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, error) {
-	if ok, wait := s.codeIPLimit.check(ip); !ok {
+	if ok, wait := s.codeIPLimit.take(ip); !ok {
 		return Principal{}, &LockedError{RetryAfter: wait}
+	}
+	try, err := s.tryCode(p.UserID, PurposeEmailChange, code)
+	if err != nil {
+		return Principal{}, err
+	}
+	if !try.right {
+		return Principal{}, try.wrong()
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Principal{}, err
 	}
 	defer tx.Rollback()
-	id, email, err := s.checkCode(tx, p.UserID, PurposeEmailChange, code)
-	var wrong *CodeWrongError
-	if errors.As(err, &wrong) {
-		tx.Rollback()
-		s.codeIPLimit.fail(ip)
-		return Principal{}, s.codeFailed(id)
-	}
-	if err != nil {
-		return Principal{}, err
-	}
 	now := s.nowMs()
-	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?`, email, now, p.UserID)
+	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?`, try.email, now, p.UserID)
 	if isUnique(err) {
 		return Principal{}, ErrEmailTaken
 	}
 	if err != nil {
 		return Principal{}, err
 	}
-	if _, err := tx.Exec(`UPDATE email_codes SET used_at = ? WHERE id = ?`, now, id); err != nil {
+	if err := useCode(tx, try.id, now); err != nil {
 		return Principal{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Principal{}, err
 	}
-	p.Email = email
+	p.Email = try.email
 	return p, nil
 }
 
