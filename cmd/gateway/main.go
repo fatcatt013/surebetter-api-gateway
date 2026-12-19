@@ -851,8 +851,8 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 		}
 		gate.track(client)
 		defer gate.untrack(client)
-		if !gate.stillValid(principal) {
-			conn.Close(websocket.StatusPolicyViolation, "signed out")
+		if err := gate.stillValid(principal); err != nil {
+			conn.Close(websocket.StatusPolicyViolation, invalidClose(err))
 			return
 		}
 		// A plan change between admit and track missed this socket (AccessChanged walks the registry): decide it

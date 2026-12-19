@@ -64,12 +64,21 @@ func (g *wsGate) track(c *Client) {
 }
 
 // stillValid re-checks a principal after track(), closing the window in which a logout could
-// have run between admit and registration. Zero principals and nil gates are always valid.
-func (g *wsGate) stillValid(p accounts.Principal) bool {
+// have run between admit and registration. Zero principals and nil gates are always valid. A non-nil error is the
+// reason: accounts.ErrPlanRequired when an extension code's plan lost extension, anything else = signed out.
+func (g *wsGate) stillValid(p accounts.Principal) error {
 	if g == nil || g.acc == nil || p.UserID == 0 {
-		return true
+		return nil
 	}
-	return g.acc.StillValid(p)
+	return g.acc.Validity(p)
+}
+
+// invalidClose is the close reason for a principal stillValid refused.
+func invalidClose(err error) string {
+	if errors.Is(err, accounts.ErrPlanRequired) {
+		return "plan ended"
+	}
+	return "signed out"
 }
 
 // recheck re-reads the plan of a socket that gate.track just registered (connRegistry.recheck): need and feed came from

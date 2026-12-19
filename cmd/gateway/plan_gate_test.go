@@ -455,6 +455,17 @@ func TestPlan_ChangeBetweenAdmitAndTrackStillReachesTheSocket(t *testing.T) {
 	expectClosedBy(t, open("/ws/value", cookie(tok)), websocket.StatusPolicyViolation, "value socket that lost value bets in the window")
 
 	setPlan(t, db, uid, "pro")
+	extCode := newCode(t, srv, tok, "extension")
+	changeOnce("") // extension lost between admit and track: the reason is the plan, not a sign-out
+	extConn := open("/ws?ticket="+wsTicket(t, srv, extCode), nil)
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+	_, _, rerr := extConn.Read(rctx)
+	if websocket.CloseStatus(rerr) != websocket.StatusPolicyViolation || !strings.Contains(rerr.Error(), "plan ended") {
+		t.Fatalf("extension socket whose plan ended in the window: %v, want 1008 plan ended", rerr)
+	}
+
+	setPlan(t, db, uid, "pro")
 	changeOnce("live") // bots lost: the bot socket stays open, the user is paused
 	bot := open("/ws?ticket="+wsTicket(t, srv, botCode)+"&feed=0&bot=1", nil)
 	var s int

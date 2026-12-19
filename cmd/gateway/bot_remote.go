@@ -1077,8 +1077,8 @@ func (b *botHub) remoteAgentHandler(gate *wsGate) http.HandlerFunc {
 		client := &Client{conn: conn, principal: p} // needs nothing: the agent's sockets stay open without bots (needOf)
 		gate.track(client)
 		defer gate.untrack(client)
-		if !gate.stillValid(p) {
-			conn.Close(websocket.StatusPolicyViolation, "signed out")
+		if err := gate.stillValid(p); err != nil {
+			conn.Close(websocket.StatusPolicyViolation, invalidClose(err))
 			return
 		}
 		if v, bad := gate.recheck(client); bad { // a plan change between admit and track
@@ -1176,8 +1176,8 @@ func (b *botHub) remoteViewHandler(gate *wsGate) http.HandlerFunc {
 		client := &Client{conn: conn, principal: p, need: accounts.EntBots} // a plan without bots closes it 1008
 		gate.track(client)
 		defer gate.untrack(client)
-		if !gate.stillValid(p) {
-			conn.Close(websocket.StatusPolicyViolation, "signed out")
+		if err := gate.stillValid(p); err != nil {
+			conn.Close(websocket.StatusPolicyViolation, invalidClose(err))
 			return
 		}
 		if v, bad := gate.recheck(client); bad { // a plan change between admit and track

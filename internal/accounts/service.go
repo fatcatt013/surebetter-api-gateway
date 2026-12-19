@@ -219,6 +219,10 @@ func (s *Service) validity(p Principal) error {
 // StillValid reports whether p is still valid (validity is nil).
 func (s *Service) StillValid(p Principal) bool { return s.validity(p) == nil }
 
+// Validity is nil while p is still valid; ErrPlanRequired when an extension or bot-less code's account lost what the
+// code needs; any other error means p is not valid (signed out, disabled, deleted, code revoked) or could not be read.
+func (s *Service) Validity(p Principal) error { return s.validity(p) }
+
 // RedeemTicketErr returns the principal a ticket was issued to. A ticket works once, and not for a user disabled or
 // deleted, a session ended or a code revoked since it was issued; an extension ticket whose account lost extension
 // answers ErrPlanRequired (the socket is refused 403 plan_required).
