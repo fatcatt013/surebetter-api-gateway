@@ -112,8 +112,16 @@ func (s *Service) wakeMailer() {
 // SendDueMail sends up to mailBatch queued mails that are due, oldest first, and returns how many it tried. Each is
 // claimed (sending, attempts + 1) before the provider call, which runs outside every transaction; it then ends sent
 // (bodies cleared), queued again after its backoff, or failed for good (a PermanentError or its last attempt; bodies
-// cleared). A database error stops the pass.
+// cleared). A database error stops the pass. A cancelled ctx stops it before the next claim; a send already started
+// finishes and is settled. If the settle write fails after a send, it is retried and then kept in memory, applied
+// first on every later pass, so the mail is not left "sending" to be sent again.
 func (s *Service) SendDueMail(ctx context.Context) (int, error) {
+	if err := s.applyPendingSettles(); err != nil {
+		return 0, err
+	}
+	if ctx.Err() != nil {
+		return 0, nil
+	}
 	rows, err := s.db.Query(`SELECT id, kind, to_email, subject, body_text, body_html FROM email_log
 		WHERE status = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?`, s.nowMs(), mailBatch)
 	if err != nil {
@@ -133,6 +141,9 @@ func (s *Service) SendDueMail(ctx context.Context) (int, error) {
 	}
 	tried := 0
 	for _, m := range due {
+		if ctx.Err() != nil {
+			break
+		}
 		var attempts int
 		err := s.db.QueryRow(`UPDATE email_log SET status = 'sending', attempts = attempts + 1, provider = ?, updated_at = ?
 			WHERE id = ? AND status = 'queued' RETURNING attempts`, s.mailer.Name(), s.nowMs(), m.ID).Scan(&attempts)
@@ -143,14 +154,54 @@ func (s *Service) SendDueMail(ctx context.Context) (int, error) {
 			return tried, err
 		}
 		tried++
-		sctx, cancel := context.WithTimeout(ctx, mailTimeout)
+		// A send in flight finishes and is settled even when ctx is cancelled meanwhile: a cancelled ctx never uses
+		// up an attempt or fails a mail.
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mailTimeout)
 		pid, sendErr := s.mailer.Send(sctx, m)
 		cancel()
-		if err := s.settleMail(m.ID, attempts, pid, sendErr); err != nil {
+		p := pendingSettle{id: m.ID, attempts: attempts, providerID: pid, sendErr: sendErr}
+		if err := s.settleRetry(p); err != nil {
+			s.mailPendMu.Lock()
+			s.mailPending = append(s.mailPending, p)
+			s.mailPendMu.Unlock()
 			return tried, err
 		}
 	}
 	return tried, nil
+}
+
+// pendingSettle is the outcome of a send whose write to email_log failed: kept in memory and applied first on the next pass.
+type pendingSettle struct {
+	id         int64
+	attempts   int
+	providerID string
+	sendErr    error
+}
+
+// settleRetry writes p, trying a few times.
+func (s *Service) settleRetry(p pendingSettle) (err error) {
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			time.Sleep(mailSettleWait)
+		}
+		if err = s.settleMail(p.id, p.attempts, p.providerID, p.sendErr); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// applyPendingSettles writes the outcomes an earlier pass could not, oldest first; the first that still fails stops the pass.
+func (s *Service) applyPendingSettles() error {
+	s.mailPendMu.Lock()
+	defer s.mailPendMu.Unlock()
+	for len(s.mailPending) > 0 {
+		if err := s.settleRetry(s.mailPending[0]); err != nil {
+			return err
+		}
+		s.mailPending = s.mailPending[1:]
+	}
+	return nil
 }
 
 // settleMail records the outcome of attempt number attempts of mail id.
@@ -174,7 +225,8 @@ func (s *Service) settleMail(id int64, attempts int, providerID string, sendErr 
 	return err
 }
 
-// RunMailer sends due mail until ctx ends: once at start (after putting back the mails a crash left "sending"), every
+// RunMailer sends due mail until ctx ends: once at start (after putting back the mails a crash left "sending": only a
+// real crash between claim and settle leaves one, so delivery is at-least-once), every
 // mailPoll and whenever wakeMailer is called; once an hour it prunes (PruneMail). Start it once.
 func (s *Service) RunMailer(ctx context.Context) {
 	if _, err := s.db.Exec(`UPDATE email_log SET status = 'queued', updated_at = ? WHERE status = 'sending'`, s.nowMs()); err != nil {
@@ -231,3 +283,6 @@ func clip(s string, n int) string {
 	}
 	return s
 }
+
+// mailSettleWait is the pause between the retries of a failed settle write.
+var mailSettleWait = 200 * time.Millisecond

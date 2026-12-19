@@ -991,7 +991,7 @@ func main() {
 
 	cfg := configFromEnv()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer cancel() // runs after the explicit cancel on quit; also covers the early log.Fatal-free returns
 
 	// Accounts: users, sessions, extension codes and per-user state.
 	accountsDB, err := accounts.OpenDB(cfg.AccountsDB)
@@ -1098,7 +1098,8 @@ func main() {
 	// accounts without bots re-asserted (30 s). Started after reg.access and reg.botsLost are wired (above).
 	go acc.RunSubscriptionSweep(ctx, 30*time.Second)
 	// Email outbox: sends queued mail, retries with backoff, prunes old rows hourly.
-	go acc.RunMailer(ctx)
+	mailerDone := make(chan struct{})
+	go func() { acc.RunMailer(ctx); close(mailerDone) }()
 
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)
@@ -1139,6 +1140,13 @@ func main() {
 	<-quit
 
 	log.Info().Msg("Shutting down")
+	// Stop the mailer first and let a send in flight settle, then the database may close (deferred).
+	cancel()
+	select {
+	case <-mailerDone:
+	case <-time.After(25 * time.Second):
+		log.Warn().Msg("mailer did not stop in 25 s")
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)

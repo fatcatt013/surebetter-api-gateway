@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -121,6 +122,8 @@ type Service struct {
 	codes         CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
 	codesHTTP     bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
 	mailer        Mailer                         // SetMailer; LogMailer by default
+	mailPendMu    sync.Mutex                     // guards mailPending
+	mailPending   []pendingSettle                // sends whose settle write failed (mail.go)
 	mailWake      chan struct{}                  // wakeMailer → RunMailer
 	appURL        string                         // SetAppURL: https://host for links in emails ("" = paths only)
 	mailFrom      string                         // SetMailSender: the sender the admin email card shows

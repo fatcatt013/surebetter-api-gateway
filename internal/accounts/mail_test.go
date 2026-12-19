@@ -15,11 +15,16 @@ type fakeMailer struct {
 	mu   sync.Mutex
 	sent []Message
 	err  error
+	// onSend runs inside Send (before it returns) with the context Send got.
+	onSend func(ctx context.Context)
 }
 
 func (f *fakeMailer) Name() string { return "fake" }
 
-func (f *fakeMailer) Send(_ context.Context, m Message) (string, error) {
+func (f *fakeMailer) Send(ctx context.Context, m Message) (string, error) {
+	if f.onSend != nil {
+		f.onSend(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
@@ -115,10 +120,85 @@ func TestMail_RunMailerRequeuesWhatACrashLeftSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunMailer(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for mailRow(t, s, id).status != "sent" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	cancel()
-	s.RunMailer(ctx) // requeue, one pass, then it sees ctx done
+	<-done
 	if m := mailRow(t, s, id); m.status != "sent" || m.attempts != 2 {
 		t.Fatalf("after the restart: %+v", m)
+	}
+}
+
+func TestMail_CancelledContextClaimsNothing(t *testing.T) {
+	s, _, _ := newTestService(t)
+	fm := &fakeMailer{}
+	s.SetMailer(fm)
+	id, _ := s.queueMail(s.db, Mail{Kind: MailTest, To: "u@example.com"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, err := s.SendDueMail(ctx); err != nil || n != 0 {
+		t.Fatalf("cancelled pass: %d %v", n, err)
+	}
+	if m := mailRow(t, s, id); m.status != "queued" || m.attempts != 0 || len(fm.sent) != 0 {
+		t.Fatalf("a cancelled pass touched the mail: %+v", m)
+	}
+}
+
+func TestMail_CancelDuringSendStillSettlesAndStops(t *testing.T) {
+	s, _, _ := newTestService(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	fm := &fakeMailer{}
+	fm.onSend = func(sctx context.Context) {
+		cancel() // shutdown arrives while the first send is in flight
+		if sctx.Err() != nil {
+			fm.err = sctx.Err() // a send that sees the cancellation fails
+		}
+	}
+	s.SetMailer(fm)
+	id1, _ := s.queueMail(s.db, Mail{Kind: MailTest, To: "u@example.com"})
+	id2, _ := s.queueMail(s.db, Mail{Kind: MailTest, To: "v@example.com"})
+	if n, err := s.SendDueMail(ctx); err != nil || n != 1 {
+		t.Fatalf("pass: %d %v", n, err)
+	}
+	if m := mailRow(t, s, id1); m.status != "sent" || m.attempts != 1 {
+		t.Fatalf("the in-flight mail: %+v", m)
+	}
+	if m := mailRow(t, s, id2); m.status != "queued" || m.attempts != 0 {
+		t.Fatalf("the next mail was claimed after the cancel: %+v", m)
+	}
+}
+
+func TestMail_FailedSettleIsRetriedAndNeverSendsTwice(t *testing.T) {
+	s, _, _ := newTestService(t)
+	old := mailSettleWait
+	mailSettleWait = 0
+	t.Cleanup(func() { mailSettleWait = old })
+	fm := &fakeMailer{}
+	s.SetMailer(fm)
+	id, _ := s.queueMail(s.db, Mail{Kind: MailTest, To: "u@example.com"})
+	// The write that records the success fails (a locked or full database).
+	if _, err := s.db.Exec(`CREATE TRIGGER no_settle BEFORE UPDATE ON email_log WHEN NEW.status = 'sent'
+		BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendDueMail(context.Background()); err == nil {
+		t.Fatal("a failed settle was not reported")
+	}
+	if m := mailRow(t, s, id); m.status != "sending" || len(fm.sent) != 1 {
+		t.Fatalf("while the settle fails: %+v sent=%d", m, len(fm.sent))
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER no_settle`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SendDueMail(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m := mailRow(t, s, id); m.status != "sent" || m.attempts != 1 || m.body != "" || len(fm.sent) != 1 {
+		t.Fatalf("after the pending settle was applied: %+v sent=%d", m, len(fm.sent))
 	}
 }
 
