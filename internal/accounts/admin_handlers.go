@@ -363,3 +363,21 @@ func (s *Service) handlePublishTerms(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, v)
 }
+
+func (s *Service) handleOverview(w http.ResponseWriter, r *http.Request) {
+	o, err := s.Overview(r.URL.Query().Get("range"))
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
+func (s *Service) handleAttention(w http.ResponseWriter, r *http.Request) {
+	n, err := s.Attention()
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"count": n})
+}

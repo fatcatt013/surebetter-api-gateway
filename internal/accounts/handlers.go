@@ -62,6 +62,8 @@ func (s *Service) Handler() http.Handler {
 	staff(PermDisable, "DELETE /api/admin/customers/{id}/codes/{codeId}", s.handleRevokeCustomerCode)
 	staff(PermCustomersView, "GET /api/admin/customers", s.handleListCustomers)
 	staff(PermCustomersView, "GET /api/admin/customers/{id}", s.handleCustomer)
+	staff(PermCustomersView, "GET /api/admin/overview", s.handleOverview)
+	staff(PermCustomersView, "GET /api/admin/attention", s.handleAttention)
 	staff(PermNotes, "POST /api/admin/customers/{id}/notes", s.handleAddNote)
 	staff(PermCustomersView, "GET /api/admin/audit", s.handleAudit)
 	staff(PermTeam, "GET /api/admin/team", s.handleListTeam)
