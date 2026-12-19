@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,10 +16,19 @@ import (
 // Pause on outcome unknown off, ended outcome_unknown with Fortuna pressed (placed: true) and Tipsport never pressed.
 func loneEnv(t *testing.T, live bool) (*autoEnv, string) {
 	t.Helper()
+	return loneEnvWith(t, live, false, false)
+}
+
+// loneEnvWith is loneEnv with Pause on outcome unknown (pauseOnUnknown) and the order's flow gone stuck before its end
+// (stuck: the auto pause is then its "Stuck order" trigger, the outcome_unknown end joins it).
+func loneEnvWith(t *testing.T, live, pauseOnUnknown, stuck bool) (*autoEnv, string) {
+	t.Helper()
 	e := newAutoEnv(t, "B")
 	e.bots.alerts = newAlertEngine(e.clk.now())
 	e.agent(win("tipsport", 1, "idle"), win("fortuna", 1, "idle"), win("tipsport", 2, "idle"), win("fortuna", 2, "idle"))
-	e.controller(func(st *accounts.BotSettings) { st.OrdersAtOnce, st.PauseOnUnknown, st.DryRun = 3, false, false })
+	e.controller(func(st *accounts.BotSettings) {
+		st.OrdersAtOnce, st.PauseOnUnknown, st.DryRun = 3, pauseOnUnknown, false
+	})
 	e.setAuto("dry", "", "", `{"atOnce":3,"perDay":20,"stakePerDay":0,"gapSec":0,"books":[],"perBook":{}}`)
 	liveJSON := `,"live":true,"is_live":true`
 	if !live {
@@ -27,6 +37,9 @@ func loneEnv(t *testing.T, live bool) (*autoEnv, string) {
 	body := strings.TrimSuffix(orderJSON("esports-live:tyloo:W:1", legJSON("fortuna", "s1", 1.54, 390), legJSON("tipsport", "s2", 2.95, 210)), "}") +
 		`,"match":"TYLOO – Rare Atom","market":"Winner"` + liveJSON + `}`
 	id := postOrderOK(t, e.srv, e.token, body).OrderID
+	if stuck {
+		e.event(`{"order_id":"` + id + `","event":"flow",` + stuckFlowJSON + `}`)
+	}
 	e.event(`{"order_id":"` + id + `","event":"outcome_unknown","bookmaker":"fortuna","reason":"Fortuna placeBet: no confirmation seen within 10–60 s",` +
 		`"legs":[{"bookmaker":"fortuna","stake":390,"odds":1.54,"placed":true},{"bookmaker":"tipsport","stake":210,"odds":2.95,"placed":false}]}`)
 	return e, id
@@ -277,5 +290,215 @@ func TestLateAlone_ConfirmedLateRefusals(t *testing.T) {
 	_, b := request(t, e.srv, "GET", "/api/me/bot/orders/"+id+"/late-cashout?leg=0", "", "", bearer(e.code))
 	if !strings.Contains(b, `"why":"a prematch order"`) {
 		t.Fatalf("prematch cashout: %s", b)
+	}
+}
+
+// Probe A (review of f2e7a04): a lone leg confirmed late (Fortuna open with ticket F-1) is never flipped to not placed by
+// a later not_placed_late: refused 404 (the order was already proven late), the order and its ledger untouched.
+func TestLateAlone_NothingPlacedAfterConfirmedLateRefused(t *testing.T) {
+	e, id := loneEnv(t, true)
+	e.proto("17")
+	if s, b := e.post(loneConfirmed(id)); s != 204 {
+		t.Fatalf("confirmed_late: %d %s", s, b)
+	}
+	before, _, _ := e.svc.BotOrderByID(e.userID, id)
+	if s, b := e.post(loneNotPlaced(id)); s != 404 || !strings.Contains(b, "unknown_order") {
+		t.Fatalf("not_placed_late after confirmed_late: %d %s", s, b)
+	}
+	row, _, _ := e.svc.BotOrderByID(e.userID, id)
+	if row.State != "outcome_unknown" || row.CheckedAt != 0 || row.Reason != before.Reason || row.LegsJSON != before.LegsJSON {
+		t.Fatalf("order row changed: %+v", row)
+	}
+	ledger := orderLedger(t, e, id)
+	if ledger[0].Result != "open" || ledger[0].TicketID != "F-1" || ledger[1].Result != notPlaced {
+		t.Fatalf("ledger: %+v", ledger)
+	}
+	if r, ids := e.autoPause(); r != unknownPauseReason(id) || len(ids) != 1 {
+		t.Fatalf("auto pause lifted: %q %v", r, ids)
+	}
+}
+
+// Probe B (review of f2e7a04): an ordinary outcome_unknown (Tipsport confirmed, Betano not) proven one-sided by
+// protocol 12/13 is never rewritten into a lone confirmed_late, nor ended "nothing placed": both refused 404, Tipsport's
+// bet stays open under the one-sided order.
+func TestLateAlone_OneSidedNeverRewritten(t *testing.T) {
+	r := newLateRig(t)
+	id := r.unknown("arb-probe-b", false)
+	r.status(strings.Replace(tipBetIdle, `"proto":2`, `"proto":17`, 1))
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 204 {
+		t.Fatalf("one-sided not_placed_late: %d %s", s, b)
+	}
+	before, _, _ := r.svc.BotOrderByID(r.userID, id)
+	lone := `{"order_id":"` + id + `","event":"confirmed_late","bookmaker":"tipsport","reason":"x","legs":` + notPlacedLegs + `}`
+	if s, b := postEvent(t, r.srv, r.code, lone); s != 404 {
+		t.Fatalf("confirmed_late after the one-sided proof: %d %s", s, b)
+	}
+	none := `[{"bookmaker":"tipsport","stake":1000,"odds":2.05,"placed":false},{"bookmaker":"betano","stake":1030,"odds":2,"placed":false}]`
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, none)); s != 404 {
+		t.Fatalf("nothing placed after the one-sided proof: %d %s", s, b)
+	}
+	row, _, _ := r.svc.BotOrderByID(r.userID, id)
+	if row.State != "outcome_unknown" || row.CheckedAt != 0 || row.Reason != before.Reason || row.LegsJSON != before.LegsJSON {
+		t.Fatalf("order row changed: %+v", row)
+	}
+	legs := ledgerOf(t, r.svc, r.userID)
+	if len(legs) != 2 || legs[0].Result != "open" || legs[1].Result != notPlaced {
+		t.Fatalf("ledger: %+v", legs)
+	}
+	// The one-sided proof posted again is still a repeat (204, nothing changes).
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 204 {
+		t.Fatalf("one-sided again: %d %s", s, b)
+	}
+}
+
+// Finding 6 (review of f2e7a04): after a one-sided proof a full confirmed_late (protocol 9: every leg placed) is refused
+// 404: it would make the order placed while the proven leg's ledger row stays not_placed.
+func TestLate_FullConfirmedAfterOneSidedRefused(t *testing.T) {
+	r := newLateRig(t)
+	id := r.unknown("arb-f6", false)
+	r.proto13()
+	if s, b := postEvent(t, r.srv, r.code, notPlacedEvent(id, notPlacedLegs)); s != 204 {
+		t.Fatalf("one-sided not_placed_late: %d %s", s, b)
+	}
+	both := `[{"bookmaker":"tipsport","stake":1000,"odds":2.05,"placed":true},{"bookmaker":"betano","stake":1030,"odds":2.1,"placed":true}]`
+	if s, b := postEvent(t, r.srv, r.code, `{"order_id":"`+id+`","event":"confirmed_late","reason":"x","legs":`+both+`}`); s != 404 {
+		t.Fatalf("full confirmed_late after the one-sided proof: %d %s", s, b)
+	}
+	if row, _, _ := r.svc.BotOrderByID(r.userID, id); row.State != "outcome_unknown" || !strings.HasPrefix(row.Reason, reasonNotPlacedLate) {
+		t.Fatalf("order row: %+v", row)
+	}
+}
+
+// A leg the nothing-placed proof would write not placed is never one the ledger already knows better: a ticket id, or a
+// result the bot read (won, lost…). Refused 404, the ledger untouched.
+func TestLateAlone_NothingPlacedNeverOverridesASettledLeg(t *testing.T) {
+	e, id := loneEnv(t, true)
+	e.proto("17")
+	at := e.clk.now().UnixMilli()
+	zero := 0.0
+	if _, err := e.svc.SetBotLedgerResult(e.userID, id, 0, "lost", &zero, &at, "bot", at); err != nil {
+		t.Fatal(err)
+	}
+	if s, b := e.post(loneNotPlaced(id)); s != 404 {
+		t.Fatalf("a leg the bot settled lost: %d %s", s, b)
+	}
+	if l := orderLedger(t, e, id); l[0].Result != "lost" || l[0].ResultSource != "bot" {
+		t.Fatalf("ledger: %+v", l)
+	}
+
+	e2, id2 := loneEnv(t, true)
+	e2.proto("17")
+	if _, err := e2.db.Exec(`UPDATE bot_ledger_legs SET ticket_id = 'F-9' WHERE order_id = ? AND leg = 0`, id2); err != nil {
+		t.Fatal(err)
+	}
+	if s, b := e2.post(loneNotPlaced(id2)); s != 404 {
+		t.Fatalf("a leg with a ticket: %d %s", s, b)
+	}
+	if l := orderLedger(t, e2, id2); l[0].Result != "open" {
+		t.Fatalf("ledger: %+v", l)
+	}
+	if row, _, _ := e2.svc.BotOrderByID(e2.userID, id2); row.State != "outcome_unknown" {
+		t.Fatalf("order row: %+v", row)
+	}
+}
+
+// Nothing placed updates auto mode's day: an order whose day was loaded after it ended (its Fortuna ledger row open, as
+// after a restart) no longer blocks its match once every leg is proven not placed.
+func TestLateAlone_NothingPlacedLiftsTheMatchBlock(t *testing.T) {
+	e, id := loneEnv(t, true)
+	e.proto("17")
+	e.bots.mu.Lock()
+	e.bots.forgetAutoDayLocked(e.userID)
+	d, err := e.bots.autoDayLocked(e.userID, &effects{})
+	if err != nil {
+		e.bots.mu.Unlock()
+		t.Fatal(err)
+	}
+	rec := d.recs[id]
+	may := rec != nil && rec.mayHavePlaced() && rec.ledger[0] == "open"
+	e.bots.mu.Unlock()
+	if !may {
+		t.Fatalf("before: %+v", rec)
+	}
+	if s, b := e.post(loneNotPlaced(id)); s != 204 {
+		t.Fatalf("not_placed_late: %d %s", s, b)
+	}
+	e.bots.mu.Lock()
+	rec = e.bots.auto.days[e.userID].recs[id]
+	e.bots.mu.Unlock()
+	if rec == nil || rec.state != "stopped" || rec.mayHavePlaced() {
+		t.Fatalf("after: %+v", rec)
+	}
+}
+
+// Nothing placed lifts the "Stuck order" auto pause this order alone raised (the outcome_unknown end joined it).
+func TestLateAlone_NothingPlacedLiftsItsStuckPause(t *testing.T) {
+	e, id := loneEnvWith(t, true, false, true)
+	if r, ids := e.autoPause(); r != stuckPauseReason(id) || len(ids) != 1 {
+		t.Fatalf("paused: %q %v", r, ids)
+	}
+	e.proto("17")
+	if s, b := e.post(loneNotPlaced(id)); s != 204 {
+		t.Fatalf("not_placed_late: %d %s", s, b)
+	}
+	if r, ids := e.autoPause(); r != "" || len(ids) != 0 {
+		t.Fatalf("still auto paused: %q %v", r, ids)
+	}
+}
+
+// With Pause on outcome unknown on, nothing placed lifts the auto pause but never the bots' own pause (the owner resumes).
+func TestLateAlone_NothingPlacedKeepsTheBotsPause(t *testing.T) {
+	e, id := loneEnvWith(t, true, true, false)
+	if st, _ := e.svc.BotSettings(e.userID); !st.Paused {
+		t.Fatal("not paused on outcome unknown")
+	}
+	e.proto("17")
+	if s, b := e.post(loneNotPlaced(id)); s != 204 {
+		t.Fatalf("not_placed_late: %d %s", s, b)
+	}
+	if st, _ := e.svc.BotSettings(e.userID); !st.Paused {
+		t.Fatal("the bots' pause was lifted")
+	}
+	if r, _ := e.autoPause(); r != "" {
+		t.Fatalf("still auto paused: %q", r)
+	}
+}
+
+// Three legs (the sorting rule, notPlacedLateLegsOf; orders are two-legged today): nothing placed needs exactly one
+// played leg reported placed at the end and every other one never pressed; the one-sided proof exactly one leg proven
+// and every other placed. Two pressed legs both "not placed" is no proof, nor is a mix; rule 5's released leg is not
+// played.
+func TestLateAlone_NotPlacedLateLegsOfThreeLegs(t *testing.T) {
+	leg := func(p *bool, released bool) storedLeg { return storedLeg{Placed: p, Released: released} }
+	yes, no := ptr(true), ptr(false)
+	type c struct {
+		name          string
+		stored, final []storedLeg
+		alone         bool
+		want          []int
+		nothing, err  bool
+	}
+	for _, tc := range []c{
+		{"one of three pressed, nothing placed", []storedLeg{leg(yes, false), leg(no, false), leg(no, false)},
+			[]storedLeg{leg(no, false), leg(no, false), leg(no, false)}, true, []int{0, 1, 2}, true, false},
+		{"the same before protocol 17", []storedLeg{leg(yes, false), leg(no, false), leg(no, false)},
+			[]storedLeg{leg(no, false), leg(no, false), leg(no, false)}, false, nil, false, true},
+		{"two pressed, both not placed", []storedLeg{leg(yes, false), leg(yes, false), leg(no, false)},
+			[]storedLeg{leg(no, false), leg(no, false), leg(no, false)}, true, nil, false, true},
+		{"a pressed leg left placed beside a never-pressed one", []storedLeg{leg(yes, false), leg(yes, false), leg(no, false)},
+			[]storedLeg{leg(yes, false), leg(no, false), leg(no, false)}, true, nil, false, true},
+		{"one-sided of three", []storedLeg{leg(yes, false), leg(yes, false), leg(yes, false)},
+			[]storedLeg{leg(yes, false), leg(no, false), leg(yes, false)}, false, []int{1}, false, false},
+		{"one unreported leg proven, two never pressed", []storedLeg{leg(nil, false), leg(no, false), leg(no, false)},
+			[]storedLeg{leg(no, false), leg(no, false), leg(no, false)}, true, []int{0, 1, 2}, true, false},
+		{"a released leg is not played", []storedLeg{leg(yes, false), leg(no, true)},
+			[]storedLeg{leg(no, false), leg(no, true)}, true, nil, false, true},
+		{"released beside two played", []storedLeg{leg(yes, false), leg(no, false), leg(no, true)},
+			[]storedLeg{leg(no, false), leg(no, false), leg(no, true)}, true, []int{0, 1}, true, false},
+	} {
+		got, nothing, err := notPlacedLateLegsOf(tc.stored, tc.final, tc.alone)
+		if (err != nil) != tc.err || nothing != tc.nothing || !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v %v %v", tc.name, got, nothing, err)
+		}
 	}
 }

@@ -40,6 +40,13 @@ import (
 // (Pause on outcome unknown) stays for the owner's Resume: it names no orders, so another order's doubt may hold it.
 // The same agent's lone pressed leg found instead is `confirmed_late` (bot_late.go): one leg placed alone, whose
 // standalone cashout this file's check allows as after not_placed_late.
+//
+// One late proof per order (review of f2e7a04): an order whose reason already carries a late proof ("Not placed late ·
+// …" or "Confirmed late · …", lateAloneReason; the cashout events only append to it) takes no other one: not_placed_late
+// and confirmed_late on it are refused 404 unknown_order, as on an order already ended otherwise; only the same proof
+// posted again is a 204 no-op (not_placed_late: the same placed / not placed legs as stored; confirmed_late: any, as
+// before). A leg the proof would write not placed whose ledger row already has a ticket id or a result other than open
+// (the bot read it settled) is refused 404 as well: the ledger knows better than the proof.
 
 const (
 	eventNotPlacedLate = "not_placed_late"
@@ -124,6 +131,59 @@ func (b *botHub) lateAloneAgentLocked(userID, codeID int64) bool {
 	return p != nil && p.proto >= lateAloneProto
 }
 
+// samePlaced: a and b report the same placed / not placed / not reported for every leg.
+func samePlaced(a, b []storedLeg) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i].Placed, b[i].Placed
+		if (x == nil) != (y == nil) || (x != nil && *x != *y) {
+			return false
+		}
+	}
+	return true
+}
+
+// notPlacedLateLegsOf sorts a not_placed_late's legs (final, after applyFinalLegs) against the order's stored ones: the
+// one-sided proof (protocol 12/13: exactly one played leg proven not placed, every other played leg placed) or, when
+// alone (the agent speaks lateAloneProto), nothing placed (exactly one played leg proven not placed, every other played
+// leg never pressed). Returns the legs to write not_placed (the proven one first) and whether nothing is left placed;
+// errNotOneSided otherwise (fewer than two played legs, two or more legs proven, a mix of placed and never pressed).
+func notPlacedLateLegsOf(stored, final []storedLeg, alone bool) ([]int, bool, error) {
+	never, proven := lateLegsOf(stored, final)
+	played := 0
+	for _, l := range final {
+		if !l.Released {
+			played++
+		}
+	}
+	switch {
+	case played < 2 || len(proven) != 1:
+		return nil, false, errNotOneSided
+	case len(never) == 0: // one leg proven not placed, the others placed (protocol 12/13)
+		return proven, false, nil
+	case alone && len(never)+1 == played: // nothing placed (protocol 17)
+		return append(proven, never...), true, nil
+	}
+	return nil, false, errNotOneSided
+}
+
+// ledgerKnowsLocked: a leg of legs already has a ledger row with a ticket id or a result other than open (the bot
+// read it settled, or a late proof wrote it): a late proof never writes such a leg not placed. b.dbMu must be held.
+func (b *botHub) ledgerKnowsLocked(userID int64, orderID string, legs []int) (bool, error) {
+	for _, i := range legs {
+		cur, ok, err := b.acc.BotLedgerLegOf(userID, orderID, i)
+		if err != nil {
+			return false, err
+		}
+		if ok && (cur.TicketID != "" || cur.Result != "open") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // lateLegsOf sorts the played legs a late event reports not placed (final, after applyFinalLegs) by what the order's
 // final event had reported for them (stored): never pressed (reported not placed then: no late proof made it so), or
 // proven (reported placed then, or not reported). Rule 5's released leg is neither.
@@ -168,18 +228,23 @@ func (b *botHub) lateAloneLegsLocked(userID, codeID int64, row accounts.BotOrder
 	} else if manual {
 		return nil, errUnknownOrder // the owner set a leg: never overridden
 	}
+	if knows, err := b.ledgerKnowsLocked(userID, row.ID, never); err != nil {
+		return nil, err
+	} else if knows {
+		return nil, errUnknownOrder
+	}
 	return never, nil
 }
 
-// oneLegPlacedLocked tells of o (row), left one-sided by a late event (o.reason its new reason): the app gets botEvent
-// outcome_unknown with it and {"type":"bot"}, the auto day the change, its "Outcome unknown" (and stuck) alerts are
-// resolved and a "One leg placed" attention alert raised (with hintLateCashout on a live order: the agent then tries
-// the placed leg's cashout). b.mu must be held; it is released.
-func (b *botHub) oneLegPlacedLocked(o *botOrder, row accounts.BotOrderRow, bookmaker string, fx *effects) {
+// oneLegPlacedLocked tells of o (row), left one-sided by a late event (o.reason its new reason; notPlacedLegs the legs
+// it wrote not_placed in the ledger): the app gets botEvent outcome_unknown with it and {"type":"bot"}, the auto day the
+// change, its "Outcome unknown" (and stuck) alerts are resolved and a "One leg placed" attention alert raised (with
+// hintLateCashout on a live order: the agent then tries the placed leg's cashout). b.mu must be held; it is released.
+func (b *botHub) oneLegPlacedLocked(o *botOrder, row accounts.BotOrderRow, bookmaker string, notPlacedLegs []int, fx *effects) {
 	userID := o.userID
 	b.relayLocked(fx, o, botEventMsg{Event: "outcome_unknown", Bookmaker: bookmaker, Reason: o.reason})
 	fx.notify(userID)
-	b.trackLateLocked(row, o, "outcome_unknown")
+	b.trackLateLocked(row, o, "outcome_unknown", notPlacedLegs)
 	b.release(fx)
 	b.resolveOrderAlerts(userID, row.ID) // its "Outcome unknown" (and stuck) alerts: the outcome is known now
 	b.mu.Lock()
@@ -198,7 +263,8 @@ func (b *botHub) oneLegPlacedLocked(o *botOrder, row accounts.BotOrderRow, bookm
 // notPlacedLate applies codeID's not_placed_late for in.OrderID (see the top of the file). nil also when applied before
 // (a repeated post). errOldAgent: the agent is older than lateProofProto (13); errNotLive: a prematch order; errNotOneSided:
 // the legs do not leave exactly one played leg not placed; errUnknownOrder: unknown, another user's or agent's, still
-// running, a dry run, not outcome_unknown, checked, or a leg set by hand.
+// running, a dry run, not outcome_unknown, checked, already proven late otherwise, a leg set by hand, or a leg to write
+// not placed that the ledger already knows (a ticket id, a result).
 func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 	if b.acc == nil {
 		return errUnknownOrder
@@ -215,7 +281,7 @@ func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 		return errUnknownOrder
 	}
 	b.dbMu.Lock()
-	o, row, err := b.notPlacedLateDBLocked(userID, codeID, in)
+	o, row, written, err := b.notPlacedLateDBLocked(userID, codeID, in)
 	b.dbMu.Unlock()
 	if err != nil || o == nil {
 		b.release(fx)
@@ -224,7 +290,7 @@ func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 	if o.state == "stopped" { // nothing placed
 		b.relayLocked(fx, o, botEventMsg{Event: "stopped", Bookmaker: in.Bookmaker, Reason: o.reason})
 		fx.notify(userID)
-		b.trackLateLocked(row, o, "stopped")
+		b.trackLateLocked(row, o, "stopped", written)            // its loaded ledger results too: the match is no longer blocked
 		b.alertOrderEndLocked(o, "stopped", o.reason, false, fx) // the "Stopped" info alert
 		b.sendRoutineLocked(userID, row.CodeID)                  // checked: the agent clears the windows' needs-check flag
 		b.autoUnpauseOwnLocked(o, []string{unknownPauseReason(o.id), stuckPauseReason(o.id)}, "the order was proven nothing placed", fx)
@@ -233,59 +299,57 @@ func (b *botHub) notPlacedLate(userID, codeID int64, in botEventIn) error {
 		log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", o.reason).Msg("bot order: proven nothing placed late")
 		return nil
 	}
-	b.oneLegPlacedLocked(o, row, in.Bookmaker, fx)
+	b.oneLegPlacedLocked(o, row, in.Bookmaker, written, fx)
 	log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", o.reason).Msg("bot order: a leg proven not placed late")
 	return nil
 }
 
 // notPlacedLateDBLocked checks the order and writes the proof (see notPlacedLate). A nil order with a nil error:
-// applied before. The order returned carries the new reason in its reason field. b.mu and b.dbMu must be held.
-func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*botOrder, accounts.BotOrderRow, error) {
+// applied before. The order returned carries the new reason in its reason field; the legs returned are the ones written
+// not_placed. b.mu and b.dbMu must be held.
+func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*botOrder, accounts.BotOrderRow, []int, error) {
 	row, found, err := b.acc.BotOrderByID(userID, in.OrderID)
 	switch {
 	case err != nil:
-		return nil, row, err
+		return nil, row, nil, err
 	case !found || row.CodeID != codeID || row.DryRun:
-		return nil, row, errUnknownOrder
-	case (row.State == "outcome_unknown" || row.State == "stopped") && strings.HasPrefix(row.Reason, reasonNotPlacedLate):
-		return nil, row, nil // posted again
-	case row.State != "outcome_unknown" || row.CheckedAt != 0:
-		return nil, row, errUnknownOrder
+		return nil, row, nil, errUnknownOrder
 	}
 	o := lateOrderOf(userID, row, "outcome_unknown")
-	if !o.info.IsLive && !o.info.Live {
-		return nil, row, errNotLive
-	}
 	stored := append([]storedLeg(nil), o.legs...)
 	o.applyFinalLegs(in.Event, in.Legs)
-	never, proven := lateLegsOf(stored, o.legs)
-	played := 0
-	for _, l := range o.legs {
-		if !l.Released {
-			played++
-		}
-	}
-	if played < 2 {
-		return nil, row, errNotOneSided
-	}
-	nothing := false
 	switch {
-	case len(never) == 0 && len(proven) == 1: // one leg proven not placed, the other placed (protocol 12/13)
-	case len(proven) == 1 && len(never)+1 == played && b.lateAloneAgentLocked(userID, codeID): // nothing placed (protocol 17)
-		nothing = true
-	default:
-		return nil, row, errNotOneSided
+	case (row.State == "outcome_unknown" || row.State == "stopped") && strings.HasPrefix(row.Reason, reasonNotPlacedLate) && samePlaced(stored, o.legs):
+		return nil, row, nil, nil // posted again: the same proof
+	case row.State != "outcome_unknown" || row.CheckedAt != 0:
+		return nil, row, nil, errUnknownOrder
+	case lateAloneReason(row.Reason):
+		// Already proven late (one-sided, a lone leg found, its cashout): never a second proof. A lone leg confirmed late
+		// is never flipped to not placed, an order proven one-sided never ends "nothing placed" (review of f2e7a04).
+		return nil, row, nil, errUnknownOrder
+	}
+	if !o.info.IsLive && !o.info.Live {
+		return nil, row, nil, errNotLive
+	}
+	written, nothing, err := notPlacedLateLegsOf(stored, o.legs, b.lateAloneAgentLocked(userID, codeID))
+	if err != nil {
+		return nil, row, nil, err
 	}
 	if manual, err := b.manualLegLocked(userID, row.ID, len(o.legs)); err != nil {
-		return nil, row, err
+		return nil, row, nil, err
 	} else if manual {
-		return nil, row, errUnknownOrder // the owner set a leg: never overridden
+		return nil, row, nil, errUnknownOrder // the owner set a leg: never overridden
+	}
+	if knows, err := b.ledgerKnowsLocked(userID, row.ID, written); err != nil {
+		return nil, row, nil, err
+	} else if knows {
+		return nil, row, nil, errUnknownOrder // a ticket id or a settled result: the proof never overrides it
 	}
 	o.reason = withPart(reasonNotPlacedLate, in.Reason)
 	now := b.now().UnixMilli()
 	if nothing {
 		var legs []accounts.BotLedgerLeg
-		for _, i := range append(proven, never...) {
+		for _, i := range written {
 			l := ledgerLeg(row.ID, userID, row.CodeID, row.Source, o.info, i, stored[i], orderPlacedAt(row))
 			l.UpdatedAt = now
 			legs = append(legs, l)
@@ -294,34 +358,47 @@ func (b *botHub) notPlacedLateDBLocked(userID, codeID int64, in botEventIn) (*bo
 		ok, err := b.acc.EndBotOrderNothingPlacedLate(userID, row.ID, o.reason, o.legsJSON(), now, legs)
 		switch {
 		case err != nil:
-			return nil, row, err
+			return nil, row, nil, err
 		case !ok:
-			return nil, row, errUnknownOrder
+			return nil, row, nil, errUnknownOrder
 		}
-		return o, row, nil
+		return o, row, written, nil
 	}
-	notLeg := proven[0]
+	notLeg := written[0]
 	leg := ledgerLeg(row.ID, userID, row.CodeID, row.Source, o.info, notLeg, stored[notLeg], orderPlacedAt(row))
 	leg.UpdatedAt = now
 	ok, err := b.acc.MarkBotOrderNotPlacedLate(userID, row.ID, o.reason, o.legsJSON(), now, leg)
 	switch {
 	case err != nil:
-		return nil, row, err
+		return nil, row, nil, err
 	case !ok:
-		return nil, row, errUnknownOrder
+		return nil, row, nil, errUnknownOrder
 	}
-	return o, row, nil
+	return o, row, written, nil
 }
 
-// trackLateLocked copies a late change of row (o, now in state) into its user's auto day. b.mu must be held.
-func (b *botHub) trackLateLocked(row accounts.BotOrderRow, o *botOrder, state string) {
+// trackLateLocked copies a late change of row (o, now in state) into its user's auto day, with notPlacedLegs (the legs
+// the late event wrote not_placed in the ledger) as their ledger results: a day loaded after the order ended holds
+// their old ones (open), which would keep the match blocked (mayHavePlaced). b.mu must be held.
+func (b *botHub) trackLateLocked(row accounts.BotOrderRow, o *botOrder, state string, notPlacedLegs []int) {
 	d := b.auto.days[o.userID]
 	if d == nil {
 		return
 	}
 	r := row
 	r.State, r.Reason, r.LegsJSON, r.Stake = state, o.reason, o.legsJSON(), o.countedStake(state)
-	d.replaceRec(row.CreatedAt, recOfRow(r)) // not_placed_late's leg is stored placed:false as well
+	rec := recOfRow(r)
+	d.replaceRec(row.CreatedAt, rec) // not_placed_late's leg is stored placed:false as well
+	if len(notPlacedLegs) > 0 {
+		ledger := make(map[int]string, len(rec.ledger)+len(notPlacedLegs))
+		for i, res := range rec.ledger {
+			ledger[i] = res
+		}
+		for _, i := range notPlacedLegs {
+			ledger[i] = notPlaced
+		}
+		rec.ledger = ledger
+	}
 }
 
 // lateAloneReason: an order's reason after a late event left one bet alone: "Not placed late · …" (the other leg proven
@@ -372,7 +449,7 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 		b.release(fx)
 		return err
 	}
-	b.trackLateLocked(row, o, o.state)
+	b.trackLateLocked(row, o, o.state, nil)
 	b.relayLocked(fx, o, botEventMsg{Event: o.state, Bookmaker: in.Bookmaker, Reason: o.reason})
 	fx.notify(userID)
 	if in.Event == eventCashedOutLate {

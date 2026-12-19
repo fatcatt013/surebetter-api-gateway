@@ -72,14 +72,14 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 		return errUnknownOrder
 	}
 	b.dbMu.Lock() // every queued write of an earlier change is done: the reads are current, the write is in order
-	o, row, reason, err := b.confirmLateDBLocked(userID, codeID, in)
+	o, row, reason, never, err := b.confirmLateDBLocked(userID, codeID, in)
 	b.dbMu.Unlock()
 	if err != nil || o == nil {
 		b.release(fx)
 		return err
 	}
 	if o.state == "outcome_unknown" { // a lone pressed leg: the found bet stands alone
-		b.oneLegPlacedLocked(o, row, in.Bookmaker, fx)
+		b.oneLegPlacedLocked(o, row, in.Bookmaker, never, fx)
 		log.Info().Int64("user", userID).Str("order_id", row.ID).Str("reason", reason).Msg("bot order confirmed late: one leg placed alone")
 		return nil
 	}
@@ -99,18 +99,23 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 }
 
 // confirmLateDBLocked reads and checks the order and writes the late confirmation (see confirmLate). A nil order with
-// a nil error: confirmed late before (nothing to do). b.mu and b.dbMu must be held.
-func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botOrder, accounts.BotOrderRow, string, error) {
+// a nil error: confirmed late before (nothing to do). Also returns the never-pressed legs written not_placed (a lone
+// leg). b.mu and b.dbMu must be held.
+func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botOrder, accounts.BotOrderRow, string, []int, error) {
 	row, found, err := b.acc.BotOrderByID(userID, in.OrderID)
 	switch {
 	case err != nil:
-		return nil, row, "", err
+		return nil, row, "", nil, err
 	case !found || row.CodeID != codeID || row.DryRun:
-		return nil, row, "", errUnknownOrder
+		return nil, row, "", nil, errUnknownOrder
 	case (row.State == "placed" || row.State == "outcome_unknown") && strings.HasPrefix(row.Reason, reasonConfirmedLate):
-		return nil, row, "", nil // posted again (the agent's queue after a lost answer)
+		return nil, row, "", nil, nil // posted again (the agent's queue after a lost answer)
 	case row.State != "outcome_unknown" || row.CheckedAt != 0: // the owner checked it: their decision stands
-		return nil, row, "", errUnknownOrder
+		return nil, row, "", nil, errUnknownOrder
+	case lateAloneReason(row.Reason):
+		// A leg already proven not placed (protocol 12/13, "Not placed late · …"): never rewritten into a lone or a full
+		// confirmation (a full one would make the order placed over the proven leg's not_placed ledger row).
+		return nil, row, "", nil, errUnknownOrder
 	}
 	info, legs := orderInfoOf(row)
 	o := &botOrder{id: row.ID, userID: userID, codeID: row.CodeID, arbKey: row.ArbKey, state: "placed", stake: row.Stake, info: info,
@@ -120,25 +125,25 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 	o.applyFinalLegs(in.Event, in.Legs)
 	never, err := b.lateAloneLegsLocked(userID, codeID, row, stored, o.legs)
 	if err != nil {
-		return nil, row, "", err
+		return nil, row, "", nil, err
 	}
 	for i, l := range o.legs {
 		if l.Released || slices.Contains(never, i) {
 			continue
 		}
 		if l.Placed == nil || !*l.Placed {
-			return nil, row, "", errNotAllPlaced
+			return nil, row, "", nil, errNotAllPlaced
 		}
 		if cur, ok, err := b.acc.BotLedgerLegOf(userID, row.ID, i); err != nil {
-			return nil, row, "", err
+			return nil, row, "", nil, err
 		} else if ok && cur.ResultSource == "manual" && cur.Result != "open" {
-			return nil, row, "", errUnknownOrder // the owner set this leg (e.g. not placed): never overridden
+			return nil, row, "", nil, errUnknownOrder // the owner set this leg (e.g. not placed): never overridden
 		}
 		if l.TicketID != "" {
 			if taken, err := b.acc.BotLedgerTicketElsewhere(userID, l.TicketID, row.ID, i); err != nil {
-				return nil, row, "", err
+				return nil, row, "", nil, err
 			} else if taken {
-				return nil, row, "", errTicketTaken
+				return nil, row, "", nil, errTicketTaken
 			}
 		}
 	}
@@ -153,20 +158,20 @@ func (b *botHub) confirmLateDBLocked(userID, codeID int64, in botEventIn) (*botO
 		ok, err := b.acc.ConfirmBotOrderLateAlone(userID, row.ID, reason, o.legsJSON(), b.now().UnixMilli(), ledger, notPlacedLegs)
 		switch {
 		case err != nil:
-			return nil, row, "", err
+			return nil, row, "", nil, err
 		case !ok:
-			return nil, row, "", errUnknownOrder
+			return nil, row, "", nil, errUnknownOrder
 		}
-		return o, row, reason, nil
+		return o, row, reason, never, nil
 	}
 	ok, err := b.acc.ConfirmBotOrderLate(userID, row.ID, reason, o.legsJSON(), o.countedStake("placed"), b.now().UnixMilli(), ledger)
 	switch {
 	case err != nil:
-		return nil, row, "", err
+		return nil, row, "", nil, err
 	case !ok:
-		return nil, row, "", errUnknownOrder
+		return nil, row, "", nil, errUnknownOrder
 	}
-	return o, row, reason, nil
+	return o, row, reason, nil, nil
 }
 
 // handleConfirmedLate is POST /api/me/bot/events with event confirmed_late (protocol 9): 204 when applied (or applied
