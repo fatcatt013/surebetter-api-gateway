@@ -154,7 +154,9 @@ func TestDeleteAccount_LastOwnerAndPaidAreRefused(t *testing.T) {
 		t.Fatalf("the last owner: %v", err)
 	}
 	p, _ := mustUser(t, s, "paid@example.com", RoleUser)
-	s.db.Exec(`UPDATE subscriptions SET state = 'active', price = 990, period = 'monthly' WHERE user_id = ? AND ended_at IS NULL`, p.UserID)
+	// a period end ahead: a paid row without one is expired by its effective state (review 2, M6)
+	s.db.Exec(`UPDATE subscriptions SET state = 'active', price = 990, period = 'monthly', current_period_end = ? WHERE user_id = ? AND ended_at IS NULL`,
+		s.nowMs()+86_400_000, p.UserID)
 	if err := s.DeleteAccount(p, "1.1.1.1", testPassword); err != ErrPaidSubscription {
 		t.Fatalf("a paid subscription: %v", err)
 	}

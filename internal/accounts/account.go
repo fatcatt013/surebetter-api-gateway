@@ -215,9 +215,12 @@ func deletedPlaceholder(uid int64) string {
 
 // DeleteAccount soft-deletes p's account after checking its password: the email is freed (kept in deleted_email), the
 // password and staff role are cleared, a Free subscription ends (cancelled, "Account deleted"), sessions end, extension
-// and bot codes are revoked, bot logins and proxies are deleted, open codes and links are void, and its sockets close.
-// Refused: the last enabled Owner (ErrLastOwner), a waiting or running bot order (ErrBotOrdersOpen), a paid
-// subscription (ErrPaidSubscription: Phase 4 cancels it at the payment provider first).
+// and bot codes are revoked, bot logins, proxies, recordings and the Telegram link are deleted, open codes and links are
+// void, and its sockets close. A staff member's deletion writes a user.deleted audit row (actor = self). Kept: the bot
+// ledger and orders, the audit log, Terms acceptances, customer notes, deleted_email. Refused: the last enabled Owner
+// (ErrLastOwner), a waiting or running bot order or an unchecked outcome_unknown one (ErrBotOrdersOpen), a subscription
+// whose effective state is paid (trialing, active, cancels, past due: ErrPaidSubscription; Phase 4 cancels it at the
+// payment provider first).
 func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	if err := s.checkIP(ip); err != nil {
 		return err
@@ -232,7 +235,8 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	defer tx.Rollback()
 	uid := p.UserID
 	var staffRole sql.NullString
-	err = tx.QueryRow(`SELECT staff_role FROM users WHERE id = ? AND deleted_at IS NULL`, uid).Scan(&staffRole)
+	var email string
+	err = tx.QueryRow(`SELECT staff_role, email FROM users WHERE id = ? AND deleted_at IS NULL`, uid).Scan(&staffRole, &email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -249,7 +253,9 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 		}
 	}
 	var open bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM bot_orders WHERE user_id = ? AND state IN ('waiting', 'running'))`, uid).Scan(&open); err != nil {
+	// An unchecked outcome_unknown order still has work at the agent (late proof, late cashout).
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM bot_orders WHERE user_id = ?
+		AND (state IN ('waiting', 'running') OR state = 'outcome_unknown' AND checked_at = 0))`, uid).Scan(&open); err != nil {
 		return err
 	}
 	if open {
@@ -259,16 +265,26 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	if err != nil {
 		return err
 	}
+	now := s.nowMs()
 	if ok {
-		switch cur.state {
-		case StateTrialing, StateActive, StatePastDue:
+		grace, err := s.grace(tx)
+		if err != nil {
+			return err
+		}
+		switch effectiveState(cur.state, cur.end, cur.cancelAt, now, grace) { // what the account has now, not as stored
+		case StateTrialing, StateActive, StateCancels, StatePastDue:
 			return ErrPaidSubscription
 		}
 		if err := s.endSubscription(tx, cur.id, uid, StateCancelled, 0, "Account deleted"); err != nil {
 			return err
 		}
 	}
-	now := s.nowMs()
+	if staffRole.Valid { // staff deletions are audited (actor = self), with the deletion
+		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorStaff, ActorID: uid, ActorEmail: email, Action: "user.deleted",
+			TargetKind: "user", TargetID: uid, TargetLabel: email, Detail: "Own account deleted", IP: maskIP(ip)}); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`UPDATE users SET deleted_at = ?, deleted_email = email, email = ?, password_hash = '!', staff_role = NULL,
 		role = ? WHERE id = ?`, now, deletedPlaceholder(uid), RoleUser, uid); err != nil {
 		return err
@@ -286,6 +302,8 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 		{`DELETE FROM bot_logins WHERE user_id = ?`, []any{uid}},
 		{`DELETE FROM bot_window_proxies WHERE user_id = ?`, []any{uid}}, // before the proxies they reference
 		{`DELETE FROM bot_proxies WHERE user_id = ?`, []any{uid}},
+		{`DELETE FROM telegram_links WHERE user_id = ?`, []any{uid}},
+		{`DELETE FROM bot_recordings WHERE user_id = ?`, []any{uid}},
 		{`UPDATE email_codes SET superseded_at = ? WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, []any{now, uid}},
 		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
 		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, uid}},
