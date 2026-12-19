@@ -224,3 +224,43 @@ func TestMailTemplates(t *testing.T) {
 		t.Fatal("an unknown kind rendered")
 	}
 }
+
+func TestMailTemplates_MissingDataKeyIsAnError(t *testing.T) {
+	for kind, data := range map[string]map[string]string{
+		MailSignupCode:      {"code": "123456"},
+		MailEmailChangeCode: {"minutes": "15"},
+		MailResetLink:       {"link": "", "minutes": "60"},
+	} {
+		if _, _, _, err := renderMail(kind, data); err == nil {
+			t.Errorf("%s rendered with data %v", kind, data)
+		}
+	}
+	s, _, _ := newTestService(t)
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := s.queueMail(tx, Mail{Kind: MailResetLink, To: "u@example.com"}); err == nil {
+		t.Fatal("queueMail queued a mail with no link")
+	}
+	var n int
+	tx.QueryRow(`SELECT COUNT(*) FROM email_log`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("rows queued: %d", n)
+	}
+}
+
+func TestMailTemplates_CzechWording(t *testing.T) {
+	_, text, _, _ := renderMail(MailResetLink, map[string]string{"link": "https://x.example/r", "minutes": "60"})
+	for _, want := range []string{"Nové heslo k účtu SureBetter si nastavíte na tomto odkazu:", "lze ho použít jen jednou", "\n\nTým SureBetter"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %q", want, text)
+		}
+	}
+	for kind, data := range map[string]map[string]string{MailSignupCode: {"code": "123456", "minutes": "15"}, MailTest: nil} {
+		if _, text, _, _ := renderMail(kind, data); !strings.HasSuffix(text, "\n\nTým SureBetter") {
+			t.Errorf("%s signature: %q", kind, text)
+		}
+	}
+}

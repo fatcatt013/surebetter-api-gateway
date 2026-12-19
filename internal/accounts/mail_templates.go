@@ -18,7 +18,7 @@ const (
 	MailTest            = "test"              // nothing
 )
 
-const mailSignature = "\n\nSureBetter"
+const mailSignature = "\n\nTým SureBetter"
 
 // mailTemplates renders a kind's subject and plain text from its data. A subject never carries a code or a link (the
 // subject stays in email_log after the body is cleared).
@@ -32,13 +32,22 @@ var mailTemplates = map[string]func(d map[string]string) (subject, text string){
 			"Kód platí %s minut. Pokud jste o změnu e-mailu nežádali, tento e-mail můžete ignorovat.", d["code"], d["minutes"]) + mailSignature
 	},
 	MailResetLink: func(d map[string]string) (string, string) {
-		return "SureBetter: obnovení hesla", fmt.Sprintf("Dobrý den,\n\nnové heslo k účtu SureBetter nastavíte na tomto odkazu:\n\n%s\n\n"+
-			"Odkaz platí %s minut a lze ho použít jednou. Pokud jste o obnovení hesla nežádali, tento e-mail můžete ignorovat.",
+		return "SureBetter: obnovení hesla", fmt.Sprintf("Dobrý den,\n\nNové heslo k účtu SureBetter si nastavíte na tomto odkazu:\n\n%s\n\n"+
+			"Odkaz platí %s minut a lze ho použít jen jednou. Pokud jste o obnovení hesla nežádali, tento e-mail můžete ignorovat.",
 			d["link"], d["minutes"]) + mailSignature
 	},
 	MailTest: func(map[string]string) (string, string) {
 		return "SureBetter: testovací e-mail", "Dobrý den,\n\ntoto je testovací e-mail z nastavení SureBetter. Odesílání funguje." + mailSignature
 	},
+}
+
+// mailRequired lists the data keys each kind reads; renderMail refuses a kind whose data lacks one (or has it empty),
+// so queueMail fails inside the caller's transaction instead of queueing a mail with a hole in it.
+var mailRequired = map[string][]string{
+	MailSignupCode:      {"code", "minutes"},
+	MailEmailChangeCode: {"code", "minutes"},
+	MailResetLink:       {"link", "minutes"},
+	MailTest:            nil,
 }
 
 var codeParagraph = regexp.MustCompile(`^[0-9]{6}$`)
@@ -49,6 +58,11 @@ func renderMail(kind string, d map[string]string) (subject, text, htmlBody strin
 	tpl, ok := mailTemplates[kind]
 	if !ok {
 		return "", "", "", fmt.Errorf("unknown mail kind %q", kind)
+	}
+	for _, k := range mailRequired[kind] {
+		if d[k] == "" {
+			return "", "", "", fmt.Errorf("mail kind %q: missing data %q", kind, k)
+		}
 	}
 	subject, text = tpl(d)
 	var b strings.Builder
