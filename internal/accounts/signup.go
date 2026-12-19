@@ -284,11 +284,11 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Princ
 	return p, token, nil
 }
 
-// ResendCode sends an unverified account a new sign-up code and returns when the next may be asked for. The answer is
-// the same for an unknown, verified or disabled email (nothing is sent) and while the cooldown or the hourly cap runs
-// (the time left).
+// ResendCode sends an unverified account a new sign-up code when one may be sent (the 60 s cooldown and 5 an hour still
+// hold) and always answers 60 s: the same for an unknown, verified or disabled email, within the cooldown and past the
+// hourly cap, so the answer tells nothing about the email. Every request counts on ip (the code limit, 20 in 15 min).
 func (s *Service) ResendCode(ip, email string) (time.Duration, error) {
-	if ok, wait := s.codeIPLimit.check(ip); !ok {
+	if ok, wait := s.codeIPLimit.take(ip); !ok {
 		return 0, &LockedError{RetryAfter: wait}
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -301,13 +301,9 @@ func (s *Service) ResendCode(ip, email string) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	sent, err := s.sendCode(uid, PurposeSignup, email)
 	var soon *TooSoonError
-	if errors.As(err, &soon) {
-		return soon.RetryAfter, nil
-	}
-	if err != nil {
+	if _, err := s.sendCode(uid, PurposeSignup, email); err != nil && !errors.As(err, &soon) {
 		return 0, err
 	}
-	return sent.ResendAfter, nil
+	return codeCooldown, nil
 }

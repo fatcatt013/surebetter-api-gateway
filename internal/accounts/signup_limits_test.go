@@ -88,3 +88,33 @@ func TestSignup_SimultaneousFirstSignupsOfOneEmail(t *testing.T) {
 		t.Fatalf("created %d, too_soon %d, other %d, mails %d", created.Load(), soon.Load(), other.Load(), mailCount(t, s, "same@example.com"))
 	}
 }
+
+// M1: resend answers the same 60 s whatever the email's state, and every request counts on the IP.
+func TestResend_AlwaysSixtyAndCountedPerIP(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	openSignups(t, s)
+	if _, err := s.Signup("1.1.1.1", validSignup("r@example.com")); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(20 * time.Second)
+	if d, err := s.ResendCode("8.8.8.1", "r@example.com"); err != nil || d != codeCooldown || mailCount(t, s, "r@example.com") != 1 {
+		t.Fatalf("within the cooldown: %v %v", d, err)
+	}
+	for i := 0; i < 4; i++ { // the hourly cap (5 codes)
+		clk.advance(61 * time.Second)
+		s.ResendCode("8.8.8.1", "r@example.com")
+	}
+	clk.advance(61 * time.Second)
+	if d, err := s.ResendCode("8.8.8.1", "r@example.com"); err != nil || d != codeCooldown || mailCount(t, s, "r@example.com") != 5 {
+		t.Fatalf("past the hourly cap: %v %v (mails %d)", d, err, mailCount(t, s, "r@example.com"))
+	}
+	for i := 0; i < 20; i++ {
+		if d, err := s.ResendCode("8.8.8.2", fmt.Sprintf("nobody%d@example.com", i)); err != nil || d != codeCooldown {
+			t.Fatalf("resend %d: %v %v", i+1, d, err)
+		}
+	}
+	var locked *LockedError
+	if _, err := s.ResendCode("8.8.8.2", "nobody@example.com"); !errors.As(err, &locked) {
+		t.Fatalf("the 21st resend from one IP: %v", err)
+	}
+}
