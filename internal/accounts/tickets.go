@@ -47,3 +47,14 @@ func (t *tickets) redeem(tok string) (Principal, bool) {
 	}
 	return v.p, true
 }
+
+// revokeUser voids every unredeemed ticket of userID.
+func (t *tickets) revokeUser(userID int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, v := range t.m {
+		if v.p.UserID == userID {
+			delete(t.m, k)
+		}
+	}
+}

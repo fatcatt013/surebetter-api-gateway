@@ -120,11 +120,17 @@ func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (cod
 			return codeSent{}, &LockedError{RetryAfter: wait}
 		}
 	}
-	// A pending sign-up (unverified, enabled) does not hold its address: whoever proves the mailbox gets it (verify).
+	// A classic pending sign-up (unverified, enabled, not unproven) does not hold its address: whoever proves the
+	// mailbox gets it (verify). An unproven account (made while email was off) and an email-bound invite do hold it.
 	var taken bool
 	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ?
-		AND (email_verified_at IS NOT NULL OR disabled_at IS NOT NULL OR deleted_at IS NOT NULL))`, email).Scan(&taken); err != nil {
+		AND (email_verified_at IS NOT NULL OR email_unproven_at IS NOT NULL OR disabled_at IS NOT NULL OR deleted_at IS NOT NULL))`, email).Scan(&taken); err != nil {
 		return codeSent{}, err
+	}
+	if !taken {
+		if taken, err = s.emailReserved(s.db, email, 0); err != nil {
+			return codeSent{}, err
+		}
 	}
 	if taken {
 		for _, k := range keys {
@@ -138,18 +144,22 @@ func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (cod
 // releasePendingEmail frees email for userID's email change: an unverified, enabled sign-up holding it is released in
 // q (soft-deleted under a placeholder, like a deleted account: many tables reference users, so the row stays), its open
 // codes and staff reset codes void. A verified or disabled holder is left alone (the UPDATE then fails UNIQUE).
-func (s *Service) releasePendingEmail(q querier, userID int64, email string, now int64) error {
+func (s *Service) releasePendingEmail(q txExec, userID int64, email string, now int64) (purged, error) {
 	var id int64
 	err := q.QueryRow(`SELECT id FROM users WHERE email = ? AND id <> ? AND deleted_at IS NULL AND email_verified_at IS NULL
-		AND disabled_at IS NULL`, email, userID).Scan(&id)
+		AND email_unproven_at IS NULL AND disabled_at IS NULL`, email, userID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return purged{}, nil
 	}
 	if err != nil {
-		return err
+		return purged{}, err
 	}
 	if err := s.endCurrentSubscription(q, id, "Sign-up released"); err != nil { // staff may have given it Free time
-		return err
+		return purged{}, err
+	}
+	pu, err := s.purgeAccess(q, id, now, purgeOpts{secrets: true})
+	if err != nil {
+		return purged{}, err
 	}
 	for _, st := range []struct {
 		sql  string
@@ -161,10 +171,10 @@ func (s *Service) releasePendingEmail(q querier, userID int64, email string, now
 		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, id}},
 	} {
 		if _, err := q.Exec(st.sql, st.args...); err != nil {
-			return err
+			return purged{}, err
 		}
 	}
-	return nil
+	return pu, nil
 }
 
 // ChangeEmailNow is the change of email while the provider is off: the same checks and limits as ChangeEmailStart (the
@@ -196,6 +206,11 @@ func (s *Service) ChangeEmailNow(p Principal, ip, email, password string) (Princ
 	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ? AND id <> ?)`, email, p.UserID).Scan(&taken); err != nil {
 		return Principal{}, err
 	}
+	if !taken {
+		if taken, err = s.emailReserved(s.db, email, 0); err != nil {
+			return Principal{}, err
+		}
+	}
 	if taken {
 		for _, k := range keys {
 			s.takenLimit.fail(k)
@@ -215,7 +230,7 @@ func (s *Service) ChangeEmailNow(p Principal, ip, email, password string) (Princ
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
-	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = NULL WHERE id = ?`, email, p.UserID)
+	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = NULL, email_unproven_at = ? WHERE id = ?`, email, now, p.UserID)
 	if isUnique(err) {
 		return Principal{}, ErrEmailTaken
 	}
@@ -258,10 +273,11 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
-	if err := s.releasePendingEmail(tx, p.UserID, try.email, now); err != nil {
+	released, err := s.releasePendingEmail(tx, p.UserID, try.email, now)
+	if err != nil {
 		return Principal{}, err
 	}
-	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?`, try.email, now, p.UserID)
+	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ?, email_unproven_at = NULL WHERE id = ?`, try.email, now, p.UserID)
 	if isUnique(err) {
 		return Principal{}, ErrEmailTaken
 	}
@@ -277,6 +293,9 @@ func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, er
 	}
 	if err := tx.Commit(); err != nil {
 		return Principal{}, err
+	}
+	if released.userID != 0 {
+		s.closePurged(released, true)
 	}
 	p.Email = try.email
 	return p, nil
@@ -364,8 +383,7 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 		role = ? WHERE id = ?`, now, deletedPlaceholder(uid), RoleUser, uid); err != nil {
 		return err
 	}
-	codes, err := returningIDs(tx, `UPDATE extension_codes SET revoked_at = ?, code_enc = NULL WHERE user_id = ? AND revoked_at IS NULL
-		RETURNING id`, now, uid)
+	pu, err := s.purgeAccess(tx, uid, now, purgeOpts{secrets: true})
 	if err != nil {
 		return err
 	}
@@ -373,12 +391,6 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM sessions WHERE user_id = ?`, []any{uid}},
-		{`DELETE FROM bot_logins WHERE user_id = ?`, []any{uid}},
-		{`DELETE FROM bot_window_proxies WHERE user_id = ?`, []any{uid}}, // before the proxies they reference
-		{`DELETE FROM bot_proxies WHERE user_id = ?`, []any{uid}},
-		{`DELETE FROM telegram_links WHERE user_id = ?`, []any{uid}},
-		{`DELETE FROM bot_recordings WHERE user_id = ?`, []any{uid}},
 		{`UPDATE email_codes SET superseded_at = ? WHERE user_id = ? AND used_at IS NULL AND superseded_at IS NULL`, []any{now, uid}},
 		{`UPDATE reset_links SET expires_at = ? WHERE user_id = ? AND used_at IS NULL AND expires_at > ?`, []any{now, uid, now}},
 		{`UPDATE reset_codes SET used_at = ? WHERE user_id = ? AND used_at IS NULL`, []any{now, uid}},
@@ -390,9 +402,6 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	for _, id := range codes {
-		s.conns.CloseCode(id)
-	}
-	s.conns.CloseUser(uid)
+	s.closePurged(pu, true)
 	return nil
 }

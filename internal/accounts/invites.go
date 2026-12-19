@@ -237,3 +237,12 @@ func (s *Service) InviteGift(code string) (plan, free string, until *int64, err 
 	}
 	return plan, free, until, nil
 }
+
+// emailReserved reports whether a valid (unused, unrevoked, unexpired) email-bound invite other than exceptInvite
+// holds email: a self sign-up or an email change may not take that address.
+func (s *Service) emailReserved(q querier, email string, exceptInvite int64) (bool, error) {
+	var held bool
+	err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM invites WHERE email = ? AND id <> ? AND used_at IS NULL AND revoked_at IS NULL
+		AND expires_at > ?)`, email, exceptInvite, s.nowMs()).Scan(&held)
+	return held, err
+}

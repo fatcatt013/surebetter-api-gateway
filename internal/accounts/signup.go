@@ -171,17 +171,22 @@ var errSignupRace = errors.New("signup race")
 // signupTarget is the sign-up's view of email: the unverified account to take over (0 = none), ErrEmailTaken for a
 // verified or disabled one, TooSoonError while the last code is less than a minute old.
 func (s *Service) signupTarget(q querier, email string) (int64, error) {
+	if held, err := s.emailReserved(q, email, 0); err != nil { // an email-bound invite holds the address
+		return 0, err
+	} else if held {
+		return 0, ErrEmailTaken
+	}
 	var uid int64
-	var verified, disabled, lastCode sql.NullInt64
-	err := q.QueryRow(`SELECT id, email_verified_at, disabled_at,
+	var verified, unproven, disabled, lastCode sql.NullInt64
+	err := q.QueryRow(`SELECT id, email_verified_at, email_unproven_at, disabled_at,
 		(SELECT created_at FROM email_codes WHERE user_id = users.id AND purpose = ? ORDER BY id DESC LIMIT 1)
-		FROM users WHERE email = ? AND deleted_at IS NULL`, PurposeSignup, email).Scan(&uid, &verified, &disabled, &lastCode)
+		FROM users WHERE email = ? AND deleted_at IS NULL`, PurposeSignup, email).Scan(&uid, &verified, &unproven, &disabled, &lastCode)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return 0, nil
 	case err != nil:
 		return 0, err
-	case verified.Valid || disabled.Valid || !s.EmailEnabled(): // off: any account holds its address
+	case verified.Valid || unproven.Valid || disabled.Valid || !s.EmailEnabled(): // off: any account holds its address
 		return 0, ErrEmailTaken
 	}
 	if wait := lastCode.Int64 + codeCooldown.Milliseconds() - s.nowMs(); lastCode.Valid && wait > 0 {
@@ -198,6 +203,7 @@ func (s *Service) signupWrite(c ClientInfo, email, hash string, plan *SignupPlan
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
+	var taken purged
 	uid, err := s.signupTarget(tx, email)
 	if err != nil {
 		return SignupResult{}, "", err
@@ -214,13 +220,22 @@ func (s *Service) signupWrite(c ClientInfo, email, hash string, plan *SignupPlan
 		if uid, err = res.LastInsertId(); err != nil {
 			return SignupResult{}, "", err
 		}
-	} else if _, err := tx.Exec(`UPDATE users SET password_hash = ?, signup_plan = ? WHERE id = ?`, hash, plan.stored(), uid); err != nil {
-		return SignupResult{}, "", err
+	} else {
+		if _, err := tx.Exec(`UPDATE users SET password_hash = ?, signup_plan = ? WHERE id = ?`, hash, plan.stored(), uid); err != nil {
+			return SignupResult{}, "", err
+		}
+		// A takeover of an abandoned row ends everything the old holder had.
+		if taken, err = s.purgeAccess(tx, uid, now, purgeOpts{secrets: true}); err != nil {
+			return SignupResult{}, "", err
+		}
 	}
 	if err := acceptLegal(tx, uid, legal, now); err != nil {
 		return SignupResult{}, "", err
 	}
-	if !s.EmailEnabled() { // off: no code; the account signs in
+	if !s.EmailEnabled() { // off: no code; the account signs in, its address unproven
+		if _, err := tx.Exec(`UPDATE users SET email_unproven_at = ?, last_seen_at = ? WHERE id = ?`, now, now, uid); err != nil {
+			return SignupResult{}, "", err
+		}
 		token, sid, err := s.createSession(tx, uid, c)
 		if err != nil {
 			return SignupResult{}, "", err
@@ -249,6 +264,9 @@ func (s *Service) signupWrite(c ClientInfo, email, hash string, plan *SignupPlan
 	}
 	if err := tx.Commit(); err != nil {
 		return SignupResult{}, "", err
+	}
+	if taken.userID != 0 {
+		s.closePurged(taken, true)
 	}
 	s.wakeMailer()
 	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, "", nil

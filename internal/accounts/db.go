@@ -742,6 +742,10 @@ var migrations = []string{
 	// account's email, so a link mailed to a former address is dead after an email change. NULL (links made before) =
 	// no address: never usable.
 	`ALTER TABLE reset_links ADD COLUMN email TEXT;`,
+	// 32: email_unproven_at (security review 3, C2): Unix ms an account was made without a mailbox proof (sign-up or
+	// email change while EMAIL_PROVIDER=off). NULL = the address was proven, or is a classic unverified sign-up. Any
+	// mailbox proof (a verified code, a redeemed reset link) clears it.
+	`ALTER TABLE users ADD COLUMN email_unproven_at INTEGER;`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)

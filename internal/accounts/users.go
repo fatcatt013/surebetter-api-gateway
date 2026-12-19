@@ -95,7 +95,7 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 		return Principal{}, "", ErrInviteEmail
 	}
 	now := s.nowMs()
-	uid, err := s.registerRow(tx, email, hash, inv.role, now)
+	uid, taken, err := s.registerRow(tx, email, hash, inv.role, inv.id, now)
 	if err != nil {
 		return Principal{}, "", err
 	}
@@ -115,6 +115,9 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 	if err := tx.Commit(); err != nil {
 		return Principal{}, "", err
 	}
+	if taken.userID != 0 {
+		s.closePurged(taken, true)
+	}
 	p := Principal{UserID: uid, Email: email, Role: inv.role, SessionID: sid}
 	if err := s.fillAccess(&p); err != nil {
 		return Principal{}, "", err
@@ -122,31 +125,41 @@ func (s *Service) RegisterFrom(c ClientInfo, in RegisterInput) (Principal, strin
 	return p, token, nil
 }
 
-// registerRow inserts the invite registration's user, or takes over an unverified, enabled account with the email:
-// the new password and role, the chosen plan and the earlier Terms acceptances cleared, its open codes void.
-func (s *Service) registerRow(tx querier, email, hash, role string, now int64) (int64, error) {
+// registerRow inserts the invite registration's user, or takes over a classic abandoned sign-up: an unverified, enabled
+// account with the email, made while email was on and never unproven. While email is off no unverified row counts as
+// abandoned (it is a live account), and with email on an unproven one is not either: both answer ErrEmailTaken, as does
+// an address another valid email-bound invite holds. A takeover gets the new password and role, the chosen plan and the
+// earlier Terms acceptances cleared, its open codes void, and all its access ended (see purgeAccess; close the sockets
+// of the returned purged after the commit).
+func (s *Service) registerRow(tx *sql.Tx, email, hash, role string, inviteID, now int64) (int64, purged, error) {
+	if held, err := s.emailReserved(tx, email, inviteID); err != nil {
+		return 0, purged{}, err
+	} else if held {
+		return 0, purged{}, ErrEmailTaken
+	}
 	var uid int64
-	var verified, disabled sql.NullInt64
-	err := tx.QueryRow(`SELECT id, email_verified_at, disabled_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
-		Scan(&uid, &verified, &disabled)
+	var verified, disabled, unproven sql.NullInt64
+	err := tx.QueryRow(`SELECT id, email_verified_at, disabled_at, email_unproven_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
+		Scan(&uid, &verified, &disabled, &unproven)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
 			email, hash, role, now, now)
 		if isUnique(err) {
-			return 0, ErrEmailTaken
+			return 0, purged{}, ErrEmailTaken
 		}
 		if err != nil {
-			return 0, err
+			return 0, purged{}, err
 		}
-		return res.LastInsertId()
+		uid, err = res.LastInsertId()
+		return uid, purged{}, err
 	case err != nil:
-		return 0, err
-	case verified.Valid || disabled.Valid:
-		return 0, ErrEmailTaken
+		return 0, purged{}, err
+	case verified.Valid || disabled.Valid || unproven.Valid || !s.EmailEnabled():
+		return 0, purged{}, ErrEmailTaken
 	}
 	if err := s.endCurrentSubscription(tx, uid, "Sign-up taken over"); err != nil { // staff may have given it Free time
-		return 0, err
+		return 0, purged{}, err
 	}
 	for _, q := range []struct {
 		sql  string
@@ -157,10 +170,11 @@ func (s *Service) registerRow(tx querier, email, hash, role string, now int64) (
 		{`DELETE FROM terms_acceptances WHERE user_id = ?`, []any{uid}},
 	} {
 		if _, err := tx.Exec(q.sql, q.args...); err != nil {
-			return 0, err
+			return 0, purged{}, err
 		}
 	}
-	return uid, nil
+	pu, err := s.purgeAccess(tx, uid, now, purgeOpts{secrets: true})
+	return uid, pu, err
 }
 
 // UserInfo is one row of the admin user list.
