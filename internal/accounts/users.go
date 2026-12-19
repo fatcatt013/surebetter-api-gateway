@@ -171,9 +171,10 @@ type UserInfo struct {
 	DisabledAt  *int64 `json:"disabled_at"`
 }
 
-// ListUsers returns every user, oldest first.
+// ListUsers returns every user not deleted, oldest first.
 func (s *Service) ListUsers() ([]UserInfo, error) {
-	rows, err := s.db.Query(`SELECT id, email, role, created_at, onboarded_at, last_seen_at, disabled_at FROM users ORDER BY created_at, id`)
+	rows, err := s.db.Query(`SELECT id, email, role, created_at, onboarded_at, last_seen_at, disabled_at FROM users
+		WHERE deleted_at IS NULL ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
