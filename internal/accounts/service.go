@@ -152,6 +152,19 @@ func (s *Service) background(f func()) {
 // waitBackground waits until every background job has finished (tests, shutdown).
 func (s *Service) waitBackground() { s.bg.Wait() }
 
+// WaitBackground waits for every background job (a forgot-password lookup and mail, a late deletion step) for at most
+// timeout and reports whether they all finished: shutdown calls it before the database closes.
+func (s *Service) WaitBackground(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() { s.bg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
 // NewService wraps an opened database (OpenDB). now may be nil (time.Now).
 func NewService(db *sql.DB, now func() time.Time) *Service {
 	if now == nil {

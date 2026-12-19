@@ -1154,6 +1154,10 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
+	// No request can start a background job any more: let the running ones finish before the accounts DB closes.
+	if !acc.WaitBackground(10 * time.Second) {
+		log.Warn().Msg("accounts background jobs did not finish in 10 s")
+	}
 	rdb.Close()
 }
 

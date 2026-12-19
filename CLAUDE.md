@@ -115,7 +115,8 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
   send. The Brevo webhook (`/api/hooks/brevo`, outside CSRF) updates rows by `provider_id`. Wiring in `main()`, before
   the routes: `SetMailer(mailerFrom(cfg))`, `SetMailSender(name, from)`, `SetAppURL`, `SetBrevoWebhookSecret` (next to
   `SetConnections`). Shutdown order: `cancel()` the context, wait for the mailer goroutine at most 25 s (`mailerDone`),
-  then `srv.Shutdown`; the deferred `accountsDB.Close()` runs last, so a send in flight settles before the DB closes.
+  then `srv.Shutdown`, then `acc.WaitBackground(10 s)` (background jobs of requests, e.g. forgot-password); the deferred
+  `accountsDB.Close()` runs last, so a send in flight and a background job settle before the DB closes.
 - Account deletion (`DeleteAccount`): refused `409 bot_orders_open` while a bot order is waiting or running (also
   `last_owner`, `paid_subscription`); the row's email becomes `deleted-<id>-<12 hex>@deleted.invalid` (normalizeEmail refuses the `.invalid` TLD) and the old address is kept
   in `users.deleted_email`, which feeds `trial_eligible` (a deleted account's trial still counts). It revokes bot codes
