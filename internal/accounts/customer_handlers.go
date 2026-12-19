@@ -108,3 +108,33 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+
+func (s *Service) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	sent, err := s.ChangeEmailStart(principal(r), clientIP(r), in.Email, in.Password)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	email, _ := normalizeEmail(in.Email)
+	writeJSON(w, http.StatusOK, map[string]any{"email": email, "resend_after": secs(sent.ResendAfter), "expires_in": secs(sent.ExpiresIn)})
+}
+
+func (s *Service) handleChangeEmailVerify(w http.ResponseWriter, r *http.Request) {
+	var in codeInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	p, err := s.ChangeEmailVerify(principal(r), clientIP(r), in.Code)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}

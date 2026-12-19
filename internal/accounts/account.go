@@ -1,5 +1,10 @@
 package accounts
 
+import (
+	"errors"
+	"strings"
+)
+
 // The customer's own account (Phase 3a): password, email, deletion. Self-actions write no audit row (the spec audits
 // staff actions); an account deletion is on the subscription timeline.
 
@@ -76,4 +81,69 @@ func (s *Service) ChangePassword(p Principal, ip, current, password string) erro
 		s.conns.CloseSession(id)
 	}
 	return nil
+}
+
+// ChangeEmailStart checks p's password and the new address (free, different) and emails a 6-digit code to it (the
+// sign-up code rules; within the minute nothing new is sent and the timers of the code already out are returned).
+func (s *Service) ChangeEmailStart(p Principal, ip, email, password string) (codeSent, error) {
+	if err := s.checkIP(ip); err != nil {
+		return codeSent{}, err
+	}
+	email, err := normalizeEmail(email)
+	if err != nil {
+		return codeSent{}, err
+	}
+	if email == strings.ToLower(p.Email) {
+		return codeSent{}, &FieldError{Field: "email"}
+	}
+	if err := s.confirmPassword(p.UserID, ip, password); err != nil {
+		return codeSent{}, err
+	}
+	var taken bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE email = ?)`, email).Scan(&taken); err != nil {
+		return codeSent{}, err
+	}
+	if taken {
+		return codeSent{}, ErrEmailTaken
+	}
+	return s.sendCode(p.UserID, PurposeEmailChange, email)
+}
+
+// ChangeEmailVerify checks the email-change code and moves p's account to the new address (verified). Wrong codes count
+// as in VerifyEmail; an address taken meanwhile answers ErrEmailTaken.
+func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, error) {
+	if ok, wait := s.codeIPLimit.check(ip); !ok {
+		return Principal{}, &LockedError{RetryAfter: wait}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Principal{}, err
+	}
+	defer tx.Rollback()
+	id, email, err := s.checkCode(tx, p.UserID, PurposeEmailChange, code)
+	var wrong *CodeWrongError
+	if errors.As(err, &wrong) {
+		tx.Rollback()
+		s.codeIPLimit.fail(ip)
+		return Principal{}, s.codeFailed(id)
+	}
+	if err != nil {
+		return Principal{}, err
+	}
+	now := s.nowMs()
+	_, err = tx.Exec(`UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?`, email, now, p.UserID)
+	if isUnique(err) {
+		return Principal{}, ErrEmailTaken
+	}
+	if err != nil {
+		return Principal{}, err
+	}
+	if _, err := tx.Exec(`UPDATE email_codes SET used_at = ? WHERE id = ?`, now, id); err != nil {
+		return Principal{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Principal{}, err
+	}
+	p.Email = email
+	return p, nil
 }
