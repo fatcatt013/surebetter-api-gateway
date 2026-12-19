@@ -29,7 +29,9 @@ import (
 //     or still open. The reason gets the agent's, a "Cashout outcome unknown" alert is raised; the order stays
 //     outcome_unknown.
 // Never for a dry run or a prematch order, never while the user's Dry run is on, never once the owner checked the order
-// or set a leg by hand (the "One leg placed" alert says so: hintLateCashout). The bots' pause is left on.
+// or set a leg by hand (the "One leg placed" alert says so: hintLateCashout), never once the late proofs disagree (the
+// reason's " · Late proofs disagree", bot_late.go: cashout_open refused, a pressed cashed_out_late recorded but the order
+// left outcome_unknown and unchecked). The bots' pause is left on.
 //
 // Nothing placed (protocol 17, lateAloneProto; owner 2026-12-18 after order 0154f503): `not_placed_late` whose legs leave
 // no played leg placed: the one leg the order's final event reported placed (pressed, unconfirmed) is proven not placed,
@@ -458,9 +460,12 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 	b.trackLateLocked(row, o, o.state, nil)
 	b.relayLocked(fx, o, botEventMsg{Event: o.state, Bookmaker: in.Bookmaker, Reason: o.reason})
 	fx.notify(userID)
+	checked := in.Event == eventCashedOutLate && o.state == "cashed_out" // not after late proofs that disagree
 	if in.Event == eventCashedOutLate {
 		b.alertOrderEndLocked(o, "cashed_out", o.reason, false, fx) // the "Cashed out" info alert
-		b.sendRoutineLocked(userID, row.CodeID)                     // checked: the agent clears the windows' needs-check flag
+		if checked {
+			b.sendRoutineLocked(userID, row.CodeID) // checked: the agent clears the windows' needs-check flag
+		}
 	} else if b.alerts != nil {
 		title := titleBetLeftOpen
 		if in.Event == eventCashoutUnknown {
@@ -470,7 +475,7 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 			Title: title, Detail: joinDetail("Order "+shortID(row.ID), o.info.Match, b.orderWhereLocked(o), capLate(in.Reason))}, nil, fx)
 	}
 	b.release(fx)
-	if in.Event == eventCashedOutLate {
+	if checked {
 		b.resolveOrderAlerts(userID, row.ID) // its "One leg placed" alert: nothing is left open
 	}
 	log.Info().Int64("user", userID).Str("order_id", row.ID).Str("event", in.Event).Str("reason", o.reason).Msg("bot order: late cashout")
@@ -478,22 +483,28 @@ func (b *botHub) lateCashoutEnd(userID, codeID int64, in botEventIn) error {
 }
 
 // lateCashoutWriteLocked writes the standalone cashout's end on row (why: lateCashoutRowLocked's). A nil order with a
-// nil error: applied before. errUnknownOrder: why is not "", or a prematch order (never cashed out by the agent: the
-// late-cashout check refuses it). b.mu and b.dbMu must be held.
+// nil error: applied before. errUnknownOrder: why is not "", a prematch order (never cashed out by the agent: the
+// late-cashout check refuses it), or cashout_open after late proofs that disagree (a cashed_out_late then keeps the order
+// outcome_unknown, unchecked). b.mu and b.dbMu must be held.
 func (b *botHub) lateCashoutWriteLocked(userID int64, row accounts.BotOrderRow, why string, in botEventIn) (*botOrder, error) {
 	part := capLate(in.Reason)
+	disagreed := lateProofsDisagreed(row.Reason)
 	switch {
 	case why != "" && in.Event == eventCashedOutLate && row.State == "cashed_out" && lateAloneReason(row.Reason):
 		return nil, nil // posted again
 	case why != "":
 		return nil, errUnknownOrder
-	case (in.Event == eventCashoutOpen || in.Event == eventCashoutUnknown) && part != "" && strings.HasSuffix(row.Reason, " · "+part):
+	case (in.Event == eventCashoutOpen || in.Event == eventCashoutUnknown || (disagreed && in.Event == eventCashedOutLate)) &&
+		part != "" && strings.HasSuffix(row.Reason, " · "+part):
 		return nil, nil // posted again
 	case !rowIsLive(row):
 		return nil, errUnknownOrder // a lone leg confirmed late on a prematch order: the owner decides (as lateCashoutCheck)
+	case disagreed && in.Event == eventCashoutOpen:
+		// The late proofs disagree (bot_late.go): nothing was pressed, the owner checks; no "Bet left open".
+		return nil, errUnknownOrder
 	}
 	state := "outcome_unknown"
-	if in.Event == eventCashedOutLate {
+	if in.Event == eventCashedOutLate && !disagreed { // disagreed: recorded, the order stays the owner's to check
 		state = "cashed_out"
 	}
 	o := lateOrderOf(userID, row, state)
@@ -563,6 +574,10 @@ func (b *botHub) lateCashoutCheck(userID, codeID int64, orderID string, n int) (
 	row, why, err := b.lateCashoutRowLocked(userID, codeID, orderID)
 	if err != nil || why != "" {
 		return lateCashoutView{Why: why}, err
+	}
+	if lateProofsDisagreed(row.Reason) {
+		// Both bets may be on (bot_late.go, markLateProofsDisagree): the owner checks the bet history.
+		return lateCashoutView{Why: whyLateProofsDisagree}, nil
 	}
 	if !newEnough {
 		// An older agent (the first protocol-12 build's proof has holes) never cashes out on its own.

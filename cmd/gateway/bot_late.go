@@ -46,17 +46,51 @@ var (
 // alert titleLateProofsDisagree about the order naming the leg's bookmaker, at most one open per order (a repeat while it
 // is open in the app updates its detail and time, no second Telegram message; one dismissed, or never stored with "In the
 // app" off, is raised anew), on the attention kind's switches.
+//
+// The late cashout blocked (owner 2026-12-19): after such a disagreement both bets may really be on (a normal arb), and
+// cashing out the leg that looked alone would lose money. While the order still waits for its check (outcome_unknown,
+// not checked) its reason gets the marker " · Late proofs disagree" (markLateProofsDisagree, written once, under mu +
+// dbMu before any message, relayed as outcome_unknown with the new reason): stored with the order, so it outlives a
+// restart, and shown in the app (an alert can be dismissed, pruned, or never stored with "In the app" off: not a block).
+// lateProofsDisagreed reads it: the late-cashout check answers {"ok":false,"why":whyLateProofsDisagree}, cashout_open
+// is refused 404 (nothing was pressed, so nothing about money is lost; "Bet left open" would push a cashout of a bet
+// that may be half of an arb). A cashout the agent pressed before the disagreement reached it (it asks right before
+// the press) is the truth about money and is still taken: cashout_unknown as before; cashed_out_late with its reason
+// part and the "Cashed out" alert (the amount reaches the ledger over POST /api/me/bot/results either way), but the
+// order stays outcome_unknown and unchecked, its alerts open: the owner checks the other leg in the bet history, sets
+// it by hand (the bankroll leg PUT) and marks the order Checked. A stopped (nothing placed) or checked order gets no
+// marker: no cashout is allowed on it anyway.
 const (
 	titleLateProofsDisagree  = "Late proofs disagree"
 	detailLateProofsDisagree = "Not placed late earlier, confirmed late now"
 	hintCheckBetHistory      = "check the bet history"
+	// markLateProofsDisagree is the reason part that blocks the order's late cashout (lateProofsDisagreed).
+	markLateProofsDisagree = titleLateProofsDisagree
+	// detailLateCashoutBlocked: the alert's part while the marker blocks the late cashout.
+	detailLateCashoutBlocked = "late cashout blocked"
+	// whyLateProofsDisagree is the late-cashout check's refusal on a marked order.
+	whyLateProofsDisagree = "the late proofs disagree"
 )
 
-// The Czech texts of the alert (telegram_cs.go keeps the map literals; these are this file's own).
+// The Czech texts of the alert (telegram_cs.go keeps the map literals; these are this file's own). The marker is also
+// a detail part: an order's reason goes into its alerts' details.
 func init() {
 	alertTitlesCS[titleLateProofsDisagree] = "Dodatečná ověření si odporují"
+	detailPartsCS[markLateProofsDisagree] = "dodatečná ověření si odporují"
 	detailPartsCS[detailLateProofsDisagree] = "dříve dodatečně ověřeno jako nevsazené, nyní dodatečně potvrzeno"
+	detailPartsCS[detailLateCashoutBlocked] = "dodatečný cashout zablokován"
 	detailPartsCS[hintCheckBetHistory] = "zkontroluj historii sázek"
+}
+
+// lateProofsDisagreed: reason carries the marker of late proofs that disagree (a part of its own: " · " before it,
+// the end or " · " after it). An agent's reason part that happens to read the same only blocks, never allows.
+func lateProofsDisagreed(reason string) bool {
+	for _, p := range strings.Split(reason, " · ") {
+		if p == markLateProofsDisagree {
+			return true
+		}
+	}
+	return false
 }
 
 // lateReason is the stored reason of an order confirmed late: "Confirmed late · <agent's reason>" (the agent's capped at
@@ -96,7 +130,10 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 	b.dbMu.Lock() // every queued write of an earlier change is done: the reads are current, the write is in order
 	o, row, reason, never, err := b.confirmLateDBLocked(userID, codeID, in)
 	var open *accounts.BotAlertRow
+	var marked *botOrder
+	var markErr error
 	if errors.Is(err, errLateProofsDisagree) {
+		marked, markErr = b.markLateProofsDisagreeLocked(userID, &row)
 		var oerr error
 		if open, oerr = b.openOrderAlertLocked(userID, row.ID, titleLateProofsDisagree); oerr != nil {
 			log.Error().Err(oerr).Str("order_id", row.ID).Msg("bot alerts: reading the open late proofs alert failed")
@@ -104,8 +141,15 @@ func (b *botHub) confirmLate(userID, codeID int64, in botEventIn) error {
 	}
 	b.dbMu.Unlock()
 	if errors.Is(err, errLateProofsDisagree) {
+		if marked != nil { // the late cashout is blocked from now on: the app shows the new reason
+			b.relayLocked(fx, marked, botEventMsg{Event: marked.state, Bookmaker: in.Bookmaker, Reason: marked.reason})
+			fx.notify(userID)
+		}
 		b.lateProofsDisagreeLocked(userID, codeID, row, in, open, fx)
 		b.release(fx)
+		if markErr != nil {
+			return markErr // 500: the agent posts it again, the marker is written then
+		}
 		return errUnknownOrder
 	}
 	if err != nil || o == nil {
@@ -258,6 +302,25 @@ func disagreeingLegs(userID int64, row accounts.BotOrderRow, in botEventIn) []in
 	return out
 }
 
+// markLateProofsDisagreeLocked writes the marker that blocks the late cashout into row's reason (see
+// markLateProofsDisagree) while the order waits for its check (outcome_unknown, not checked) and does not carry it yet;
+// row takes the new reason. The order as rebuilt for the relay, or nil when nothing was written. b.mu and b.dbMu must
+// be held.
+func (b *botHub) markLateProofsDisagreeLocked(userID int64, row *accounts.BotOrderRow) (*botOrder, error) {
+	if row.State != "outcome_unknown" || row.CheckedAt != 0 || lateProofsDisagreed(row.Reason) {
+		return nil, nil
+	}
+	reason := withPart(row.Reason, markLateProofsDisagree)
+	ok, err := b.acc.EndBotOrderLate(userID, row.ID, row.State, reason, row.Stake, false, b.now().UnixMilli())
+	if err != nil || !ok {
+		return nil, err
+	}
+	row.Reason = reason
+	o := lateOrderOf(userID, *row, row.State)
+	o.reason = reason
+	return o, nil
+}
+
 // openOrderAlertLocked returns userID's alert titled title about orderID that is open in the app (stored, neither
 // resolved nor dismissed), or nil. b.dbMu must be held (every earlier alert write is done).
 func (b *botHub) openOrderAlertLocked(userID int64, orderID, title string) (*accounts.BotAlertRow, error) {
@@ -293,7 +356,11 @@ func (b *botHub) lateProofsDisagreeLocked(userID, codeID int64, row accounts.Bot
 	if b.alerts == nil {
 		return
 	}
-	detail := joinDetail("Order "+shortID(row.ID), o.info.Match, strings.Join(books, ", "), detailLateProofsDisagree, hintCheckBetHistory)
+	blocked := ""
+	if lateProofsDisagreed(row.Reason) {
+		blocked = detailLateCashoutBlocked
+	}
+	detail := joinDetail("Order "+shortID(row.ID), o.info.Match, strings.Join(books, ", "), detailLateProofsDisagree, blocked, hintCheckBetHistory)
 	if open != nil {
 		a := alertOfRow(*open)
 		a.Detail, a.CreatedAt = detail, b.now().UnixMilli()
