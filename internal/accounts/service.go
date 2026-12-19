@@ -104,19 +104,20 @@ func (e *FieldError) Error() string { return "invalid_value: " + e.Field }
 
 // Service is the accounts API over one SQLite database.
 type Service struct {
-	db         *sql.DB
-	now        func() time.Time
-	conns      Connections
-	emailLimit *limiter // failed logins per email
-	ipLimit    *limiter // failed logins, unknown invite and reset codes per client IP
-	tickets    *tickets
-	stateHook  func(userID int64, key string) // SetStateHook; nil = none
-	codes      CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
-	codesHTTP  bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
-	mailer     Mailer                         // SetMailer; LogMailer by default
-	mailWake   chan struct{}                  // wakeMailer → RunMailer
-	appURL     string                         // SetAppURL: https://host for links in emails ("" = paths only)
-	mailFrom   string                         // SetMailSender: the sender the admin email card shows
+	db          *sql.DB
+	now         func() time.Time
+	conns       Connections
+	emailLimit  *limiter // failed logins per email
+	ipLimit     *limiter // failed logins, unknown invite and reset codes per client IP
+	tickets     *tickets
+	stateHook   func(userID int64, key string) // SetStateHook; nil = none
+	codes       CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
+	codesHTTP   bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
+	mailer      Mailer                         // SetMailer; LogMailer by default
+	mailWake    chan struct{}                  // wakeMailer → RunMailer
+	appURL      string                         // SetAppURL: https://host for links in emails ("" = paths only)
+	mailFrom    string                         // SetMailSender: the sender the admin email card shows
+	brevoSecret string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
 }
 
 // NewService wraps an opened database (OpenDB). now may be nil (time.Now).

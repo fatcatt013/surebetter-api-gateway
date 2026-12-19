@@ -939,6 +939,8 @@ func newMux(hub *Hub, valueHub *ValueHub, tg *telegram.Notifier, gate *wsGate) *
 		mux.Handle("/api/auth/", accountsAPI)
 		mux.Handle("/api/me/", accountsAPI)
 		mux.Handle("/api/admin/", accountsAPI)
+		// Provider callbacks (Brevo delivery events): no session, no CSRF, their own secret.
+		mux.Handle("/api/hooks/", gate.acc.HooksHandler())
 		mux.Handle("/api/stats/", gate.acc.RequireEntitlement(accounts.EntStatistics, newStatsAPI(gate.acc)))
 		if gate.rdb != nil {
 			// More specific than /api/me/: Check score (matchstats.go).
@@ -1002,6 +1004,7 @@ func main() {
 	acc.SetMailer(mailer)
 	acc.SetMailSender(cfg.EmailFromName, cfg.EmailFrom)
 	acc.SetAppURL(cfg.AppPublicURL)
+	acc.SetBrevoWebhookSecret(cfg.BrevoWebhookSecret)
 	log.Info().Str("provider", mailer.Name()).Msg("email provider")
 	if inv, created, err := acc.EnsureBootstrapInvite(); err != nil {
 		log.Fatal().Err(err).Msg("Failed to create the bootstrap admin invite")
