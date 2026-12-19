@@ -165,41 +165,66 @@ func (s *Service) SetConnections(c Connections) {
 // IssueTicket returns a 30-second single-use WebSocket ticket for p.
 func (s *Service) IssueTicket(p Principal) string { return s.tickets.issue(p) }
 
-// RedeemTicket returns the principal a ticket was issued to. A ticket works once, and not for a
-// user disabled, a session ended or a code revoked since it was issued.
-func (s *Service) RedeemTicket(t string) (Principal, bool) {
-	p, ok := s.tickets.redeem(t)
-	if !ok {
-		return Principal{}, false
-	}
-	if !s.StillValid(p) {
-		return Principal{}, false
-	}
-	if err := s.fillCodeAccess(&p); err != nil {
-		log.Error().Err(err).Msg("ticket access read failed")
-		return Principal{}, false
-	}
-	return p, true
-}
+// errNotValid: the principal's user, session or code is gone (validity).
+var errNotValid = errors.New("not valid")
 
-// StillValid reports whether p's user exists and is enabled, its session (if any) still exists, its extension code (if
-// any) is not revoked, and an extension code's account still has the extension entitlement.
-func (s *Service) StillValid(p Principal) bool {
+// validity is nil when p's user exists, is enabled and not deleted, its session (if any) still exists and its code (if
+// any) is not revoked; ErrPlanRequired when all that holds but an extension code's account lacks extension; errNotValid
+// or a read error otherwise.
+func (s *Service) validity(p Principal) error {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users u WHERE u.id = ? AND u.disabled_at IS NULL AND u.deleted_at IS NULL
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM users u WHERE u.id = ? AND u.disabled_at IS NULL AND u.deleted_at IS NULL
 		AND (? = 0 OR EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = u.id))
 		AND (? = 0 OR EXISTS (SELECT 1 FROM extension_codes WHERE id = ? AND user_id = u.id AND revoked_at IS NULL))`,
-		p.UserID, p.SessionID, p.SessionID, p.CodeID, p.CodeID).Scan(&n)
-	if err != nil || n == 0 {
-		return false
+		p.UserID, p.SessionID, p.SessionID, p.CodeID, p.CodeID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errNotValid
 	}
 	if p.CodeID != 0 && p.CodeKind != KindBot {
 		ent, err := s.Entitlements(p.UserID)
-		if err != nil || !codeAllowed(p.CodeKind, ent) {
-			return false
+		if err != nil {
+			return err
+		}
+		if !codeAllowed(p.CodeKind, ent) {
+			return ErrPlanRequired
 		}
 	}
-	return true
+	return nil
+}
+
+// StillValid reports whether p is still valid (validity is nil).
+func (s *Service) StillValid(p Principal) bool { return s.validity(p) == nil }
+
+// RedeemTicketErr returns the principal a ticket was issued to. A ticket works once, and not for a user disabled or
+// deleted, a session ended or a code revoked since it was issued; an extension ticket whose account lost extension
+// answers ErrPlanRequired (the socket is refused 403 plan_required).
+func (s *Service) RedeemTicketErr(t string) (Principal, bool, error) {
+	p, ok := s.tickets.redeem(t)
+	if !ok {
+		return Principal{}, false, nil
+	}
+	if err := s.validity(p); err != nil {
+		if errors.Is(err, ErrPlanRequired) {
+			return Principal{}, false, ErrPlanRequired
+		}
+		if !errors.Is(err, errNotValid) {
+			log.Error().Err(err).Msg("ticket validity read failed")
+		}
+		return Principal{}, false, nil
+	}
+	if err := s.fillCodeAccess(&p); err != nil {
+		log.Error().Err(err).Msg("ticket access read failed")
+		return Principal{}, false, nil
+	}
+	return p, true, nil
+}
+
+// RedeemTicket is RedeemTicketErr without the reason (the remote view's agent socket).
+func (s *Service) RedeemTicket(t string) (Principal, bool) {
+	p, ok, _ := s.RedeemTicketErr(t)
+	return p, ok
 }
 
 func (s *Service) nowMs() int64 { return s.now().UnixMilli() }

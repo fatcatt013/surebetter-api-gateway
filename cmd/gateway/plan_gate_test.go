@@ -738,3 +738,28 @@ func agentUpQuiet(t *testing.T, srv *httptest.Server, code, status string) *webs
 	waitFor(t, func() bool { s, _ := postStatus(t, srv, code, status); return s == 204 }, "the bot socket attached")
 	return bot
 }
+
+// An extension code whose plan lost extension is answered 403 plan_required everywhere, also its ticket at /ws, so the
+// extension keeps the code and shows Plan ended (roadmap Phase 3); an unknown code stays 401.
+func TestPlan_ExtensionCodeWithoutExtensionIs403(t *testing.T) {
+	srv, svc, db, _, _, _ := newPlanServer(t)
+	tok := newUser(t, svc, "u@example.com", accounts.RoleUser)
+	uid := userIDOf(t, svc, tok)
+	ext := newCode(t, srv, tok, "extension")
+	ticket := wsTicket(t, srv, ext) // issued while the plan still had extension
+	setPlan(t, db, uid, "")
+	for _, path := range []string{"/api/auth/me", "/api/me/state"} {
+		if s, b := request(t, srv, "GET", path, "", "", bearer(ext)); s != http.StatusForbidden || !strings.Contains(b, `"plan_required"`) {
+			t.Fatalf("%s: %d %s", path, s, b)
+		}
+	}
+	if s, b := request(t, srv, "POST", "/api/auth/ws-ticket", "", `{}`, bearer(ext)); s != http.StatusForbidden || !strings.Contains(b, `"plan_required"`) {
+		t.Fatalf("ws-ticket: %d %s", s, b)
+	}
+	if _, status, err := dial(t, srv, "/ws?ticket="+ticket, nil); err == nil || status != http.StatusForbidden {
+		t.Fatalf("/ws with the earlier ticket: %d %v", status, err)
+	}
+	if s, _ := request(t, srv, "GET", "/api/auth/me", "", "", bearer("SBX-AAAA-BBBB-CCCC")); s != http.StatusUnauthorized {
+		t.Fatalf("an unknown code: %d", s)
+	}
+}

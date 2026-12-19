@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/redis/go-redis/v9"
@@ -22,30 +23,38 @@ type wsGate struct {
 	afterAdmit func()
 }
 
-// admit returns the connecting principal: a ?ticket= (extension), else the session cookie of a
-// same-site page. With AUTH_REQUIRED off, anyone else is admitted with a zero principal.
-func (g *wsGate) admit(r *http.Request) (accounts.Principal, bool) {
+// admit returns the connecting principal: a ?ticket= (extension), else the session cookie of a same-site page. With
+// AUTH_REQUIRED off, anyone else is admitted with a zero principal. planEnded: the credential is an extension code (or
+// its ticket) whose account lost extension; the caller answers 403 plan_required whatever AUTH_REQUIRED says.
+func (g *wsGate) admit(r *http.Request) (p accounts.Principal, ok, planEnded bool) {
 	if g == nil || g.acc == nil {
-		return accounts.Principal{}, true
+		return accounts.Principal{}, true, false
 	}
 	if t := r.URL.Query().Get("ticket"); t != "" {
-		if p, ok := g.acc.RedeemTicket(t); ok {
-			return p, true
+		p, ok, err := g.acc.RedeemTicketErr(t)
+		if ok {
+			return p, true, false
 		}
-		return accounts.Principal{}, !g.required
+		if errors.Is(err, accounts.ErrPlanRequired) {
+			return accounts.Principal{}, false, true
+		}
+		return accounts.Principal{}, !g.required, false
 	}
 	// A browser always sends Origin on a WebSocket; a cookie from another site's page must not
 	// open the feed. An absent Origin is a non-browser client.
 	if o := r.Header.Get("Origin"); o == "" || accounts.SameHost(o, r) {
 		p, ok, err := g.acc.Authenticate(r)
+		if errors.Is(err, accounts.ErrPlanRequired) {
+			return accounts.Principal{}, false, true
+		}
 		if err != nil {
 			log.Error().Err(err).Msg("ws auth failed")
 		}
 		if ok {
-			return p, true
+			return p, true, false
 		}
 	}
-	return accounts.Principal{}, !g.required
+	return accounts.Principal{}, !g.required, false
 }
 
 func (g *wsGate) track(c *Client) {

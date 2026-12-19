@@ -310,7 +310,8 @@ func (s *Service) DeleteExtensionCode(userID, id int64) error {
 }
 
 // AuthenticateCode returns the principal of a live extension code (pasted text is normalised).
-// Revoked codes and disabled users do not authenticate.
+// Revoked codes, deleted and disabled users do not authenticate; an extension code whose account lacks the extension
+// entitlement answers ErrPlanRequired.
 func (s *Service) AuthenticateCode(code string) (Principal, bool, error) {
 	code = normalizeCode(code)
 	if !strings.HasPrefix(code, "SBX-") {
@@ -342,7 +343,7 @@ func (s *Service) AuthenticateCode(code string) (Principal, bool, error) {
 		return Principal{}, false, err
 	}
 	if !codeAllowed(p.CodeKind, p.Ent) {
-		return Principal{}, false, nil
+		return Principal{}, false, ErrPlanRequired // the extension keeps its code and shows Plan ended
 	}
 	return p, true, nil
 }

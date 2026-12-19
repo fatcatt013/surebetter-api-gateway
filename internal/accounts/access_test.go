@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -112,14 +113,20 @@ func TestCodes_FollowThePlan(t *testing.T) {
 	if s.StillValid(Principal{UserID: p.UserID, CodeID: ext.ID, CodeKind: KindExtension}) {
 		t.Fatal("an extension code stayed valid without extension")
 	}
-	if _, ok, err := s.AuthenticateCode(ext.Code); ok || err != nil {
+	if _, ok, err := s.AuthenticateCode(ext.Code); ok || !errors.Is(err, ErrPlanRequired) {
 		t.Fatalf("extension code without extension: %v %v", ok, err)
 	}
-	if code, _ := a.call(newClient(), "GET", "/api/auth/me", nil, map[string]string{"Authorization": "Bearer " + ext.Code}); code != 401 {
-		t.Fatalf("me with the extension code: %d", code)
+	for _, path := range []string{"/api/auth/me", "/api/me/state"} {
+		if code, b := a.call(newClient(), "GET", path, nil, map[string]string{"Authorization": "Bearer " + ext.Code}); code != 403 ||
+			obj(t, b)["error"] != "plan_required" {
+			t.Fatalf("%s with the extension code: %d %s", path, code, b)
+		}
 	}
-	if _, ok := s.RedeemTicket(tk); ok {
-		t.Fatal("an extension ticket redeemed without extension")
+	if code, _ := a.call(newClient(), "GET", "/api/auth/me", nil, map[string]string{"Authorization": "Bearer SBX-AAAA-BBBB-CCCC"}); code != 401 {
+		t.Fatalf("an unknown code: %d", code)
+	}
+	if _, ok, err := s.RedeemTicketErr(tk); ok || !errors.Is(err, ErrPlanRequired) {
+		t.Fatalf("an extension ticket without extension: %v %v", ok, err)
 	}
 	if code, b := a.call(newClient(), "POST", "/api/me/extension-codes", map[string]string{"kind": KindExtension}, ck); code != 403 || obj(t, b)["error"] != "plan_required" {
 		t.Fatalf("no plan: extension code %d %s", code, b)

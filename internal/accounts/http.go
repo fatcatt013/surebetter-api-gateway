@@ -63,7 +63,7 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 		}
 		p, ok, err := s.Authenticate(r)
 		if err != nil {
-			internalError(w, err)
+			authError(w, err)
 			return
 		}
 		if !ok {
@@ -82,7 +82,7 @@ func (s *Service) RequireEntitlement(need Entitlements, next http.Handler) http.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok, err := s.Authenticate(r)
 		if err != nil {
-			internalError(w, err)
+			authError(w, err)
 			return
 		}
 		if !ok {
@@ -103,7 +103,7 @@ func (s *Service) RequireEntitlementExceptBotCode(need Entitlements, next http.H
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, ok, err := s.Authenticate(r)
 		if err != nil {
-			internalError(w, err)
+			authError(w, err)
 			return
 		}
 		if !ok {
@@ -372,4 +372,14 @@ func writeServiceError(w http.ResponseWriter, err error) {
 func isJSON(contentType string) bool {
 	mt, _, err := mime.ParseMediaType(contentType)
 	return err == nil && mt == "application/json"
+}
+
+// authError answers a failed Authenticate: 403 plan_required for an extension code whose account lacks extension
+// (the extension keeps its code), else 500.
+func authError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrPlanRequired) {
+		writeErr(w, http.StatusForbidden, ErrPlanRequired.Error())
+		return
+	}
+	internalError(w, err)
 }

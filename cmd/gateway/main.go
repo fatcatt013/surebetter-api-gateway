@@ -788,7 +788,11 @@ func wsHandler[T any](hub *StateHub[T], gate *wsGate, notify bool) http.HandlerF
 			http.Error(w, "max clients reached", http.StatusServiceUnavailable)
 			return
 		}
-		principal, ok := gate.admit(r)
+		principal, ok, planEnded := gate.admit(r)
+		if planEnded {
+			accounts.WriteError(w, http.StatusForbidden, "plan_required")
+			return
+		}
 		if !ok {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
