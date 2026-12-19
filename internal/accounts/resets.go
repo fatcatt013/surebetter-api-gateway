@@ -30,7 +30,7 @@ func (s *Service) CreateReset(adminID, userID int64) (NewReset, error) {
 	if err != nil {
 		return NewReset{}, err
 	}
-	if !verified.Valid {
+	if !verified.Valid && s.EmailEnabled() { // off: no self sign-up proves a mailbox, and none can be taken over
 		return NewReset{}, ErrUserUnverified
 	}
 	code := newShortCode()
@@ -69,7 +69,7 @@ func (s *Service) resetByCode(q querier, code string) (id, userID int64, email s
 	if err != nil {
 		return 0, 0, "", false, err
 	}
-	return id, userID, email, !used.Valid && !disabled.Valid && verified.Valid && s.nowMs() < exp, nil
+	return id, userID, email, !used.Valid && !disabled.Valid && (verified.Valid || !s.EmailEnabled()) && s.nowMs() < exp, nil
 }
 
 // CheckReset returns the email a usable reset code belongs to (for the "New password" page).

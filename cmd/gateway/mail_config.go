@@ -6,13 +6,15 @@ import (
 	"github.com/surebetter/api-gateway/internal/accounts"
 )
 
-// mailerFrom picks the email provider: brevo when EMAIL_PROVIDER=brevo and BREVO_API_KEY, EMAIL_FROM and APP_PUBLIC_URL
+// mailerFrom picks the email provider: off when EMAIL_PROVIDER=off (nothing is sent or queued; sign-up needs no code), brevo when EMAIL_PROVIDER=brevo and BREVO_API_KEY, EMAIL_FROM and APP_PUBLIC_URL
 // (the links in mails need the app's address) are all set; otherwise the log provider, with an error line when brevo
 // was asked for and a warning for an unknown provider name.
 func mailerFrom(cfg Config) accounts.Mailer {
 	switch cfg.EmailProvider {
 	case "", "log":
 		return accounts.LogMailer{}
+	case "off":
+		return accounts.OffMailer{}
 	case "brevo":
 	default:
 		log.Warn().Str("EMAIL_PROVIDER", cfg.EmailProvider).Msg("email: unknown provider, using the log provider")

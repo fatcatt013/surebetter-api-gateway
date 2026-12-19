@@ -76,7 +76,7 @@ func (s *Service) LoginFrom(c ClientInfo, email, password string) (Principal, st
 	if disabled.Valid {
 		return Principal{}, "", ErrDisabled
 	}
-	if !verified.Valid {
+	if !verified.Valid && s.EmailEnabled() { // with the provider off, a pending account signs in: no mailbox proof exists
 		lim.reset(key)
 		sent, err := s.sendCode(p.UserID, PurposeSignup, p.Email)
 		var soon *TooSoonError

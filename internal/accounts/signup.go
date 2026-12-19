@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 var (
@@ -34,6 +36,8 @@ type SignupResult struct {
 	ResendAfter int         `json:"resend_after"`
 	ExpiresIn   int         `json:"expires_in"`
 	Plan        *SignupPlan `json:"plan"`
+	SignedIn    bool        `json:"-"` // email off: no code, the account is signed in (the handler answers signed_in and user)
+	User        *MeView     `json:"-"`
 }
 
 // legalVersions are the current Terms and Privacy versions (0 = none published).
@@ -103,52 +107,62 @@ func (p *SignupPlan) stored() sql.NullString {
 // the IP (10 an hour) before the email is looked up; a taken email (409) and a re-sign-up within the minute (429)
 // answer before the expensive hash.
 func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
+	res, _, err := s.SignupFrom(ClientInfo{IP: ip}, in)
+	return res, err
+}
+
+// SignupFrom is Signup for a caller that takes the session: with the email provider off (EMAIL_PROVIDER=off) it creates
+// the account unverified, records Terms and Privacy, signs it in (the session token is returned, res.SignedIn and
+// res.User set) and sends no code; an existing account with the email, verified or not, answers ErrEmailTaken (no
+// takeover without a mailbox proof). Every other check and limit is the same.
+func (s *Service) SignupFrom(c ClientInfo, in SignupInput) (SignupResult, string, error) {
+	ip := c.IP
 	set, err := s.Settings()
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if set.SignupMode != "open" {
-		return SignupResult{}, ErrSignupsClosed
+		return SignupResult{}, "", ErrSignupsClosed
 	}
 	email, err := normalizeEmail(in.Email)
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if err := checkPassword(in.Password); err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if !in.Adult {
-		return SignupResult{}, &FieldError{Field: "adult"}
+		return SignupResult{}, "", &FieldError{Field: "adult"}
 	}
 	if !in.AcceptTerms {
-		return SignupResult{}, &FieldError{Field: "accept_terms"}
+		return SignupResult{}, "", &FieldError{Field: "accept_terms"}
 	}
 	plan, err := s.signupPlan(in.Plan, in.Period)
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	legal := legalIDs(set)
 	if legal.terms == 0 {
-		return SignupResult{}, ErrTermsUnpublished
+		return SignupResult{}, "", ErrTermsUnpublished
 	}
 	if ok, wait := s.signupIPLimit.take(ipKey(ip)); !ok {
-		return SignupResult{}, &LockedError{RetryAfter: wait}
+		return SignupResult{}, "", &LockedError{RetryAfter: wait}
 	}
 	if _, err := s.signupTarget(s.db, email); err != nil { // before the hash; checked again in the transaction
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	hash, err := hashPassword(in.Password)
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
-	res, err := s.signupWrite(email, hash, plan, legal)
+	res, tok, err := s.signupWrite(c, email, hash, plan, legal)
 	if errors.Is(err, errSignupRace) { // another first sign-up of the email won: answer as a re-sign-up
-		res, err = s.signupWrite(email, hash, plan, legal)
+		res, tok, err = s.signupWrite(c, email, hash, plan, legal)
 	}
 	if errors.Is(err, errSignupRace) {
 		err = ErrEmailTaken
 	}
-	return res, err
+	return res, tok, err
 }
 
 // errSignupRace: the INSERT lost to another first sign-up of the same email (UNIQUE).
@@ -167,7 +181,7 @@ func (s *Service) signupTarget(q querier, email string) (int64, error) {
 		return 0, nil
 	case err != nil:
 		return 0, err
-	case verified.Valid || disabled.Valid:
+	case verified.Valid || disabled.Valid || !s.EmailEnabled(): // off: any account holds its address
 		return 0, ErrEmailTaken
 	}
 	if wait := lastCode.Int64 + codeCooldown.Milliseconds() - s.nowMs(); lastCode.Valid && wait > 0 {
@@ -177,47 +191,67 @@ func (s *Service) signupTarget(q querier, email string) (int64, error) {
 }
 
 // signupWrite creates or takes over the account and issues its code, in one transaction.
-func (s *Service) signupWrite(email, hash string, plan *SignupPlan, legal legalVersions) (SignupResult, error) {
+func (s *Service) signupWrite(c ClientInfo, email, hash string, plan *SignupPlan, legal legalVersions) (SignupResult, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
 	uid, err := s.signupTarget(tx, email)
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if uid == 0 {
 		res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, signup_plan) VALUES (?, ?, ?, ?, ?)`,
 			email, hash, RoleUser, now, plan.stored())
 		if isUnique(err) {
-			return SignupResult{}, errSignupRace
+			return SignupResult{}, "", errSignupRace
 		}
 		if err != nil {
-			return SignupResult{}, err
+			return SignupResult{}, "", err
 		}
 		if uid, err = res.LastInsertId(); err != nil {
-			return SignupResult{}, err
+			return SignupResult{}, "", err
 		}
 	} else if _, err := tx.Exec(`UPDATE users SET password_hash = ?, signup_plan = ? WHERE id = ?`, hash, plan.stored(), uid); err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if err := acceptLegal(tx, uid, legal, now); err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
+	}
+	if !s.EmailEnabled() { // off: no code; the account signs in
+		token, sid, err := s.createSession(tx, uid, c)
+		if err != nil {
+			return SignupResult{}, "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return SignupResult{}, "", err
+		}
+		p := Principal{UserID: uid, Email: email, Role: RoleUser, SessionID: sid}
+		if err := s.fillAccess(&p); err != nil {
+			return SignupResult{}, "", err
+		}
+		res := SignupResult{Email: email, Plan: plan, SignedIn: true}
+		if v, err := s.Me(p); err != nil {
+			log.Error().Err(err).Int64("user", uid).Msg("signup: account data unreadable")
+		} else {
+			res.User = &v
+		}
+		return res, token, nil
 	}
 	sent, err := s.issueCode(tx, uid, PurposeSignup, email)
 	if err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	if !sent.Sent { // signupTarget checked the minute; kept so a password never changes without a new code
-		return SignupResult{}, &TooSoonError{RetryAfter: sent.ResendAfter}
+		return SignupResult{}, "", &TooSoonError{RetryAfter: sent.ResendAfter}
 	}
 	if err := tx.Commit(); err != nil {
-		return SignupResult{}, err
+		return SignupResult{}, "", err
 	}
 	s.wakeMailer()
-	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, nil
+	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, "", nil
 }
 
 // VerifyEmail checks a sign-up code together with the account's password and, when both are right, marks the email
@@ -226,6 +260,9 @@ func (s *Service) signupWrite(email, hash string, plan *SignupPlan, legal legalV
 // answers ErrCodeInvalid, like an email with no open code. Every request counts on c.IP (20 in 15 min) before any work;
 // every comparison spends one of the code's 5 attempts.
 func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Principal, string, error) {
+	if !s.EmailEnabled() {
+		return Principal{}, "", ErrEmailOff
+	}
 	if ok, wait := s.codeIPLimit.take(ipKey(c.IP)); !ok {
 		return Principal{}, "", &LockedError{RetryAfter: wait}
 	}
@@ -288,6 +325,9 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Princ
 // hold) and always answers 60 s: the same for an unknown, verified or disabled email, within the cooldown and past the
 // hourly cap, so the answer tells nothing about the email. Every request counts on ip (the code limit, 20 in 15 min).
 func (s *Service) ResendCode(ip, email string) (time.Duration, error) {
+	if !s.EmailEnabled() {
+		return 0, ErrEmailOff
+	}
 	if ok, wait := s.codeIPLimit.take(ipKey(ip)); !ok {
 		return 0, &LockedError{RetryAfter: wait}
 	}

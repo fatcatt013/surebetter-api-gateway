@@ -60,6 +60,7 @@ var (
 	ErrDisabled           = errors.New("disabled")
 	ErrUserDisabled       = errors.New("user_disabled")
 	ErrEmailTaken         = errors.New("email_taken")
+	ErrEmailOff           = errors.New("email_off")             // the email provider is off: a route that only sends mail
 	ErrInviteEmail        = errors.New("invite_email_mismatch") // the invite names another email
 	ErrInvalidEmail       = errors.New("invalid_email")
 	ErrWeakPassword       = errors.New("weak_password")
@@ -110,31 +111,33 @@ func (e *FieldError) Error() string { return "invalid_value: " + e.Field }
 
 // Service is the accounts API over one SQLite database.
 type Service struct {
-	db            *sql.DB
-	now           func() time.Time
-	conns         Connections
-	emailLimit    *limiter // failed logins per account
-	netLimit      *limiter // failed logins per account from a network where it has a live session (email|masked IP)
-	ipLimit       *limiter // failed logins, unknown invite and reset codes per client IP
-	signupIPLimit *limiter // sign-ups per IP: 10 an hour
-	codeIPLimit   *limiter // wrong 6-digit codes per IP: 20 in 15 min
-	forgotIPLimit *limiter // forgot-password requests per IP: 10 an hour
-	pwLimit       *limiter // wrong current passwords per account (change password, change email, delete): 10 an hour
-	takenLimit    *limiter // email_taken answers of a change-email start, per account ("u:id") and IP ("ip:key"): 10 an hour
-	tickets       *tickets
-	stateHook     func(userID int64, key string) // SetStateHook; nil = none
-	codes         CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
-	codesHTTP     bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
-	mailer        Mailer                         // SetMailer; LogMailer by default
-	mailPendMu    sync.Mutex                     // guards mailPending
-	mailPending   []pendingSettle                // sends whose settle write failed (mail.go)
-	mailWake      chan struct{}                  // wakeMailer → RunMailer
-	appURL        string                         // SetAppURL: https://host for links in emails ("" = paths only)
-	mailFrom      string                         // SetMailSender: the sender the admin email card shows
-	brevoSecret   string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
-	bg            sync.WaitGroup                 // background work started by requests (Forgot's link)
-	bgHook        func()                         // tests: runs first in each background job
-	public        publicCache                    // GET /api/public/plans, 30 s (public.go)
+	db                  *sql.DB
+	now                 func() time.Time
+	conns               Connections
+	emailLimit          *limiter // failed logins per account
+	netLimit            *limiter // failed logins per account from a network where it has a live session (email|masked IP)
+	ipLimit             *limiter // failed logins, unknown invite and reset codes per client IP
+	signupIPLimit       *limiter // sign-ups per IP: 10 an hour
+	codeIPLimit         *limiter // wrong 6-digit codes per IP: 20 in 15 min
+	emailChangeCooldown *limiter // change-email with the provider off: one a minute per account
+	emailChangeHourly   *limiter // and 5 an hour
+	forgotIPLimit       *limiter // forgot-password requests per IP: 10 an hour
+	pwLimit             *limiter // wrong current passwords per account (change password, change email, delete): 10 an hour
+	takenLimit          *limiter // email_taken answers of a change-email start, per account ("u:id") and IP ("ip:key"): 10 an hour
+	tickets             *tickets
+	stateHook           func(userID int64, key string) // SetStateHook; nil = none
+	codes               CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
+	codesHTTP           bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
+	mailer              Mailer                         // SetMailer; LogMailer by default
+	mailPendMu          sync.Mutex                     // guards mailPending
+	mailPending         []pendingSettle                // sends whose settle write failed (mail.go)
+	mailWake            chan struct{}                  // wakeMailer → RunMailer
+	appURL              string                         // SetAppURL: https://host for links in emails ("" = paths only)
+	mailFrom            string                         // SetMailSender: the sender the admin email card shows
+	brevoSecret         string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
+	bg                  sync.WaitGroup                 // background work started by requests (Forgot's link)
+	bgHook              func()                         // tests: runs first in each background job
+	public              publicCache                    // GET /api/public/plans, 30 s (public.go)
 }
 
 // background runs f in its own goroutine (the request has already been answered); waitBackground waits for every job.
@@ -173,20 +176,22 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 	// emailLimit (Decision 6): 20 failures within an hour lock the account for 15 min, except from networks where it
 	// has a live session (LoginFrom). Per IP stays 5 in 15 min → 15 min.
 	return &Service{
-		db:            db,
-		now:           now,
-		conns:         noConnections{},
-		emailLimit:    newLimiter(20, time.Hour, 15*time.Minute, now),
-		netLimit:      newLimiter(20, time.Hour, 15*time.Minute, now),
-		ipLimit:       newLimiter(5, 15*time.Minute, 15*time.Minute, now),
-		signupIPLimit: newLimiter(10, time.Hour, time.Hour, now),
-		codeIPLimit:   newLimiter(20, 15*time.Minute, 15*time.Minute, now),
-		forgotIPLimit: newLimiter(10, time.Hour, time.Hour, now),
-		pwLimit:       newLimiter(10, time.Hour, 15*time.Minute, now),
-		takenLimit:    newLimiter(10, time.Hour, time.Hour, now),
-		tickets:       newTickets(30*time.Second, now),
-		mailer:        LogMailer{},
-		mailWake:      make(chan struct{}, 1),
+		db:                  db,
+		now:                 now,
+		conns:               noConnections{},
+		emailLimit:          newLimiter(20, time.Hour, 15*time.Minute, now),
+		netLimit:            newLimiter(20, time.Hour, 15*time.Minute, now),
+		ipLimit:             newLimiter(5, 15*time.Minute, 15*time.Minute, now),
+		signupIPLimit:       newLimiter(10, time.Hour, time.Hour, now),
+		codeIPLimit:         newLimiter(20, 15*time.Minute, 15*time.Minute, now),
+		forgotIPLimit:       newLimiter(10, time.Hour, time.Hour, now),
+		emailChangeCooldown: newLimiter(1, codeCooldown, codeCooldown, now),
+		emailChangeHourly:   newLimiter(codesPerHour, time.Hour, time.Hour, now),
+		pwLimit:             newLimiter(10, time.Hour, 15*time.Minute, now),
+		takenLimit:          newLimiter(10, time.Hour, time.Hour, now),
+		tickets:             newTickets(30*time.Second, now),
+		mailer:              LogMailer{},
+		mailWake:            make(chan struct{}, 1),
 	}
 }
 

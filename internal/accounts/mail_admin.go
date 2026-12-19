@@ -43,7 +43,7 @@ type EmailLogRow struct {
 type EmailStatus struct {
 	Provider       string        `json:"provider"` // log, brevo
 	Sender         string        `json:"sender"`   // "SureBetter <noreply@…>"; "" = not configured
-	Status         string        `json:"status"`   // log_only, idle, delivering, failing, bounces_high
+	Status         string        `json:"status"`   // off, log_only, idle, delivering, failing, bounces_high
 	Last7d         EmailCounts   `json:"last_7d"`
 	BounceRatePct  float64       `json:"bounce_rate_pct"` // bounced / sent × 100, one decimal; 0 with nothing sent
 	BounceLimitPct float64       `json:"bounce_limit_pct"`
@@ -81,6 +81,8 @@ func (s *Service) EmailStatus() (EmailStatus, error) {
 		return out, err
 	}
 	switch {
+	case out.Provider == "off":
+		out.Status = "off"
 	case out.Provider == "log":
 		out.Status = "log_only"
 	case c.Sent >= bounceMinSent && out.BounceRatePct > bounceLimitPct:
@@ -145,6 +147,9 @@ func (s *Service) EmailLog(before int64, limit int) ([]EmailLogRow, int64, error
 
 // SendTestMail queues a test mail to staff member a's own email, audited (settings.email_test).
 func (s *Service) SendTestMail(a Actor) (int64, error) {
+	if !s.EmailEnabled() {
+		return 0, ErrEmailOff
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err

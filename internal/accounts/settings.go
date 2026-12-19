@@ -11,7 +11,7 @@ import (
 
 // AdminSettings is the admin Settings screen (payment provider settings come in Phase 4).
 type AdminSettings struct {
-	SignupMode    string         `json:"signup_mode"` // open, invite_only (stored; sign-up stays invite-only until Phase 2)
+	SignupMode    string         `json:"signup_mode"` // open, invite_only (open since 2026-12-20; the default stays invite_only)
 	GraceDays     int            `json:"grace_days"`  // past due → expired after this many days
 	Require2FA    []string       `json:"require_2fa"` // staff roles that must use 2FA (Phase 5)
 	TermsVersions []TermsVersion `json:"terms_versions"`

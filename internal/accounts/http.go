@@ -331,6 +331,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 			"resend_after": secs(unverified.ResendAfter)})
 	case errors.Is(err, ErrSignupsClosed):
 		writeErr(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrEmailOff):
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrTermsUnpublished):
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, ErrCodeExpired), errors.Is(err, ErrCodeLocked), errors.Is(err, ErrCodeInvalid):

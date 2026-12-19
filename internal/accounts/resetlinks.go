@@ -36,6 +36,9 @@ func linkToken(code string) (string, bool) {
 // the background), so a known and an unknown email take the same time. At most one link a minute and 5 an hour per
 // account; 10 requests per IP an hour.
 func (s *Service) Forgot(ip, email string) (time.Duration, error) {
+	if !s.EmailEnabled() {
+		return 0, ErrEmailOff
+	}
 	if ok, wait := s.forgotIPLimit.take(ipKey(ip)); !ok {
 		return 0, &LockedError{RetryAfter: wait}
 	}

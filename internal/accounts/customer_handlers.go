@@ -41,9 +41,14 @@ func (s *Service) handleSignup(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	res, err := s.Signup(clientIP(r), in)
+	res, token, err := s.SignupFrom(clientInfo(r), in)
 	if err != nil {
 		writeServiceError(w, err)
+		return
+	}
+	if res.SignedIn { // email off: no code, signed in like a login
+		setSessionCookie(w, r, token)
+		writeJSON(w, http.StatusCreated, map[string]any{"email": res.Email, "plan": res.Plan, "signed_in": true, "user": res.User})
 		return
 	}
 	writeJSON(w, http.StatusCreated, res)
@@ -119,6 +124,21 @@ func (s *Service) handleChangeEmail(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if !s.EmailEnabled() { // off: the address changes at once (unverified)
+		p, err := s.ChangeEmailNow(principal(r), clientIP(r), in.Email, in.Password)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		out := map[string]any{"email": p.Email, "changed": true, "user": nil}
+		if v, err := s.Me(p); err == nil {
+			out["user"] = v
+		} else {
+			out["user"] = p
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	sent, err := s.ChangeEmailStart(principal(r), clientIP(r), in.Email, in.Password)

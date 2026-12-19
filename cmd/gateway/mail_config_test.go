@@ -6,6 +6,13 @@ import (
 	"github.com/surebetter/api-gateway/internal/accounts"
 )
 
+func TestMailerFrom_Off(t *testing.T) {
+	m := mailerFrom(Config{EmailProvider: "off"})
+	if _, ok := m.(accounts.OffMailer); !ok || m.Name() != "off" {
+		t.Fatalf("off: %#v", m)
+	}
+}
+
 func TestMailerFrom(t *testing.T) {
 	if _, ok := mailerFrom(Config{}).(accounts.LogMailer); !ok {
 		t.Fatal("the default is not the log provider")

@@ -67,7 +67,7 @@ type Config struct {
 	// BotAutoPhase (BOT_AUTO_PHASE): the automatic mode's phase this deployment runs, "A" (Log only), "B" (+ Dry run)
 	// or "C" (+ Live); anything else is "A".
 	BotAutoPhase string
-	// Email (internal/accounts mail.go). EMAIL_PROVIDER: log (default: mails go to the gateway log) or brevo
+	// Email (internal/accounts mail.go). EMAIL_PROVIDER: log (default: mails go to the gateway log), off (nothing sent or queued; sign-up needs no code) or brevo
 	// (BREVO_API_KEY, EMAIL_FROM, EMAIL_FROM_NAME; needs APP_PUBLIC_URL for links). BREVO_WEBHOOK_SECRET protects
 	// POST /api/hooks/brevo ("" = the route answers 404).
 	EmailProvider      string

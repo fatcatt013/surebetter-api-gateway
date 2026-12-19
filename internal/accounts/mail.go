@@ -45,6 +45,17 @@ func (LogMailer) Send(_ context.Context, m Message) (string, error) {
 	return "", nil
 }
 
+// OffMailer is the provider "off" (EMAIL_PROVIDER=off): nothing is sent and nothing is queued. Self sign-up then needs no
+// code, forgot-password and the code routes answer 503 email_off.
+type OffMailer struct{}
+
+func (OffMailer) Name() string { return "off" }
+
+func (OffMailer) Send(context.Context, Message) (string, error) { return "", nil }
+
+// EmailEnabled is false only for the provider "off".
+func (s *Service) EmailEnabled() bool { return s.mailer.Name() != "off" }
+
 // Mail is one email to queue: its template kind, the recipient, the account (0 = none) and the template's data.
 type Mail struct {
 	Kind   string
@@ -88,6 +99,9 @@ func (s *Service) SetMailSender(name, email string) {
 
 // queueMail renders m and inserts it queued, due now. q may be a transaction: call s.wakeMailer after the commit.
 func (s *Service) queueMail(q querier, m Mail) (int64, error) {
+	if !s.EmailEnabled() { // off: nothing is queued
+		return 0, nil
+	}
 	subject, text, html, err := renderMail(m.Kind, m.Data)
 	if err != nil {
 		return 0, err

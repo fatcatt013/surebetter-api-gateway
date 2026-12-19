@@ -35,9 +35,10 @@ type PublicLegal struct {
 
 // PublicPlans is GET /api/public/plans.
 type PublicPlans struct {
-	SignupMode string       `json:"signup_mode"` // open, invite_only
-	Plans      []PublicPlan `json:"plans"`
-	Legal      PublicLegal  `json:"legal"`
+	SignupMode   string       `json:"signup_mode"`   // open, invite_only
+	EmailEnabled bool         `json:"email_enabled"` // false only with EMAIL_PROVIDER=off: sign-up needs no code
+	Plans        []PublicPlan `json:"plans"`
+	Legal        PublicLegal  `json:"legal"`
 }
 
 // publicPlansTTL is how long GET /api/public/plans is served from memory (an unauthenticated route: the cache keeps a
@@ -91,7 +92,7 @@ func (s *Service) readPublicPlans() (PublicPlans, error) {
 	if err != nil {
 		return PublicPlans{}, err
 	}
-	out := PublicPlans{SignupMode: set.SignupMode, Plans: []PublicPlan{}, Legal: legalOf(set)}
+	out := PublicPlans{SignupMode: set.SignupMode, EmailEnabled: s.EmailEnabled(), Plans: []PublicPlan{}, Legal: legalOf(set)}
 	rows, err := s.db.Query(planSelect + ` WHERE p.visibility = 'public' AND p.archived_at IS NULL ORDER BY p.sort_order, p.id`)
 	if err != nil {
 		return out, err
