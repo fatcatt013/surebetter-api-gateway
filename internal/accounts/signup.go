@@ -99,7 +99,9 @@ func (p *SignupPlan) stored() sql.NullString {
 // Signup creates an unverified account (no subscription: the paywall after the code) and emails it a 6-digit code.
 // An unverified account with the email is taken over (new password, new chosen plan) only together with a new code to
 // the mailbox: within a minute of the last code it changes nothing and answers TooSoonError, so a password is never
-// replaced silently. Only with Settings → Sign-ups Open and a published Terms version; 10 sign-ups per IP an hour.
+// replaced silently. Only with Settings → Sign-ups Open and a published Terms version. Every valid sign-up counts on
+// the IP (10 an hour) before the email is looked up; a taken email (409) and a re-sign-up within the minute (429)
+// answer before the expensive hash.
 func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	set, err := s.Settings()
 	if err != nil {
@@ -107,9 +109,6 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	}
 	if set.SignupMode != "open" {
 		return SignupResult{}, ErrSignupsClosed
-	}
-	if ok, wait := s.signupIPLimit.check(ip); !ok {
-		return SignupResult{}, &LockedError{RetryAfter: wait}
 	}
 	email, err := normalizeEmail(in.Email)
 	if err != nil {
@@ -132,27 +131,68 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	if legal.terms == 0 {
 		return SignupResult{}, ErrTermsUnpublished
 	}
+	if ok, wait := s.signupIPLimit.take(ip); !ok {
+		return SignupResult{}, &LockedError{RetryAfter: wait}
+	}
+	if _, err := s.signupTarget(s.db, email); err != nil { // before the hash; checked again in the transaction
+		return SignupResult{}, err
+	}
 	hash, err := hashPassword(in.Password)
 	if err != nil {
 		return SignupResult{}, err
 	}
+	res, err := s.signupWrite(email, hash, plan, legal)
+	if errors.Is(err, errSignupRace) { // another first sign-up of the email won: answer as a re-sign-up
+		res, err = s.signupWrite(email, hash, plan, legal)
+	}
+	if errors.Is(err, errSignupRace) {
+		err = ErrEmailTaken
+	}
+	return res, err
+}
 
+// errSignupRace: the INSERT lost to another first sign-up of the same email (UNIQUE).
+var errSignupRace = errors.New("signup race")
+
+// signupTarget is the sign-up's view of email: the unverified account to take over (0 = none), ErrEmailTaken for a
+// verified or disabled one, TooSoonError while the last code is less than a minute old.
+func (s *Service) signupTarget(q querier, email string) (int64, error) {
+	var uid int64
+	var verified, disabled, lastCode sql.NullInt64
+	err := q.QueryRow(`SELECT id, email_verified_at, disabled_at,
+		(SELECT created_at FROM email_codes WHERE user_id = users.id AND purpose = ? ORDER BY id DESC LIMIT 1)
+		FROM users WHERE email = ? AND deleted_at IS NULL`, PurposeSignup, email).Scan(&uid, &verified, &disabled, &lastCode)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	case verified.Valid || disabled.Valid:
+		return 0, ErrEmailTaken
+	}
+	if wait := lastCode.Int64 + codeCooldown.Milliseconds() - s.nowMs(); lastCode.Valid && wait > 0 {
+		return 0, &TooSoonError{RetryAfter: msDur(wait)}
+	}
+	return uid, nil
+}
+
+// signupWrite creates or takes over the account and issues its code, in one transaction.
+func (s *Service) signupWrite(email, hash string, plan *SignupPlan, legal legalVersions) (SignupResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SignupResult{}, err
 	}
 	defer tx.Rollback()
 	now := s.nowMs()
-	var uid int64
-	var verified, disabled sql.NullInt64
-	err = tx.QueryRow(`SELECT id, email_verified_at, disabled_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
-		Scan(&uid, &verified, &disabled)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
+	uid, err := s.signupTarget(tx, email)
+	if err != nil {
+		return SignupResult{}, err
+	}
+	if uid == 0 {
 		res, err := tx.Exec(`INSERT INTO users (email, password_hash, role, created_at, signup_plan) VALUES (?, ?, ?, ?, ?)`,
 			email, hash, RoleUser, now, plan.stored())
 		if isUnique(err) {
-			return SignupResult{}, ErrEmailTaken
+			return SignupResult{}, errSignupRace
 		}
 		if err != nil {
 			return SignupResult{}, err
@@ -160,14 +200,8 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 		if uid, err = res.LastInsertId(); err != nil {
 			return SignupResult{}, err
 		}
-	case err != nil:
+	} else if _, err := tx.Exec(`UPDATE users SET password_hash = ?, signup_plan = ? WHERE id = ?`, hash, plan.stored(), uid); err != nil {
 		return SignupResult{}, err
-	case verified.Valid || disabled.Valid:
-		return SignupResult{}, ErrEmailTaken
-	default:
-		if _, err := tx.Exec(`UPDATE users SET password_hash = ?, signup_plan = ? WHERE id = ?`, hash, plan.stored(), uid); err != nil {
-			return SignupResult{}, err
-		}
 	}
 	if err := acceptLegal(tx, uid, legal, now); err != nil {
 		return SignupResult{}, err
@@ -176,13 +210,12 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	if err != nil {
 		return SignupResult{}, err
 	}
-	if !sent.Sent { // within the minute of the last code: nothing changes (the rollback undoes the new password)
+	if !sent.Sent { // signupTarget checked the minute; kept so a password never changes without a new code
 		return SignupResult{}, &TooSoonError{RetryAfter: sent.ResendAfter}
 	}
 	if err := tx.Commit(); err != nil {
 		return SignupResult{}, err
 	}
-	s.signupIPLimit.fail(ip) // counts sign-ups, not failures
 	s.wakeMailer()
 	return SignupResult{Email: email, ResendAfter: secs(sent.ResendAfter), ExpiresIn: secs(sent.ExpiresIn), Plan: plan}, nil
 }

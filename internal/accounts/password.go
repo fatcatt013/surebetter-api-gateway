@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
@@ -82,7 +83,11 @@ func dummyHash() string {
 // queues instead of exhausting the host's memory.
 var hashSlots = make(chan struct{}, 2)
 
+// argonRuns counts argon2 runs (tests check that cheap answers come before any hash).
+var argonRuns atomic.Int64
+
 func argonKey(pw, salt []byte, t, m uint32, p uint8, keyLen uint32) []byte {
+	argonRuns.Add(1)
 	hashSlots <- struct{}{}
 	defer func() { <-hashSlots }()
 	return argon2.IDKey(pw, salt, t, m, p, keyLen)
