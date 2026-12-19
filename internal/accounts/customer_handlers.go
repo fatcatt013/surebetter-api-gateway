@@ -65,7 +65,7 @@ func (s *Service) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, p)
+	s.writeMe(w, http.StatusOK, p)
 }
 
 func (s *Service) handleResendCode(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +136,7 @@ func (s *Service) handleChangeEmailVerify(w http.ResponseWriter, r *http.Request
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
+	s.writeMe(w, http.StatusOK, p)
 }
 
 func (s *Service) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {

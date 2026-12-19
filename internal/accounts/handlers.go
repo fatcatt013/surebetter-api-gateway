@@ -135,7 +135,7 @@ func (s *Service) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, p)
+	s.writeMe(w, http.StatusOK, p)
 }
 
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +149,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, p)
+	s.writeMe(w, http.StatusOK, p)
 }
 
 func (s *Service) handleResetCheck(w http.ResponseWriter, r *http.Request) {
@@ -196,7 +196,7 @@ func (s *Service) handleReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, token)
-	writeJSON(w, http.StatusOK, p)
+	s.writeMe(w, http.StatusOK, p)
 }
 
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -209,7 +209,7 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, principal(r))
+	s.writeMe(w, http.StatusOK, principal(r))
 }
 
 func (s *Service) handleTicket(w http.ResponseWriter, r *http.Request) {
