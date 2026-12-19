@@ -342,7 +342,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrPaidSubscription), errors.Is(err, ErrNothingToGrant), errors.Is(err, ErrPlanDiffers),
 		errors.Is(err, ErrPlanArchived), errors.Is(err, ErrNotFree), errors.Is(err, ErrNoSubscription),
 		errors.Is(err, ErrSamePlan), errors.Is(err, ErrLastOwner), errors.Is(err, ErrAlreadyStaff),
-		errors.Is(err, ErrVersionExists), errors.Is(err, ErrUserDisabled):
+		errors.Is(err, ErrVersionExists), errors.Is(err, ErrUserDisabled), errors.Is(err, ErrBotOrdersOpen):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrEmailTaken):
 		writeErr(w, http.StatusConflict, err.Error())
@@ -358,7 +358,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, ErrTooLarge):
 		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
-	case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrWeakPassword), errors.Is(err, ErrResetInvalid),
+	case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrWeakPassword), errors.Is(err, ErrWrongPassword), errors.Is(err, ErrResetInvalid),
 		errors.Is(err, ErrResetExpired), errors.Is(err, ErrResetUsed),
 		errors.Is(err, ErrUnknownKey), errors.Is(err, ErrBadValue), errors.Is(err, ErrBadName),
 		errors.Is(err, ErrBadRole), errors.Is(err, ErrSelf), errors.Is(err, ErrBadKind), errors.Is(err, ErrInviteEmail),

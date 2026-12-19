@@ -87,6 +87,8 @@ var (
 	ErrNoSubscription     = errors.New("no_subscription")
 	ErrSamePlan           = errors.New("same_plan")
 	ErrLastOwner          = errors.New("last_owner")
+	ErrWrongPassword      = errors.New("wrong_password")
+	ErrBotOrdersOpen      = errors.New("bot_orders_open")
 	ErrAlreadyStaff       = errors.New("already_staff")
 	ErrVersionExists      = errors.New("version_exists")
 )

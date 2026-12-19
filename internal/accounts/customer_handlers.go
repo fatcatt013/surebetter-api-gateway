@@ -93,3 +93,18 @@ func (s *Service) handleForgot(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "resend_after": secs(d)})
 }
+
+func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Current  string `json:"current"`
+		Password string `json:"password"`
+	}
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	if err := s.ChangePassword(principal(r), clientIP(r), in.Current, in.Password); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

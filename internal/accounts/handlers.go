@@ -44,6 +44,7 @@ func (s *Service) Handler() http.Handler {
 	session("GET /api/me/sessions", s.handleMySessions)
 	session("DELETE /api/me/sessions/{id}", s.handleSignOutSession)
 	session("POST /api/me/sessions/signout-others", s.handleSignOutOthers)
+	session("PUT /api/me/password", s.handleChangePassword)
 
 	staff(PermInvites, "GET /api/admin/invites", s.handleListInvites)
 	staff(PermInvites, "POST /api/admin/invites", s.handleCreateInvite)
