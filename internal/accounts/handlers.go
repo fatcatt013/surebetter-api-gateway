@@ -37,6 +37,9 @@ func (s *Service) Handler() http.Handler {
 	session("POST /api/me/extension-codes", s.handleCreateCode)
 	session("DELETE /api/me/extension-codes/{id}", s.handleRevokeCode)
 	mux.Handle("GET /api/me/extension-codes/{id}/code", s.requireSecure(s.RequireSession(http.HandlerFunc(s.handleRevealCode))))
+	session("GET /api/me/sessions", s.handleMySessions)
+	session("DELETE /api/me/sessions/{id}", s.handleSignOutSession)
+	session("POST /api/me/sessions/signout-others", s.handleSignOutOthers)
 
 	staff(PermInvites, "GET /api/admin/invites", s.handleListInvites)
 	staff(PermInvites, "POST /api/admin/invites", s.handleCreateInvite)

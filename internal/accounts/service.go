@@ -65,6 +65,7 @@ var (
 	ErrResetInvalid       = errors.New("reset_invalid")
 	ErrNotFound           = errors.New("not_found")
 	ErrSelf               = errors.New("cannot_change_self")
+	ErrCurrentSession     = errors.New("current_session") // Sessions list: this browser's own session
 	ErrUnknownKey         = errors.New("unknown_key")
 	ErrBadValue           = errors.New("invalid_value")
 	ErrTooLarge           = errors.New("too_large")
