@@ -167,7 +167,7 @@ func (s *Service) releasePendingEmail(q querier, userID int64, email string, now
 // pending sign-up that holds it and voiding open reset links. Attempts count
 // as in VerifyEmail (each request on ip, each comparison on the code); an address taken meanwhile answers ErrEmailTaken.
 func (s *Service) ChangeEmailVerify(p Principal, ip, code string) (Principal, error) {
-	if ok, wait := s.codeIPLimit.take(ip); !ok {
+	if ok, wait := s.codeIPLimit.take(ipKey(ip)); !ok {
 		return Principal{}, &LockedError{RetryAfter: wait}
 	}
 	try, err := s.tryCode(p.UserID, PurposeEmailChange, code)

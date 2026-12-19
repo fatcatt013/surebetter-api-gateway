@@ -131,7 +131,7 @@ func (s *Service) Signup(ip string, in SignupInput) (SignupResult, error) {
 	if legal.terms == 0 {
 		return SignupResult{}, ErrTermsUnpublished
 	}
-	if ok, wait := s.signupIPLimit.take(ip); !ok {
+	if ok, wait := s.signupIPLimit.take(ipKey(ip)); !ok {
 		return SignupResult{}, &LockedError{RetryAfter: wait}
 	}
 	if _, err := s.signupTarget(s.db, email); err != nil { // before the hash; checked again in the transaction
@@ -226,7 +226,7 @@ func (s *Service) signupWrite(email, hash string, plan *SignupPlan, legal legalV
 // answers ErrCodeInvalid, like an email with no open code. Every request counts on c.IP (20 in 15 min) before any work;
 // every comparison spends one of the code's 5 attempts.
 func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Principal, string, error) {
-	if ok, wait := s.codeIPLimit.take(c.IP); !ok {
+	if ok, wait := s.codeIPLimit.take(ipKey(c.IP)); !ok {
 		return Principal{}, "", &LockedError{RetryAfter: wait}
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -288,7 +288,7 @@ func (s *Service) VerifyEmail(c ClientInfo, email, code, password string) (Princ
 // hold) and always answers 60 s: the same for an unknown, verified or disabled email, within the cooldown and past the
 // hourly cap, so the answer tells nothing about the email. Every request counts on ip (the code limit, 20 in 15 min).
 func (s *Service) ResendCode(ip, email string) (time.Duration, error) {
-	if ok, wait := s.codeIPLimit.take(ip); !ok {
+	if ok, wait := s.codeIPLimit.take(ipKey(ip)); !ok {
 		return 0, &LockedError{RetryAfter: wait}
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
