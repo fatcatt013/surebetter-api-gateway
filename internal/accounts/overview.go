@@ -88,10 +88,6 @@ func (s *Service) Attention() (int, error) {
 
 // attention is Needs attention at now, soonest first.
 func (s *Service) attention(now int64) ([]AttentionRow, error) {
-	grace, err := s.grace(s.db)
-	if err != nil {
-		return nil, err
-	}
 	rows, err := s.db.Query(`SELECT u.id, u.email, p.name, s.state, s.current_period_end, s.cancel_at FROM users u
 		JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL JOIN plans p ON p.id = s.plan_id
 		WHERE u.deleted_at IS NULL AND u.disabled_at IS NULL AND s.state = 'free' AND s.current_period_end IS NOT NULL
@@ -108,7 +104,7 @@ func (s *Service) attention(now int64) ([]AttentionRow, error) {
 		if err := rows.Scan(&r.UserID, &r.Email, &plan, &state, &end, &cancelAt); err != nil {
 			return nil, err
 		}
-		if effectiveState(state, end, cancelAt, now, grace) != StateFree {
+		if effectiveState(state, end, cancelAt, now, 0) != StateFree { // attention reads only free rows: grace does not apply
 			continue // already over: the sweep ends it
 		}
 		r.Kind, r.Detail, r.At = "free_ending", plan+" · free time ends", end.Int64

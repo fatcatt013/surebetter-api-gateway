@@ -59,6 +59,59 @@ func TestOverview_SignupsFunnelAndAttention(t *testing.T) {
 	}
 }
 
+func TestOverview_DeletedAccountsLeftOut(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	testActor(t, s)
+	clk.advance(40 * 24 * time.Hour)
+	now := s.nowMs()
+	end := now + 24*3_600_000
+	keep, _ := mustUser(t, s, "keep@example.com", RoleUser)
+	gone, _ := mustUser(t, s, "gone@example.com", RoleUser)
+	setPlanForTest(t, s, keep.UserID, "pro", &end)
+	setPlanForTest(t, s, gone.UserID, "pro", &end)
+	if _, err := s.db.Exec(`UPDATE users SET onboarded_at = 1 WHERE id IN (?, ?)`, keep.UserID, gone.UserID); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Overview("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE users SET deleted_at = ? WHERE id = ?`, now, gone.UserID); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Overview("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Signups != before.Signups-1 || o.Funnel.Verified != before.Funnel.Verified-1 || o.Funnel.Onboarded != 1 {
+		t.Fatalf("deleted user counted: before %+v, after %+v", before, o)
+	}
+	if len(before.Attention) != 2 || len(o.Attention) != 1 || o.Attention[0].Email != "keep@example.com" {
+		t.Fatalf("attention before %+v after %+v", before.Attention, o.Attention)
+	}
+}
+
+// A user created exactly at From counts as a signup of this range, not of the previous one.
+func TestOverview_RangeEdge(t *testing.T) {
+	s, clk, _ := newTestService(t)
+	clk.advance(100 * 24 * time.Hour)
+	mustUser(t, s, "edge@example.com", RoleUser)
+	from, err := overviewFrom("30d", s.nowMs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE users SET created_at = ?`, from); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Overview("30d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.From != from || o.Signups != 1 || o.SignupsPrev != 0 {
+		t.Fatalf("overview = %+v, want 1 signup, 0 previous", o)
+	}
+}
+
 func TestOverview_HTTP(t *testing.T) {
 	s, _, _ := newTestService(t)
 	a := newAPI(t, s)

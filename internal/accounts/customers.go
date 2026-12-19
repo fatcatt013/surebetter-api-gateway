@@ -102,8 +102,8 @@ type CustomerPage struct {
 	Truncated bool           `json:"truncated"`
 }
 
-// ListCustomers lists accounts, newest first (or by last seen, f.Sort). The effective status is computed in Go, so the status filter, the
-// counts and the paging all run in the one pass over the rows matching the SQL filters.
+// ListCustomers lists accounts, newest first (or by last seen, f.Sort). The effective status is computed in Go, so
+// the status filter, the counts and the paging all run in the one pass over the rows matching the SQL filters.
 func (s *Service) ListCustomers(f CustomerFilter) (CustomerPage, error) {
 	if f.Status != "" && !customerStatuses[f.Status] {
 		return CustomerPage{}, &FieldError{Field: "status"}

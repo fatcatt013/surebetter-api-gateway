@@ -157,6 +157,27 @@ func TestInvite_RegisterStartsTheInvitesFreeTime(t *testing.T) {
 	}
 }
 
+// An archived plan is still honoured by an invite made before it was archived.
+func TestInvite_ArchivedPlanStillHonouredAtRegistration(t *testing.T) {
+	s, _, _ := newTestService(t)
+	a := testActor(t, s)
+	live := planID(t, s, "live")
+	inv, err := s.CreateInviteAs(a, InviteInput{PlanID: live, Free: "7d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetPlanArchived(a, live, true); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := s.Register("10.0.0.4", inv.Code, "late@example.com", testPassword)
+	if err != nil {
+		t.Fatalf("register on an archived plan's invite: %v", err)
+	}
+	if sub, err := s.Subscription(p.UserID); err != nil || sub == nil || sub.PlanName != "Live" {
+		t.Fatalf("subscription = %+v %v, want plan Live", sub, err)
+	}
+}
+
 func TestInvite_EmailInviteLocksRegistration(t *testing.T) {
 	s, _, _ := newTestService(t)
 	a := testActor(t, s)
@@ -170,6 +191,12 @@ func TestInvite_EmailInviteLocksRegistration(t *testing.T) {
 	}
 	if _, _, err := s.Register("10.0.0.3", inv.Code, "other@example.com", testPassword); !errors.Is(err, ErrInviteEmail) {
 		t.Fatalf("other email: %v, want ErrInviteEmail", err)
+	}
+	// A mismatch is not an IP failure: more than the IP limit (5) of them must not lock the IP out.
+	for i := 0; i < 8; i++ {
+		if _, _, err := s.Register("10.0.0.3", inv.Code, "other@example.com", testPassword); !errors.Is(err, ErrInviteEmail) {
+			t.Fatalf("mismatch %d: %v, want ErrInviteEmail", i, err)
+		}
 	}
 	p, _, err := s.Register("10.0.0.3", inv.Code, "Radek@Example.com", testPassword)
 	if err != nil || p.Email != "radek@example.com" {
