@@ -308,6 +308,9 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	var locked *LockedError
 	var inv *InviteError
 	var field *FieldError
+	var wrong *CodeWrongError
+	var soon *TooSoonError
+	var unverified *UnverifiedError
 	switch {
 	case errors.As(err, &locked):
 		secs := int(math.Ceil(locked.RetryAfter.Seconds()))
@@ -317,6 +320,23 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invite_invalid", "reason": inv.Status})
 	case errors.As(err, &field):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_value", "field": field.Field})
+	case errors.As(err, &wrong):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "code_wrong", "attempts_left": wrong.AttemptsLeft})
+	case errors.As(err, &soon):
+		n := secs(soon.RetryAfter)
+		w.Header().Set("Retry-After", strconv.Itoa(n))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too_soon", "retry_after": n})
+	case errors.As(err, &unverified):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "email_unverified", "email": unverified.Email,
+			"resend_after": secs(unverified.ResendAfter)})
+	case errors.Is(err, ErrSignupsClosed):
+		writeErr(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, ErrTermsUnpublished):
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrAlreadyVerified):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrCodeExpired), errors.Is(err, ErrCodeLocked), errors.Is(err, ErrCodeInvalid):
+		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrForbidden):
 		writeErr(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, ErrPaidSubscription), errors.Is(err, ErrNothingToGrant), errors.Is(err, ErrPlanDiffers),

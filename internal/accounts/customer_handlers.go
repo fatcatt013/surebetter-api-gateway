@@ -35,3 +35,16 @@ func (s *Service) handleSignOutOthers(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"sessions": n})
 }
+
+func (s *Service) handleSignup(w http.ResponseWriter, r *http.Request) {
+	var in SignupInput
+	if !decodeJSON(w, r, &in, smallBody) {
+		return
+	}
+	res, err := s.Signup(clientIP(r), in)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}

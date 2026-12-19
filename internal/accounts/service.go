@@ -105,20 +105,23 @@ func (e *FieldError) Error() string { return "invalid_value: " + e.Field }
 
 // Service is the accounts API over one SQLite database.
 type Service struct {
-	db          *sql.DB
-	now         func() time.Time
-	conns       Connections
-	emailLimit  *limiter // failed logins per account
-	ipLimit     *limiter // failed logins, unknown invite and reset codes per client IP
-	tickets     *tickets
-	stateHook   func(userID int64, key string) // SetStateHook; nil = none
-	codes       CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
-	codesHTTP   bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
-	mailer      Mailer                         // SetMailer; LogMailer by default
-	mailWake    chan struct{}                  // wakeMailer → RunMailer
-	appURL      string                         // SetAppURL: https://host for links in emails ("" = paths only)
-	mailFrom    string                         // SetMailSender: the sender the admin email card shows
-	brevoSecret string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
+	db            *sql.DB
+	now           func() time.Time
+	conns         Connections
+	emailLimit    *limiter // failed logins per account
+	ipLimit       *limiter // failed logins, unknown invite and reset codes per client IP
+	signupIPLimit *limiter // sign-ups per IP: 10 an hour
+	codeIPLimit   *limiter // wrong 6-digit codes per IP: 20 in 15 min
+	forgotIPLimit *limiter // forgot-password requests per IP: 10 an hour
+	tickets       *tickets
+	stateHook     func(userID int64, key string) // SetStateHook; nil = none
+	codes         CodeCipher                     // SetCodeCipher; nil = new codes are not viewable
+	codesHTTP     bool                           // SetCodeCipher: the code route also answers over plain HTTP (dev)
+	mailer        Mailer                         // SetMailer; LogMailer by default
+	mailWake      chan struct{}                  // wakeMailer → RunMailer
+	appURL        string                         // SetAppURL: https://host for links in emails ("" = paths only)
+	mailFrom      string                         // SetMailSender: the sender the admin email card shows
+	brevoSecret   string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
 }
 
 // NewService wraps an opened database (OpenDB). now may be nil (time.Now).
@@ -129,14 +132,17 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 	// emailLimit (Decision 6): 20 failures within an hour lock the account for 15 min, except from networks where it
 	// has a live session (LoginFrom). Per IP stays 5 in 15 min → 15 min.
 	return &Service{
-		db:         db,
-		now:        now,
-		conns:      noConnections{},
-		emailLimit: newLimiter(20, time.Hour, 15*time.Minute, now),
-		ipLimit:    newLimiter(5, 15*time.Minute, 15*time.Minute, now),
-		tickets:    newTickets(30*time.Second, now),
-		mailer:     LogMailer{},
-		mailWake:   make(chan struct{}, 1),
+		db:            db,
+		now:           now,
+		conns:         noConnections{},
+		emailLimit:    newLimiter(20, time.Hour, 15*time.Minute, now),
+		ipLimit:       newLimiter(5, 15*time.Minute, 15*time.Minute, now),
+		signupIPLimit: newLimiter(10, time.Hour, time.Hour, now),
+		codeIPLimit:   newLimiter(20, 15*time.Minute, 15*time.Minute, now),
+		forgotIPLimit: newLimiter(10, time.Hour, time.Hour, now),
+		tickets:       newTickets(30*time.Second, now),
+		mailer:        LogMailer{},
+		mailWake:      make(chan struct{}, 1),
 	}
 }
 
