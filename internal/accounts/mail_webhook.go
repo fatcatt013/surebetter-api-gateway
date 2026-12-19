@@ -85,19 +85,19 @@ func (s *Service) recordMailEvent(ev brevoEvent) error {
 	var args []any
 	switch ev.Event {
 	case "delivered":
-		q, args = `UPDATE email_log SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?), updated_at = ?
-			WHERE provider_id = ? AND status = 'sent'`, []any{at, now, id}
+		q, args = `UPDATE email_log SET status = 'delivered', bounce_kind = '', last_error = '', delivered_at = COALESCE(delivered_at, ?), updated_at = ?
+			WHERE provider_id <> '' AND provider_id = ? AND status = 'sent'`, []any{at, now, id}
 	case "hard_bounce", "invalid_email", "blocked":
 		q, args = `UPDATE email_log SET status = 'bounced', bounce_kind = ?, bounced_at = COALESCE(bounced_at, ?), last_error = ?,
-			updated_at = ? WHERE provider_id = ? AND status IN ('sent', 'delivered', 'bounced')`, []any{ev.Event, at, reason, now, id}
+			updated_at = ? WHERE provider_id <> '' AND provider_id = ? AND status IN ('sent', 'delivered', 'bounced')`, []any{ev.Event, at, reason, now, id}
 	case "spam":
 		q, args = `UPDATE email_log SET status = 'complaint', bounce_kind = 'spam', updated_at = ?
-			WHERE provider_id = ? AND status IN ('sent', 'delivered')`, []any{now, id}
+			WHERE provider_id <> '' AND provider_id = ? AND status IN ('sent', 'delivered')`, []any{now, id}
 	case "soft_bounce", "deferred":
 		q, args = `UPDATE email_log SET bounce_kind = ?, last_error = ?, updated_at = ?
-			WHERE provider_id = ? AND status IN ('sent', 'delivered')`, []any{ev.Event, reason, now, id}
+			WHERE provider_id <> '' AND provider_id = ? AND status IN ('sent', 'delivered')`, []any{ev.Event, reason, now, id}
 	case "error":
-		q, args = `UPDATE email_log SET status = 'failed', last_error = ?, updated_at = ? WHERE provider_id = ? AND status = 'sent'`,
+		q, args = `UPDATE email_log SET status = 'failed', last_error = ?, updated_at = ? WHERE provider_id <> '' AND provider_id = ? AND status = 'sent'`,
 			[]any{clip("brevo error: "+ev.Reason, 300), now, id}
 	default:
 		return nil
