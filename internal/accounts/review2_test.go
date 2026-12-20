@@ -717,3 +717,164 @@ func TestReview2I10_ItemCodeRequiredAndUnique(t *testing.T) {
 		t.Fatalf("empty item code: %v, want not_sellable", err)
 	}
 }
+
+// Minor 4: the same FAPI alert processed twice (two deliveries at once) counts one failed attempt.
+func TestReview2M4_AlertDedupIsAtomic(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	_, _, pid := e.paidSubscription(t, "m4@example.com")
+	e.clk.advance(31 * 24 * time.Hour)
+	e.fake.SetHooksOff(true)
+	inv, _ := e.fake.Fail(pid, false)
+	a := fapiAlert{ID: 777001, Type: "recurring-failed-to-charge", Data: map[string]any{"invoice_id": float64(inv)}}
+	out1, err1 := e.s.processAlert(a)
+	out2, err2 := e.s.processAlert(a)
+	var retries int
+	e.s.db.QueryRow(`SELECT retries FROM payments WHERE provider_invoice_id = ?`, inv).Scan(&retries)
+	if err1 != nil || err2 != nil || out1 != "applied" || out2 != "duplicate" || retries != 1 {
+		t.Fatalf("outcomes %q %q (%v %v) retries %d", out1, out2, err1, err2, retries)
+	}
+}
+
+// Minor 5: return-page and test deliveries do not count in webhook health; a test does not reset the failures.
+func TestReview2M5_HealthCountsWebhooksOnly(t *testing.T) {
+	e := newBillingEnv(t)
+	now := e.s.nowMs()
+	for i, ev := range []struct {
+		ch     string
+		status int
+	}{{"paid", 500}, {"alert", 500}, {"paid", 500}, {"test", 200}, {"return", 502}} {
+		e.s.db.Exec(`INSERT INTO provider_events (channel, ext_id, status, outcome, at) VALUES (?, '', ?, '', ?)`, ev.ch, ev.status, now-int64(10-i)*1000)
+	}
+	h, err := e.s.webhookHealth(e.s.db)
+	if err != nil || !h.Failing || h.Failures != 3 || h.LastChannel != "paid" {
+		t.Fatalf("health = %+v, %v: 3 webhook failures, the test and the return page left out", h, err)
+	}
+}
+
+// Minor 6: churn needs a snapshot at or before the range start (Decision 26), and a plan replaced by a paid plan is
+// not churn.
+func TestReview2M6_ChurnNeedsAStartSnapshot(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.paidSubscription(t, "m6@example.com")
+	e.s.SnapshotMRR() // today: after the range start
+	if m, _ := e.s.Metrics("30d"); m.Churn != nil {
+		t.Fatalf("churn %v without a snapshot at the start", *m.Churn)
+	}
+	e.s.db.Exec(`UPDATE mrr_snapshots SET day = '2000-01-01'`)
+	q, _, _ := e.paidSubscription(t, "m6b@example.com")
+	e.s.db.Exec(`UPDATE subscriptions SET state = 'cancelled', ended_at = ? WHERE user_id = ?`, e.s.nowMs(), q.UserID)
+	e.s.db.Exec(`INSERT INTO subscription_events (subscription_id, user_id, at, kind, detail_json)
+		SELECT id, user_id, ?, 'ended', '{"reason":"Replaced by a paid plan"}' FROM subscriptions WHERE user_id = ?`, e.s.nowMs(), q.UserID)
+	if m, _ := e.s.Metrics("30d"); m.Churn == nil || *m.Churn != 0 {
+		t.Fatalf("churn %v: a replaced plan is not churn", m.Churn)
+	}
+}
+
+// Minor 7: resolving a refund needs payments on.
+func TestReview2M7_ResolveRefundNeedsPayments(t *testing.T) {
+	e := newBillingEnv(t)
+	e.s.SetPayments(PaymentsConfig{Provider: "off"}, nil)
+	if _, err := e.s.ResolveRefund(testActor(t, e.s), 1, "check", ""); !errors.Is(err, ErrPaymentsOff) {
+		t.Fatalf("resolve with payments off: %v", err)
+	}
+}
+
+// Minor 12: a failed charge whose invoice we cancelled is no longer open (banner, failed_open, pay link).
+func TestReview2M12_CancelledFailedInvoiceIsNotOpen(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, pid := e.paidSubscription(t, "m12@example.com")
+	e.clk.advance(31 * 24 * time.Hour)
+	inv, _ := e.fake.Fail(pid, false)
+	if v, _ := e.s.pastDue(p.UserID); v == nil {
+		t.Fatal("the failed charge is open")
+	}
+	if _, err := e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if _, cancelled := e.fake.InvoiceTotal(inv); !cancelled {
+		t.Fatal("the stop tasks did not cancel the failed invoice")
+	}
+	var st string
+	e.s.db.QueryRow(`SELECT status FROM payments WHERE provider_invoice_id = ?`, inv).Scan(&st)
+	v, _ := e.s.pastDue(p.UserID)
+	_, ferr := e.s.openFailedInvoice(e.s.db, p.UserID)
+	page, _ := e.s.ListPayments(PaymentFilter{})
+	if st != "cancelled" || v != nil || !errors.Is(ferr, ErrNothingPending) || page.Tiles.FailedOpen != 0 {
+		t.Fatalf("status %q banner %+v pay link %v failed_open %d", st, v, ferr, page.Tiles.FailedOpen)
+	}
+}
+
+// Minor 11: a coupon over its use limit at payment time still grants (the customer paid) and is flagged.
+func TestReview2M11_CouponOverLimitFlagged(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	owner := testActor(t, e.s)
+	one := int64(1)
+	if _, err := e.s.CreateCoupon(owner, CouponInput{Code: "ONCE", Kind: "amount", Value: 100, Duration: "every", MaxUses: &one}); err != nil {
+		t.Fatal(err)
+	}
+	var starts []CheckoutStart
+	var users []Principal
+	for _, email := range []string{"m11a@example.com", "m11b@example.com"} {
+		p := e.customer(t, email)
+		st, err := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Coupon: "ONCE", Consent: true, Billing: testBilling})
+		if err != nil {
+			t.Fatal(err)
+		}
+		starts, users = append(starts, st), append(users, p)
+	}
+	e.payCheckout(t, starts[0])
+	res := e.payCheckout(t, starts[1])
+	if sub, _ := e.s.Subscription(users[1].UserID); sub == nil || e.payFlag(t, res.InvoiceID) != "coupon_overused" {
+		t.Fatalf("second redemption: sub %+v flag %q", sub, e.payFlag(t, res.InvoiceID))
+	}
+}
+
+// Minor 11: the FAPI discount code is deleted again when our insert fails.
+func TestReview2M11_MirrorCleansUpOnFailure(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.s.db.Exec(`CREATE TRIGGER no_coupons BEFORE INSERT ON coupons BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+	if _, err := e.s.CreateCoupon(testActor(t, e.s), CouponInput{Code: "LOST", Kind: "percent", Value: 10, Duration: "first"}); err == nil {
+		t.Fatal("insert should fail")
+	}
+	e.s.RunTasksOnce()
+	if n := e.fake.DiscountCodes(); n != 0 {
+		t.Fatalf("%d FAPI discount codes left behind", n)
+	}
+}
+
+// Minor 13: provider events older than 180 days are pruned by the sweep.
+func TestReview2M13_ProviderEventsPruned(t *testing.T) {
+	e := newBillingEnv(t)
+	now := e.s.nowMs()
+	e.s.db.Exec(`INSERT INTO provider_events (channel, status, at) VALUES ('paid', 200, ?), ('paid', 200, ?)`, now-181*86_400_000, now-10*86_400_000)
+	e.s.ReconcileOnce()
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_events`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("events left %d, want 1", n)
+	}
+}
+
+// Minor 15: an admin change "now" drops a pending change.
+func TestReview2M15_AdminChangeNowClearsPending(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "m15@example.com")
+	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	e.payCheckout(t, st)
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.ChangePlanPaid(testActor(t, e.s), p.UserID, e.planID(t, "live"), "now", "goodwill"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.subRowOf(t, p.UserID); got.pendingPlan.Valid || got.pendingPeriod.Valid || got.pendingFrom.Valid {
+		t.Fatalf("pending left after a change now: %+v", got)
+	}
+}

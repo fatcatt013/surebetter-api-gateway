@@ -46,6 +46,7 @@ func TestMetrics_MRRPayingTrialingChurn(t *testing.T) {
 	if err := e.s.SnapshotMRR(); err != nil {
 		t.Fatal(err)
 	}
+	e.s.db.Exec(`UPDATE mrr_snapshots SET day = '2000-01-01'`) // at or before the range start (Decision 26)
 	m, err := e.s.Metrics("30d")
 	if err != nil || m.MRR != 1990+3390 || m.Paying != 2 || m.Trialing != 1 || m.Payments != "on" {
 		t.Fatalf("metrics = %+v, %v", m, err)
@@ -74,6 +75,7 @@ func TestMetrics_ExpiredTrialIsNotChurn(t *testing.T) {
 	st, _ := e.s.CreateCheckout(tr, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Trial: true, Consent: true, Billing: testBilling})
 	e.payCheckout(t, st)
 	e.s.SnapshotMRR()
+	e.s.db.Exec(`UPDATE mrr_snapshots SET day = '2000-01-01'`)
 	e.s.db.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = ? WHERE user_id = ?`, e.s.nowMs(), tr.UserID)
 	m, _ := e.s.Metrics("30d")
 	if m.Churn == nil || *m.Churn != 0 {

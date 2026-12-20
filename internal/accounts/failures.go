@@ -84,7 +84,7 @@ func (s *Service) processAlert(a fapiAlert) (string, error) {
 	if r, ok := a.Data["reason"].(string); ok && strings.TrimSpace(r) != "" {
 		reason = strings.TrimSpace(r)
 	}
-	out, userID, err := s.applyFailure(inv, final, reason)
+	out, userID, err := s.applyFailure(a.ID, inv, final, reason)
 	if err == nil && userID != 0 {
 		s.conns.AccessChanged(userID)
 		s.wakeMailer()
@@ -92,8 +92,9 @@ func (s *Service) processAlert(a fapiAlert) (string, error) {
 	return out, err
 }
 
-// applyFailure records one failed attempt of invoice inv.
-func (s *Service) applyFailure(inv fapi.Invoice, final bool, reason string) (string, int64, error) {
+// applyFailure records one failed attempt of invoice inv for FAPI alert alertID. The alert is marked applied in the same
+// transaction (provider_alerts), so two deliveries processed at once count one attempt (review 2, minor 4).
+func (s *Service) applyFailure(alertID int64, inv fapi.Invoice, final bool, reason string) (string, int64, error) {
 	if inv.PeriodicInvoice == nil || inv.Paid {
 		return "ignored", 0, nil
 	}
@@ -109,6 +110,15 @@ func (s *Service) applyFailure(inv fapi.Invoice, final bool, reason string) (str
 		return "", 0, err
 	}
 	now := s.nowMs()
+	if alertID != 0 {
+		res, err := tx.Exec(`INSERT INTO provider_alerts (alert_id, at) VALUES (?, ?) ON CONFLICT DO NOTHING`, alertID, now)
+		if err != nil {
+			return "", 0, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return "duplicate", 0, nil
+		}
+	}
 	var payID int64
 	var retries int
 	err = tx.QueryRow(`SELECT id, retries FROM payments WHERE provider_invoice_id = ?`, inv.ID).Scan(&payID, &retries)

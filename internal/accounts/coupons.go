@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/rs/zerolog/log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -178,6 +179,15 @@ func (s *Service) CreateCoupon(a Actor, in CouponInput) (CouponView, error) {
 	if err != nil {
 		return c, err
 	}
+	stored := false
+	defer func() { // review 2, minor 11: a coupon we failed to store leaves no FAPI discount code behind
+		if !stored {
+			if err := s.queueTask(s.db, "delete_discount_code", 0, map[string]any{"provider_id": providerID}); err != nil {
+				log.Error().Err(err).Int64("provider_id", providerID).Msg("billing: FAPI discount code left behind")
+			}
+			s.nudgeTasks()
+		}
+	}()
 	plans, _ := json.Marshal(in.PlanIDs)
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -201,6 +211,7 @@ func (s *Service) CreateCoupon(a Actor, in CouponInput) (CouponView, error) {
 	if err := tx.Commit(); err != nil {
 		return c, err
 	}
+	stored = true
 	return s.coupon(s.db, c.ID)
 }
 
@@ -231,6 +242,15 @@ func (s *Service) SetCouponActive(a Actor, id int64, active bool) (CouponView, e
 			return c, err
 		}
 	}
+	stored := !active
+	defer func() { // the new FAPI code is deleted again when we fail to store it (review 2, minor 11)
+		if !stored {
+			if err := s.queueTask(s.db, "delete_discount_code", 0, map[string]any{"provider_id": providerID}); err != nil {
+				log.Error().Err(err).Int64("provider_id", providerID).Msg("billing: FAPI discount code left behind")
+			}
+			s.nudgeTasks()
+		}
+	}()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return c, err
@@ -259,6 +279,7 @@ func (s *Service) SetCouponActive(a Actor, id int64, active bool) (CouponView, e
 	if err := tx.Commit(); err != nil {
 		return c, err
 	}
+	stored = true
 	return s.coupon(s.db, id)
 }
 

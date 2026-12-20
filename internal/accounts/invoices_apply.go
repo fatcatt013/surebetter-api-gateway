@@ -350,7 +350,18 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 		"price": co.then, "trial": co.trial, "checkout": co.id, "invoice": pi.inv.ID}); err != nil {
 		return "", 0, err
 	}
-	if _, err := s.insertPayment(tx, co.userID, sub, coID, kind, co.planID, co.period, pi, ""); err != nil {
+	payFlag := ""
+	if co.couponID.Valid { // review 2, minor 11: the use limit re-checked at payment; over it still grants (paid), flagged
+		var over bool
+		if err := tx.QueryRow(`SELECT c.max_uses IS NOT NULL AND (SELECT COUNT(*) FROM coupon_redemptions r WHERE r.coupon_id = c.id
+				AND r.checkout_id <> ?) >= c.max_uses FROM coupons c WHERE c.id = ?`, co.id, co.couponID.Int64).Scan(&over); err != nil {
+			return "", 0, err
+		}
+		if over {
+			payFlag = "coupon_overused"
+		}
+	}
+	if _, err := s.insertPayment(tx, co.userID, sub, coID, kind, co.planID, co.period, pi, payFlag); err != nil {
 		return "", 0, err
 	}
 	if _, err := tx.Exec(`UPDATE users SET provider_client_id = ? WHERE id = ?`, pi.inv.Client, co.userID); err != nil {

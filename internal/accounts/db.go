@@ -822,7 +822,7 @@ var migrations = []string{
 		plan_id              INTEGER REFERENCES plans (id),
 		period               TEXT,
 		amount               INTEGER NOT NULL,
-		status               TEXT    NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'refunded', 'partially_refunded')),
+		status               TEXT    NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'cancelled', 'refunded', 'partially_refunded')),
 		method               TEXT    NOT NULL DEFAULT '',
 		provider_invoice_id  INTEGER NOT NULL UNIQUE,
 		provider_document_id INTEGER,
@@ -832,7 +832,7 @@ var migrations = []string{
 		retries              INTEGER NOT NULL DEFAULT 0,
 		last_failed_at       INTEGER,
 		refunded             INTEGER NOT NULL DEFAULT 0,
-		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched', 'change_not_charged', 'account_deleted', 'upgrade_stale')),
+		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched', 'change_not_charged', 'account_deleted', 'upgrade_stale', 'coupon_overused')),
 		created_at           INTEGER NOT NULL,
 		paid_at              INTEGER,
 		updated_at           INTEGER NOT NULL
@@ -881,6 +881,10 @@ var migrations = []string{
 	);
 	CREATE INDEX provider_events_at ON provider_events (at);
 	CREATE INDEX provider_events_ext ON provider_events (channel, ext_id);
+	CREATE TABLE provider_alerts (
+		alert_id INTEGER PRIMARY KEY,
+		at       INTEGER NOT NULL
+	);
 	CREATE TABLE provider_tasks (
 		id              INTEGER PRIMARY KEY,
 		kind            TEXT    NOT NULL,

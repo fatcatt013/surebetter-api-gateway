@@ -99,13 +99,23 @@ type WebhookHealth struct {
 	Failing     bool   `json:"failing"`       // the newest delivery failed, or ≥ 3 failures in the last hour with no success after
 	Failures    int    `json:"failures"`      // failures since the last success
 	FailingFrom *int64 `json:"failing_since"` // the first of them
+	LastTestAt  *int64 `json:"last_test_at"`  // the last test delivery received (Send test webhook); not counted above
 }
 
-// webhookHealth reads the deliveries (the return page and test deliveries count too: they prove the same path).
+// webhookChannels are FAPI's own webhook deliveries: the only events webhook health counts (review 2, minor 5: a
+// return page, a test delivery or a reconcile pass proves nothing about FAPI reaching us, nor resets the failures).
+const webhookChannels = `('paid', 'cancelled', 'alert', 'form')`
+
+// webhookHealth reads FAPI's webhook deliveries.
 func (s *Service) webhookHealth(q querier) (WebhookHealth, error) {
 	var h WebhookHealth
 	var at int64
-	err := q.QueryRow(`SELECT at, channel, status, outcome FROM provider_events ORDER BY id DESC LIMIT 1`).
+	var test sql.NullInt64
+	if err := q.QueryRow(`SELECT MAX(at) FROM provider_events WHERE channel = 'test' AND status < 300`).Scan(&test); err != nil {
+		return h, err
+	}
+	h.LastTestAt = nullable(test)
+	err := q.QueryRow(`SELECT at, channel, status, outcome FROM provider_events WHERE channel IN ` + webhookChannels + ` ORDER BY id DESC LIMIT 1`).
 		Scan(&at, &h.LastChannel, &h.LastStatus, &h.LastOutcome)
 	if errors.Is(err, sql.ErrNoRows) {
 		return h, nil
@@ -115,8 +125,8 @@ func (s *Service) webhookHealth(q querier) (WebhookHealth, error) {
 	}
 	h.LastAt = &at
 	var since sql.NullInt64
-	if err := q.QueryRow(`SELECT COUNT(*), MIN(at) FROM provider_events WHERE status >= 300
-		AND id > COALESCE((SELECT MAX(id) FROM provider_events WHERE status < 300), 0)`).Scan(&h.Failures, &since); err != nil {
+	if err := q.QueryRow(`SELECT COUNT(*), MIN(at) FROM provider_events WHERE status >= 300 AND channel IN `+webhookChannels+`
+		AND id > COALESCE((SELECT MAX(id) FROM provider_events WHERE status < 300 AND channel IN `+webhookChannels+`), 0)`).Scan(&h.Failures, &since); err != nil {
 		return h, err
 	}
 	h.FailingFrom = nullable(since)

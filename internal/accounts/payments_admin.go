@@ -99,8 +99,10 @@ func (s *Service) ListPayments(f PaymentFilter) (PaymentPage, error) {
 	where := []string{"COALESCE(p.paid_at, p.created_at) >= ?"}
 	args := []any{from}
 	switch f.Status {
-	case "paid", "failed":
+	case "paid":
 		where, args = append(where, "p.status = ?"), append(args, f.Status)
+	case "failed": // a failed charge whose invoice was cancelled too (status cancelled, review 2 minor 12)
+		where = append(where, "p.status IN ('failed', 'cancelled')")
 	case "refunded":
 		where = append(where, "p.status IN ('refunded', 'partially_refunded')")
 	case "flagged":
@@ -226,7 +228,7 @@ func (s *Service) customerMoney(userID int64) (*CustomerMoney, error) {
 	}
 	m.Payments = page.Rows
 	for _, r := range page.Rows {
-		if r.Status != "failed" {
+		if r.Status != "failed" && r.Status != "cancelled" {
 			m.LifetimePaid += r.Amount - r.Refunded
 		}
 	}

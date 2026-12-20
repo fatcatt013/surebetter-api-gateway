@@ -110,22 +110,22 @@ func (s *Service) Metrics(rng string) (MoneyMetrics, error) {
 	startDay := time.UnixMilli(from).In(prague).Format("2006-01-02")
 	var startMRR int64
 	var startPaying int
+	// Decision 26: the start figures (and churn) need a snapshot at or before the range start; without one they are null.
 	err = s.db.QueryRow(`SELECT mrr, paying FROM mrr_snapshots WHERE day <= ? ORDER BY day DESC LIMIT 1`, startDay).Scan(&startMRR, &startPaying)
-	if errors.Is(err, sql.ErrNoRows) {
-		// a young install: the first snapshot stands in for the start
-		err = s.db.QueryRow(`SELECT mrr, paying FROM mrr_snapshots ORDER BY day LIMIT 1`).Scan(&startMRR, &startPaying)
-	}
 	if err == nil {
 		m.MRRStart, m.PayingStart = &startMRR, &startPaying
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return m, err
 	}
 	// Churn: subscriptions that really paid a plan (a first or renewal payment, a withdrawn one included; a trial
-	// that never converted never was paying) and ended inside the range.
+	// that never converted never was paying) and ended inside the range; a plan replaced by a paid plan did not leave
+	// (review 2, minor 6).
 	var ended int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions s WHERE s.ended_at >= ? AND s.state IN ('expired', 'cancelled')
 		AND EXISTS (SELECT 1 FROM payments p WHERE p.subscription_id = s.id AND p.kind IN ('first', 'renewal', 'upgrade')
-			AND p.status IN `+paidStatuses+`)`, from).Scan(&ended); err != nil {
+			AND p.status IN `+paidStatuses+`)
+		AND NOT EXISTS (SELECT 1 FROM subscription_events e WHERE e.subscription_id = s.id AND e.kind = 'ended'
+			AND json_extract(e.detail_json, '$.reason') = 'Replaced by a paid plan')`, from).Scan(&ended); err != nil {
 		return m, err
 	}
 	if m.PayingStart != nil && *m.PayingStart > 0 {

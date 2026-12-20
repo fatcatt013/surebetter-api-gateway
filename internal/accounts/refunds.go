@@ -312,6 +312,9 @@ func (s *Service) RefundPayment(a Actor, paymentID int64, in RefundInput) (Refun
 // our known refunds + this one → done, our known refunds only → failed, anything else stays (a provider error).
 // "done" (with the credit note number if FAPI made one) and "failed" are staff's own word after checking FAPI.
 func (s *Service) ResolveRefund(a Actor, id int64, status, creditNo string) (RefundView, error) {
+	if err := s.requirePayments(false); err != nil { // review 2, minor 7
+		return RefundView{}, err
+	}
 	r, err := s.refundView(id)
 	if err != nil {
 		return r, err

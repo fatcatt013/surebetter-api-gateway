@@ -109,7 +109,7 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 	var status, invNo string
 	err = tx.QueryRow(`SELECT id, status, invoice_no FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &status, &invNo)
 	switch {
-	case err == nil && status != "failed" && status != "pending":
+	case err == nil && status != "failed" && status != "pending" && status != "cancelled":
 		if invNo == "" && pi.docNo != "" {
 			if _, err := tx.Exec(`UPDATE payments SET provider_document_id = ?, invoice_no = ?, updated_at = ? WHERE id = ?`,
 				pi.docID, pi.docNo, s.nowMs(), payID); err != nil {
@@ -290,6 +290,9 @@ func (s *Service) applyCancelledInvoice(inv fapi.Invoice) (string, error) {
 		now, inv.ID); err != nil {
 		return "", err
 	}
+	if err := markCancelled(tx, inv.ID, now); err != nil {
+		return "", err
+	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
@@ -297,6 +300,13 @@ func (s *Service) applyCancelledInvoice(inv fapi.Invoice) (string, error) {
 		return "ignored", nil
 	}
 	return "cancelled", nil
+}
+
+// markCancelled marks the failed charge of invoice id cancelled (we or FAPI cancelled the invoice): it is no longer
+// open (banner, pay link, failed_open, Needs attention; review 2, minor 12).
+func markCancelled(q querier, id, now int64) error {
+	_, err := q.Exec(`UPDATE payments SET status = 'cancelled', updated_at = ? WHERE provider_invoice_id = ? AND status = 'failed'`, now, id)
+	return err
 }
 
 // ReturnCheckout is the thank-you page (POST /api/me/checkout/{token}/return {path}): the order is looked up by its

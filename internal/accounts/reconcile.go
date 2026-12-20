@@ -12,11 +12,26 @@ import (
 // reconcileEvery is how often RunBilling reconciles with FAPI.
 const reconcileEvery = 10 * time.Minute
 
+// providerEventsKeep is how long webhook deliveries and applied alert ids are kept (review 2, minor 13).
+const providerEventsKeep = 180 * 86_400_000
+
+// pruneProviderEvents deletes provider events and applied alert ids older than providerEventsKeep.
+func (s *Service) pruneProviderEvents() {
+	cut := s.nowMs() - providerEventsKeep
+	if _, err := s.db.Exec(`DELETE FROM provider_events WHERE at < ?`, cut); err != nil {
+		log.Warn().Err(err).Msg("billing: prune provider events")
+	}
+	if _, err := s.db.Exec(`DELETE FROM provider_alerts WHERE at < ?`, cut); err != nil {
+		log.Warn().Err(err).Msg("billing: prune provider alerts")
+	}
+}
+
 // ReconcileOnce catches what a lost webhook missed (Decisions 27, 28): pending checkouts older than 24 h expire (an
 // upgrade's unpaid invoice is cancelled at FAPI); a pending checkout older than 2 min whose customer has a paid FAPI
 // invoice gets it processed; a subscription past its period end gets its periodic invoice's paid invoices processed;
 // a paid payment without its tax document gets it. Each call runs FAPI reads outside every transaction.
 func (s *Service) ReconcileOnce() {
+	s.pruneProviderEvents()
 	if s.pay == nil {
 		return
 	}
@@ -38,7 +53,7 @@ func (s *Service) ReconcileOnce() {
 	defer cancel()
 	known := func(id int64) bool {
 		var ok bool
-		s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE provider_invoice_id = ? AND status <> 'failed')`, id).Scan(&ok)
+		s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE provider_invoice_id = ? AND status NOT IN ('failed', 'cancelled'))`, id).Scan(&ok)
 		return ok
 	}
 	var todo []int64

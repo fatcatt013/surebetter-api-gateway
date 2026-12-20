@@ -171,7 +171,10 @@ func (s *Service) runTask(t providerTask) error {
 		_, err := f.SetPeriodicStatus(ctx, pid, "active")
 		return err
 	case "cancel_invoice":
-		return f.CancelInvoice(ctx, argInt(t.args, "invoice"), argStr(t.args, "reason"))
+		if err := f.CancelInvoice(ctx, argInt(t.args, "invoice"), argStr(t.args, "reason")); err != nil {
+			return err
+		}
+		return markCancelled(s.db, argInt(t.args, "invoice"), s.nowMs())
 	case "cancel_open_invoice":
 		open, err := f.ListInvoices(ctx, fapi.InvoiceQuery{PeriodicInvoice: pid, Status: "issued"})
 		if err != nil {
@@ -179,6 +182,9 @@ func (s *Service) runTask(t providerTask) error {
 		}
 		for _, inv := range open {
 			if err := f.CancelInvoice(ctx, inv.ID, argStr(t.args, "reason")); err != nil {
+				return err
+			}
+			if err := markCancelled(s.db, inv.ID, s.nowMs()); err != nil {
 				return err
 			}
 		}

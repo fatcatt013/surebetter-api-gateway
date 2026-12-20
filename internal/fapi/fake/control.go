@@ -466,3 +466,6 @@ func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
 <table border="1" cellpadding="6"><tr><th>Periodic</th><th>Customer</th><th>Status</th><th>Period</th><th></th></tr>` +
 		rows.String() + `</table><p><a href="/_fake/state">state (JSON)</a></p></body>`))
 }
+
+// DiscountCodes is how many discount codes exist.
+func (s *Server) DiscountCodes() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.discounts) }

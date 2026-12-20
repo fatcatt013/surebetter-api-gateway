@@ -68,7 +68,7 @@ func TestBillingSettings_TestWebhookRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, err := e.s.webhookHealth(e.s.db)
-	if err != nil || h.LastAt == nil || h.LastChannel != "test" || h.Failing {
+	if err != nil || h.LastTestAt == nil || h.LastAt != nil || h.Failing {
 		t.Fatalf("the test webhook was not received: %+v %v", h, err)
 	}
 	e.s.SetPayments(PaymentsConfig{Provider: "off"}, nil)

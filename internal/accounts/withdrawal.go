@@ -60,7 +60,7 @@ func (s *Service) withdrawal(q querier, userID int64, email string) (WithdrawalV
 	}
 	var earlier bool
 	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments p JOIN users u ON u.id = p.user_id
-		WHERE p.id <> ? AND p.status <> 'failed' AND p.created_at < ? AND (u.id = ? OR (u.deleted_at IS NOT NULL AND u.deleted_email = ?)))`,
+		WHERE p.id <> ? AND p.status NOT IN ('failed', 'cancelled') AND p.created_at < ? AND (u.id = ? OR (u.deleted_at IS NOT NULL AND u.deleted_email = ?)))`,
 		v.paymentID, v.PaidAt, userID, email).Scan(&earlier); err != nil {
 		return v, err
 	}
