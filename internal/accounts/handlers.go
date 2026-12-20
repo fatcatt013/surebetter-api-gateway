@@ -35,6 +35,9 @@ func (s *Service) Handler() http.Handler {
 	auth("POST /api/auth/ws-ticket", s.handleTicket)
 
 	session("POST /api/me/onboarded", s.handleOnboarded)
+	session("POST /api/me/checkout/quote", s.handleQuote)
+	session("POST /api/me/checkout", s.handleCreateCheckout)
+	session("GET /api/me/checkout/{token}", s.handleCheckoutStatus)
 	auth("GET /api/me/state", s.handleGetState)
 	session("PUT /api/me/state/{key}", s.handlePutState)
 	session("GET /api/me/extension-codes", s.handleListCodes)

@@ -1,8 +1,10 @@
 package accounts
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -106,3 +108,25 @@ func (e *billingEnv) mapOffers(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// payCheckout pays a started checkout on the fake FAPI form exactly as the browser would: the form path and the
+// fapi-form-* parameters come from start.PayPath. The fake sends the paid webhook synchronously.
+func (e *billingEnv) payCheckout(t *testing.T, start CheckoutStart) fake.OrderResult {
+	t.Helper()
+	u, err := url.Parse(start.PayPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	name := strings.TrimSpace(q.Get("fapi-form-name") + " " + q.Get("fapi-form-surname"))
+	res, err := e.fake.CreateOrder(q.Get("form"), fake.OrderInput{Email: q.Get("fapi-form-email"), Name: name,
+		Company: q.Get("fapi-form-company"), IC: q.Get("fapi-form-ic"), DIC: q.Get("fapi-form-dic"),
+		DiscountCode: q.Get("fapi-form-discountCode"),
+		CustomFields: map[int64]string{testCheckoutField: q.Get(fmt.Sprintf("fapi-form-customField-%d", testCheckoutField))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+var testBilling = &BillingDetails{Name: "Filip Urban", Street: "Dlouhá 1", City: "Praha", Postcode: "11000", Country: "CZ"}
