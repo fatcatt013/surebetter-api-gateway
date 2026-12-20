@@ -44,6 +44,8 @@ func (s *Service) Handler() http.Handler {
 	session("POST /api/me/subscription/change/quote", s.handleChangeQuote)
 	session("POST /api/me/subscription/change", s.handleChange)
 	session("DELETE /api/me/subscription/change", s.handleCancelChange)
+	session("POST /api/me/subscription/cancel", s.handleCancel)
+	session("POST /api/me/subscription/resume", s.handleResume)
 	auth("GET /api/me/state", s.handleGetState)
 	session("PUT /api/me/state/{key}", s.handlePutState)
 	session("GET /api/me/extension-codes", s.handleListCodes)

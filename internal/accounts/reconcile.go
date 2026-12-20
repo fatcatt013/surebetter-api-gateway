@@ -156,5 +156,35 @@ func (s *Service) queryInts(q string, args ...any) []int64 {
 	return out
 }
 
-// reconcileStops is filled in by Task 17 (FAPI-side stops); until then it does nothing.
-func (s *Service) reconcileStops() {}
+// reconcileStops finds FAPI-side stops whose form action was lost: open, not cancelled subscriptions renewing within
+// 2 days whose periodic invoice FAPI reports suspended.
+func (s *Service) reconcileStops() {
+	now := s.nowMs()
+	rows, err := s.db.Query(`SELECT `+subCols+` FROM subscriptions WHERE ended_at IS NULL AND cancel_at IS NULL AND provider_ref <> ''
+		AND current_period_end <= ?`, now+2*86_400_000)
+	if err != nil {
+		log.Error().Err(err).Msg("billing: reconcile stops")
+		return
+	}
+	var subs []subRow
+	for rows.Next() {
+		if r, err := scanSub(rows); err == nil {
+			subs = append(subs, r)
+		}
+	}
+	rows.Close()
+	for _, sub := range subs {
+		if sub.periodicID() == 0 {
+			continue
+		}
+		st, err := s.providerStatus(sub)
+		if err != nil || st != "suspended" {
+			continue
+		}
+		if out, err := s.applyProviderStop(sub); err != nil {
+			log.Error().Err(err).Msg("billing: reconcile stop")
+		} else {
+			s.recordProviderEvent("reconcile", "stop:"+strconv.FormatInt(sub.periodicID(), 10), 200, out, nil)
+		}
+	}
+}

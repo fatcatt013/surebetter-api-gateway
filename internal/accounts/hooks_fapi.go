@@ -42,7 +42,16 @@ func (s *Service) handleFAPIHook(w http.ResponseWriter, r *http.Request) {
 		}
 		ext = strconv.FormatInt(a.ID, 10)
 		outcome, err = s.processAlert(a)
-	// Task 17 adds case "form"; Task 24 adds case "test".
+	case "form":
+		id, ok := formID(r)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "bad_id")
+			return
+		}
+		event := r.URL.Query().Get("event")
+		ext = event + ":" + strconv.FormatInt(id, 10)
+		outcome, err = s.processFormAction(event, id)
+	// Task 24 adds case "test".
 	default:
 		http.NotFound(w, r)
 		return
