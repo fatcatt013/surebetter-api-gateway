@@ -72,32 +72,39 @@ func (s *Service) moneyAttention(now int64) ([]AttentionRow, error) {
 			WHERE r.status = 'unknown' OR (r.status = 'requesting' AND r.created_at <= ?) ORDER BY r.id DESC LIMIT ?`,
 			[]any{now - refundStuckAfter, attentionPerKind}, plain},
 		// a payment flagged as odd money leaves the list when a refund that moved money is done on it
-		{"flagged", `SELECT u.id, u.email, p.flag, p.amount, p.invoice_no, COALESCE(p.paid_at, p.created_at), p.id, p.provider_invoice_id
+		{"flagged", `SELECT u.id, u.email, p.flag, p.amount, p.invoice_no, COALESCE(p.paid_at, p.created_at), p.id, p.provider_invoice_id,
+				p.flag = 'unmatched' AND p.provider_periodic_id IS NOT NULL
 			FROM payments p JOIN users u ON u.id = p.user_id WHERE p.flag <> ''
 			AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.status = 'done' AND r.kind <> 'fapi')
 			ORDER BY p.id DESC LIMIT ?`, []any{attentionPerKind}, func(rows *sql.Rows, r *AttentionRow) error {
 			var amount int64
 			var invoice string
-			if err := rows.Scan(&r.UserID, &r.Email, &r.Kind, &amount, &invoice, &r.At, &r.PaymentID, &r.ProviderInvoiceID); err != nil {
+			if err := rows.Scan(&r.UserID, &r.Email, &r.Kind, &amount, &invoice, &r.At, &r.PaymentID, &r.ProviderInvoiceID, &r.Recurring); err != nil {
 				return err
 			}
 			r.Detail = fmt.Sprintf("%s · %s", payFlagLabels[r.Kind], kc(amount))
 			if invoice != "" {
 				r.Detail += " · " + invoice
 			}
+			if r.Recurring {
+				r.Detail += " · recurring, FAPI stopped"
+			}
 			return nil
 		}},
 		// paid FAPI invoices of no account (review 2, I5); staff resolve them
-		{"unmatched", `SELECT email, amount, invoice_no, created_at, provider_invoice_id, id FROM unmatched_payments
+		{"unmatched", `SELECT email, amount, invoice_no, created_at, provider_invoice_id, id, provider_periodic_id IS NOT NULL FROM unmatched_payments
 			WHERE resolved_at IS NULL ORDER BY id DESC LIMIT ?`, []any{attentionPerKind}, func(rows *sql.Rows, r *AttentionRow) error {
 			var amount int64
 			var invoice string
-			if err := rows.Scan(&r.Email, &amount, &invoice, &r.At, &r.ProviderInvoiceID, &r.UnmatchedID); err != nil {
+			if err := rows.Scan(&r.Email, &amount, &invoice, &r.At, &r.ProviderInvoiceID, &r.UnmatchedID, &r.Recurring); err != nil {
 				return err
 			}
 			r.Detail = fmt.Sprintf("%s · %s · FAPI invoice %d", payFlagLabels["unmatched"], kc(amount), r.ProviderInvoiceID)
 			if invoice != "" {
 				r.Detail += " · " + invoice
+			}
+			if r.Recurring {
+				r.Detail += " · recurring, FAPI stopped"
 			}
 			return nil
 		}},

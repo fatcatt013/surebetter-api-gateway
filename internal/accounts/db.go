@@ -752,7 +752,7 @@ var migrations = []string{
 	// checkouts are a customer's purchase attempts: new (FAPI form) or upgrade (an invoice we create); token = the FAPI
 	// custom field value. payments: one row per FAPI invoice (provider_invoice_id UNIQUE: the idempotency key of every
 	// webhook and reconcile), provider_document_id = the tax document (PDF, credit-note parent), flag = odd money for
-	// Needs attention. refunds are written before the FAPI call and never retried blindly (status unknown = staff
+	// Needs attention, provider_periodic_id = the FAPI periodic invoice of an unmatched payment (stopped, "recurring"). refunds are written before the FAPI call and never retried blindly (status unknown = staff
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
 	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one). billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
@@ -827,6 +827,7 @@ var migrations = []string{
 		provider_invoice_id  INTEGER NOT NULL UNIQUE,
 		provider_document_id INTEGER,
 		provider_payment_id  INTEGER,
+		provider_periodic_id INTEGER,
 		invoice_no           TEXT    NOT NULL DEFAULT '',
 		failure              TEXT    NOT NULL DEFAULT '',
 		retries              INTEGER NOT NULL DEFAULT 0,
@@ -862,6 +863,7 @@ var migrations = []string{
 		email               TEXT    NOT NULL DEFAULT '',
 		amount              INTEGER NOT NULL,
 		invoice_no          TEXT    NOT NULL DEFAULT '',
+		provider_periodic_id INTEGER,
 		created_at          INTEGER NOT NULL,
 		resolved_at         INTEGER,
 		resolved_by         INTEGER REFERENCES users (id),

@@ -36,6 +36,7 @@ func (e *billingEnv) periodicStatus(t *testing.T, id int64) string {
 func TestTasks_SuspendRunsAndIsDone(t *testing.T) {
 	e := newBillingEnv(t)
 	pid := e.fakeSubscription(t, "t1@example.com", "pro-monthly")
+	e.s.db.Exec(`DELETE FROM provider_tasks`) // the unmatched order's own stop tasks (review 3, N5)
 	if err := e.s.queueTask(e.s.db, "suspend", 0, map[string]any{"periodic": pid}); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +96,7 @@ func TestTasks_WaitWhilePaymentsOff(t *testing.T) {
 func TestTasks_UpdateTemplateAndSetPeriod(t *testing.T) {
 	e := newBillingEnv(t)
 	pid := e.fakeSubscription(t, "t2@example.com", "live-monthly")
+	e.s.db.Exec(`DELETE FROM provider_tasks`) // the unmatched order's own stop tasks (review 3, N5)
 	e.s.queueTask(e.s.db, "update_template", 0, map[string]any{"periodic": pid, "name": "Pro · monthly", "price": 3990})
 	e.s.queueTask(e.s.db, "set_period", 0, map[string]any{"periodic": pid, "period": "3 months"})
 	if n := e.s.RunTasksOnce(); n != 2 {

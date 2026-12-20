@@ -153,3 +153,37 @@ func TestReview3N2_OrderKeptWhereItMatters(t *testing.T) {
 		}
 	}
 }
+
+// N5: a paid invoice of a FAPI periodic invoice that no subscription holds stops that periodic invoice (suspend and
+// cancel its issued invoice, subID 0), on an account or not; its Needs attention row says recurring.
+func TestReview3N5_UnmatchedPeriodicIsStopped(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "n5known@example.com")
+	pidKnown := e.fakeSubscription(t, "n5known@example.com", "live-monthly")
+	pidStranger := e.fakeSubscription(t, "n5nobody@example.com", "live-monthly")
+	e.s.RunTasksOnce()
+	for _, pid := range []int64{pidKnown, pidStranger} {
+		if st := e.periodicStatus(t, pid); st != "suspended" {
+			t.Fatalf("periodic %d %q: FAPI keeps charging a subscription we do not hold", pid, st)
+		}
+	}
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE subscription_id IS NULL AND kind IN ('suspend', 'cancel_open_invoice') AND status = 'done'`).Scan(&n)
+	if n != 4 {
+		t.Fatalf("%d stop tasks done, want suspend + cancel_open_invoice for each", n)
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	var mine, theirs bool
+	for _, r := range rows {
+		if r.Kind == "unmatched" && r.UserID == p.UserID {
+			mine = r.Recurring
+		}
+		if r.Kind == "unmatched" && r.Email == "n5nobody@example.com" {
+			theirs = r.Recurring
+		}
+	}
+	if !mine || !theirs {
+		t.Fatalf("recurring on the account %v, stranger %v: rows %+v", mine, theirs, rows)
+	}
+}

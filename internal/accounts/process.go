@@ -154,7 +154,9 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 
 // recordUnmatched records a paid invoice that matches nothing (review 2, I5): on the account FAPI's client id names
 // (else the customer email's live account) as a payment flagged unmatched, else in unmatched_payments. Both show in
-// Needs attention; a repeat changes nothing.
+// Needs attention; a repeat changes nothing. An invoice of a FAPI periodic invoice (no subscription of ours holds it)
+// also stops that periodic invoice, like stopPeriodic after a deletion (review 3, N5): nothing grants it, so FAPI must
+// not charge it again; the row keeps the periodic id (recurring in Needs attention).
 func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
 	email := strings.ToLower(strings.TrimSpace(pi.inv.Customer.Email))
 	var userID int64
@@ -163,21 +165,32 @@ func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var periodic sql.NullInt64
+	if pi.inv.PeriodicInvoice != nil && *pi.inv.PeriodicInvoice != 0 {
+		periodic = sql.NullInt64{Int64: *pi.inv.PeriodicInvoice, Valid: true}
+	}
 	now := s.nowMs()
+	var res sql.Result
 	if userID != 0 {
-		_, err := tx.Exec(`INSERT INTO payments (user_id, kind, amount, status, method, provider_invoice_id, provider_document_id, invoice_no, flag,
-				created_at, paid_at, updated_at) VALUES (?, 'first', ?, 'paid', ?, ?, ?, ?, 'unmatched', ?, ?, ?)
+		res, err = tx.Exec(`INSERT INTO payments (user_id, kind, amount, status, method, provider_invoice_id, provider_document_id, invoice_no, flag,
+				provider_periodic_id, created_at, paid_at, updated_at) VALUES (?, 'first', ?, 'paid', ?, ?, ?, ?, 'unmatched', ?, ?, ?, ?)
 			ON CONFLICT (provider_invoice_id) DO NOTHING`,
-			userID, pi.amount(), pi.method(), pi.inv.ID, nullID(pi.docID), pi.docNo, now, now, now)
+			userID, pi.amount(), pi.method(), pi.inv.ID, nullID(pi.docID), pi.docNo, periodic, now, now, now)
+	} else {
+		no := pi.docNo
+		if no == "" {
+			no = pi.inv.Number
+		}
+		res, err = tx.Exec(`INSERT INTO unmatched_payments (provider_invoice_id, provider_client_id, email, amount, invoice_no, provider_periodic_id, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (provider_invoice_id) DO NOTHING`, pi.inv.ID, nullID(pi.inv.Client), email, pi.amount(), no, periodic, now)
+	}
+	if err != nil {
 		return err
 	}
-	no := pi.docNo
-	if no == "" {
-		no = pi.inv.Number
+	if n, _ := res.RowsAffected(); n == 0 || !periodic.Valid {
+		return nil
 	}
-	_, err = tx.Exec(`INSERT INTO unmatched_payments (provider_invoice_id, provider_client_id, email, amount, invoice_no, created_at)
-		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (provider_invoice_id) DO NOTHING`, pi.inv.ID, nullID(pi.inv.Client), email, pi.amount(), no, now)
-	return err
+	return s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Payment matches no subscription")
 }
 
 // ResolveUnmatched is POST /api/admin/unmatched-payments/{id}/resolve: staff settled an unmatched payment outside the
