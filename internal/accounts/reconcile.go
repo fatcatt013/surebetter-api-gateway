@@ -15,7 +15,8 @@ const reconcileEvery = 10 * time.Minute
 // providerEventsKeep is how long webhook deliveries and applied alert ids are kept (review 2, minor 13).
 const providerEventsKeep = 180 * 86_400_000
 
-// pruneProviderEvents deletes provider events and applied alert ids older than providerEventsKeep.
+// pruneProviderEvents deletes provider events, applied alert ids and settled provider tasks (done, skipped) older than
+// providerEventsKeep.
 func (s *Service) pruneProviderEvents() {
 	cut := s.nowMs() - providerEventsKeep
 	if _, err := s.db.Exec(`DELETE FROM provider_events WHERE at < ?`, cut); err != nil {
@@ -23,6 +24,10 @@ func (s *Service) pruneProviderEvents() {
 	}
 	if _, err := s.db.Exec(`DELETE FROM provider_alerts WHERE at < ?`, cut); err != nil {
 		log.Warn().Err(err).Msg("billing: prune provider alerts")
+	}
+	// settled FAPI tasks (review 4, M3); queued, running and failed ones stay
+	if _, err := s.db.Exec(`DELETE FROM provider_tasks WHERE status IN ('done', 'skipped') AND updated_at < ?`, cut); err != nil {
+		log.Warn().Err(err).Msg("billing: prune provider tasks")
 	}
 }
 

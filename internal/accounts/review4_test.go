@@ -343,3 +343,63 @@ func TestReview4M2_SubscriptionlessStopRechecksTheHolder(t *testing.T) {
 		t.Fatalf("periodic %q: an old stop suspended a subscription's running periodic invoice", st)
 	}
 }
+
+// M3: a runner pass ends after a provider error (taskMu is not held through every task's 20 s timeout) and after its
+// time budget; the rest runs in the next pass.
+func TestReview4M3_PassEndsAfterAProviderErrorOrItsBudget(t *testing.T) {
+	e := newBillingEnv(t)
+	var pids []int64
+	for _, m := range []string{"r4m3a@example.com", "r4m3b@example.com", "r4m3c@example.com"} {
+		pids = append(pids, e.fakeSubscription(t, m, "live-monthly"))
+	}
+	e.s.db.Exec(`DELETE FROM provider_tasks`)
+	for _, pid := range pids {
+		e.s.queueTask(e.s.db, "suspend", 0, map[string]any{"periodic": pid})
+	}
+	f := &failSuspend{billingProvider: e.s.pay.fapi, fail: true}
+	e.s.pay.fapi = f
+	if n := e.s.RunTasksOnce(); n != 1 {
+		t.Fatalf("%d tasks ran in a pass after a provider error, want 1", n)
+	}
+	f.fail = false
+	e.s.db.Exec(`UPDATE provider_tasks SET next_attempt_at = 0`)
+	old := taskPassBudget
+	taskPassBudget = -1
+	defer func() { taskPassBudget = old }()
+	if n := e.s.RunTasksOnce(); n != 1 {
+		t.Fatalf("%d tasks ran in a pass over its budget, want 1", n)
+	}
+	taskPassBudget = old
+	if n := e.s.RunTasksOnce(); n != 2 {
+		t.Fatalf("%d tasks ran in the next pass, want the other 2", n)
+	}
+}
+
+// M3: the sweep prunes settled tasks (done, skipped) older than 180 days; failed and recent ones stay. The open-task
+// index exists.
+func TestReview4M3_SettledTasksPrunedAndIndexed(t *testing.T) {
+	e := newBillingEnv(t)
+	e.s.db.Exec(`DELETE FROM provider_tasks`)
+	old := e.s.nowMs() - 181*86_400_000
+	for _, st := range []string{"done", "skipped", "failed"} {
+		e.s.db.Exec(`INSERT INTO provider_tasks (kind, args_json, status, next_attempt_at, created_at, updated_at) VALUES ('suspend', '{}', ?, 0, ?, ?)`, st, old, old)
+	}
+	e.s.db.Exec(`INSERT INTO provider_tasks (kind, args_json, status, next_attempt_at, created_at, updated_at) VALUES ('suspend', '{}', 'done', 0, ?, ?)`, e.s.nowMs(), e.s.nowMs())
+	e.s.ReconcileOnce()
+	var left []string
+	rows, _ := e.s.db.Query(`SELECT status FROM provider_tasks ORDER BY id`)
+	for rows.Next() {
+		var st string
+		rows.Scan(&st)
+		left = append(left, st)
+	}
+	rows.Close()
+	if len(left) != 2 || left[0] != "failed" || left[1] != "done" {
+		t.Fatalf("tasks left %v, want the old failed one and the recent done one", left)
+	}
+	var idx int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'provider_tasks_open'`).Scan(&idx)
+	if idx != 1 {
+		t.Fatal("no provider_tasks_open index")
+	}
+}

@@ -18,6 +18,10 @@ import (
 // taskBackoff is the wait after each failed attempt; one more failure after the last → failed (Needs attention).
 var taskBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour}
 
+// taskPassBudget is how long one runner pass may hold taskMu (wall time, review 4 M3); a pass also ends after a failed
+// task. The rest runs in the next pass.
+var taskPassBudget = 2 * time.Minute
+
 // queueTask adds a FAPI write to run after the caller's transaction commits (q is that transaction). subID 0 = none.
 // Kinds and args: suspend / activate {periodic}; cancel_invoice {invoice, reason}; cancel_open_invoice {periodic,
 // reason}; update_template {periodic, name, price}; set_period {periodic, period}; update_open_invoice {periodic};
@@ -97,7 +101,8 @@ func waitsOn(later, earlier string) string {
 var waitsSQL = `EXISTS (SELECT 1 FROM provider_tasks e WHERE ` + waitsOn("t", "e") + `)`
 
 // RunTasksOnce runs the due tasks (batches of at most 20, again while a batch ran something and fewer than 100 ran, so
-// a task that waited for one of the batch runs in the same pass) and answers how many ran. Payments off: nothing runs
+// a task that waited for one of the batch runs in the same pass; the pass ends after a failed task or taskPassBudget)
+// and answers how many ran. Payments off: nothing runs
 // (tasks wait). The order of a subscription's tasks is waitsOn's (review 2 I2, review 3 N2): a failed task holds the
 // tasks that wait for it until staff retry or skip it.
 func (s *Service) RunTasksOnce() int {
@@ -107,9 +112,10 @@ func (s *Service) RunTasksOnce() int {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	s.requeueStale()
+	deadline := time.Now().Add(taskPassBudget)
 	ran := 0
 	for ran < 100 { // a pass is bounded; the rest runs in the next one
-		n, ok := s.runTaskBatch()
+		n, ok := s.runTaskBatch(deadline)
 		ran += n
 		if !ok || n == 0 {
 			break
@@ -118,10 +124,12 @@ func (s *Service) RunTasksOnce() int {
 	return ran
 }
 
-// runTaskBatch runs up to 20 runnable due tasks; ok false = the database failed.
-func (s *Service) runTaskBatch() (int, bool) {
+// runTaskBatch runs up to 20 runnable due tasks, stops first (they never wait, and a pass that ends at a failed edit
+// must not leave FAPI charging after a cancel); ok false = the pass ends (the database failed, a task failed, or the
+// pass is past deadline: review 4 M3, taskMu is not held through every task's FAPI timeout).
+func (s *Service) runTaskBatch(deadline time.Time) (int, bool) {
 	rows, err := s.db.Query(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks t WHERE status = 'queued'
-		AND next_attempt_at <= ? AND NOT `+waitsSQL+` ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
+		AND next_attempt_at <= ? AND NOT `+waitsSQL+` ORDER BY kind IN ('suspend', 'cancel_open_invoice') DESC, next_attempt_at, id LIMIT 20`, s.nowMs())
 	if err != nil {
 		log.Error().Err(err).Msg("billing: read tasks")
 		return 0, false
@@ -151,6 +159,9 @@ func (s *Service) runTaskBatch() (int, bool) {
 		ran++
 		runErr := s.runTask(t)
 		s.settleTask(t, runErr)
+		if runErr != nil || !time.Now().Before(deadline) {
+			return ran, false
+		}
 	}
 	return ran, true
 }

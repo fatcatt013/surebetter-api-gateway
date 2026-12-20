@@ -754,7 +754,8 @@ var migrations = []string{
 	// webhook and reconcile), provider_document_id = the tax document (PDF, credit-note parent), flag = odd money for
 	// Needs attention (flag_resolved_* = staff settled it; the flag stays for the history), provider_periodic_id = the FAPI periodic invoice of an unmatched payment that carries our item code (stopped, "recurring"). refunds are written before the FAPI call and never retried blindly (status unknown = staff
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
-	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one). billing_mails dedupes reminders;
+	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one;
+	// provider_tasks_open serves the order check over a subscription's unsettled tasks; settled ones pruned after 180 days). billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
 	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon, a renewal count
 	// and what the issued next invoice charges as far as we know (open_inv_*: what update_open_invoice last wrote to FAPI, open_inv_id =
@@ -905,6 +906,7 @@ var migrations = []string{
 		updated_at      INTEGER NOT NULL
 	);
 	CREATE INDEX provider_tasks_due ON provider_tasks (next_attempt_at) WHERE status = 'queued';
+	CREATE INDEX provider_tasks_open ON provider_tasks (subscription_id, id) WHERE status IN ('queued', 'running', 'failed');
 	CREATE TABLE billing_mails (
 		subscription_id INTEGER NOT NULL REFERENCES subscriptions (id),
 		kind            TEXT    NOT NULL,
