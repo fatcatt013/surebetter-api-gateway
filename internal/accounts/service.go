@@ -107,6 +107,10 @@ var (
 	ErrNothingPending     = errors.New("nothing_pending")  // no scheduled change to cancel
 	ErrNotPaid            = errors.New("not_paid")         // the subscription has no payment (free, invite)
 	ErrConsentRequired    = errors.New("consent_required") // the start-now consent box (#c-payment)
+	ErrPastDue            = errors.New("past_due")         // pay the failed charge before changing the plan
+	ErrAlreadyCancelled   = errors.New("already_cancelled")
+	ErrCouponLocked       = errors.New("coupon_locked")    // an every-payment coupon is on the subscription: staff change it
+	ErrRefundInFlight     = errors.New("refund_in_flight") // another refund of this payment is not settled (requesting, unknown)
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.

@@ -373,7 +373,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadGateway, "provider_error")
 	case errors.Is(err, ErrNotSellable), errors.Is(err, ErrTrialNotAvailable), errors.Is(err, ErrAlreadySubscribed),
 		errors.Is(err, ErrCheckoutClosed), errors.Is(err, ErrNoTaxDocument), errors.Is(err, ErrPayLinkUnavailable),
-		errors.Is(err, ErrNotWithdrawable), errors.Is(err, ErrNothingPending), errors.Is(err, ErrNotPaid):
+		errors.Is(err, ErrNotWithdrawable), errors.Is(err, ErrNothingPending), errors.Is(err, ErrNotPaid),
+		errors.Is(err, ErrPastDue), errors.Is(err, ErrAlreadyCancelled), errors.Is(err, ErrCouponLocked), errors.Is(err, ErrRefundInFlight):
 		writeErr(w, http.StatusConflict, errCode(err))
 	case errors.Is(err, ErrRefundTooLarge), errors.Is(err, ErrConsentRequired):
 		writeErr(w, http.StatusBadRequest, errCode(err))

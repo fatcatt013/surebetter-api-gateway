@@ -283,17 +283,23 @@ type subRow struct {
 	pendingPeriod      sql.NullString
 	pendingPrice       sql.NullInt64
 	firstPaid          sql.NullInt64
+	couponID           sql.NullInt64
+	providerRef        int64 // the FAPI periodic invoice id (0 = none)
 }
 
 const subCols = `id, user_id, plan_id, state, COALESCE(period, ''), COALESCE(price, 0), current_period_end, cancel_at, trial_end,
-	ended_at, pending_plan_id, pending_period, pending_price, first_paid_at`
+	ended_at, pending_plan_id, pending_period, pending_price, first_paid_at, coupon_id,
+	CAST(COALESCE(NULLIF(provider_ref, ''), '0') AS INTEGER)`
 
 func scanSub(sc scanner) (subRow, error) {
 	var r subRow
 	err := sc.Scan(&r.id, &r.userID, &r.planID, &r.state, &r.period, &r.price, &r.end, &r.cancelAt, &r.trialEnd, &r.endedAt,
-		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.firstPaid)
+		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.firstPaid, &r.couponID, &r.providerRef)
 	return r, err
 }
+
+// periodicID is the FAPI periodic invoice id of r (0 = none).
+func (r subRow) periodicID() int64 { return r.providerRef }
 
 // subByProviderRef is the subscription whose FAPI periodic invoice is ref (ErrNotFound: none).
 func subByProviderRef(q querier, ref string) (subRow, error) {
@@ -394,4 +400,16 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 		return "", 0, err
 	}
 	return "applied", sub.userID, s.mailPaid(tx, sub.userID, email, name, pi)
+}
+
+// currentPaid reads userID's current paid subscription (ErrNoSubscription, ErrNotPaid: free time or an invite).
+func currentPaid(q querier, userID int64) (subRow, error) {
+	sub, err := scanSub(q.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE user_id = ? AND ended_at IS NULL`, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return sub, ErrNoSubscription
+	}
+	if err == nil && (sub.price == 0 || sub.period == "") {
+		return sub, ErrNotPaid
+	}
+	return sub, err
 }

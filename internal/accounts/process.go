@@ -112,7 +112,8 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 		return "", 0, err
 	case found && co.kind == "new":
 		out, userID, err = s.applyFirstPayment(tx, pi, co)
-	// Task 16 adds: case found && co.kind == "upgrade": out, userID, err = s.applyUpgradePaid(tx, pi, co)
+	case found && co.kind == "upgrade":
+		out, userID, err = s.applyUpgradePaid(tx, pi, co)
 	default:
 		sub, serr := subByProviderRef(tx, pi.periodic())
 		switch {
