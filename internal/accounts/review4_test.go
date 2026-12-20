@@ -403,3 +403,21 @@ func TestReview4M3_SettledTasksPrunedAndIndexed(t *testing.T) {
 		t.Fatal("no provider_tasks_open index")
 	}
 }
+
+// M4: a staff change at renewal on the issued invoice's charge day, while that invoice carries the change due at the
+// renewal, answers renewal_pending like the customer's change.
+func TestReview4M4_StaffRenewalChangeOnChargeDay(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, pid, end := e.proSub(t, "r4m4@example.com")
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - time.Minute) // the charge day
+	if _, err := e.s.ChangePlanPaid(testActor(t, e.s), p.UserID, e.planID(t, "live"), "renewal", "goodwill"); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("staff change at renewal on the charge day: %v, want renewal_pending", err)
+	}
+}

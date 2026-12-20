@@ -205,7 +205,8 @@ func (s *Service) handleAdminCancelQuote(w http.ResponseWriter, r *http.Request)
 // ChangePlanPaid changes a paid subscription's plan by staff: now (no charge; the locked price stays, the template
 // keeps charging it) or at renewal (pending, the template edited to the new plan's price). A subscription with an
 // every-payment coupon is refused at renewal (ErrCouponLocked): its locked price and FAPI's discount line are not
-// recomputed here.
+// recomputed here. At renewal on the issued invoice's charge day, when that invoice was edited by us or carries the
+// change due at the renewal: ErrRenewalPending (review 4, M4).
 func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note string) (*SubscriptionView, error) {
 	if when != "now" && when != "renewal" {
 		return nil, &FieldError{Field: "when"}
@@ -240,6 +241,9 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	}
 	if planID == sub.planID {
 		return nil, ErrSamePlan
+	}
+	if when == "renewal" && chargeDayLocked(sub, tm) { // review 4, M4: as the customer's change (review 3, N4 a)
+		return nil, ErrRenewalPending
 	}
 	if err := noteOpenCharge(tx, sub, tm); err != nil { // review 3 N4, review 4 I1: what the issued invoice charges
 		return nil, err
