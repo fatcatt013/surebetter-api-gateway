@@ -308,6 +308,9 @@ func (s *Service) SweepOnce() {
 	if err := s.snapshotIfDue(); err != nil {
 		log.Error().Err(err).Msg("mrr snapshot failed")
 	}
+	if s.pay != nil {
+		s.SendReminders()
+	}
 }
 
 // RepairMissingSubscriptions gives every non-deleted, invite-registered user (an invite names them in used_by; self
