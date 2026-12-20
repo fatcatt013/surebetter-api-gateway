@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -142,6 +143,9 @@ func (s *Service) readPublicPlans() (PublicPlans, error) {
 			return out, err
 		}
 		for _, o := range offers {
+			if strings.TrimSpace(o.ItemCode) == "" { // not sellable without an item code (review 2, I10)
+				continue
+			}
 			switch o.Kind {
 			case "monthly":
 				out.Plans[i].Sellable.Monthly = true

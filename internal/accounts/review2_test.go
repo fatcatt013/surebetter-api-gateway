@@ -695,3 +695,25 @@ func TestReview2I9_UpgradePaidAfterARenewal(t *testing.T) {
 		t.Fatalf("plan %d flag %q: the upgrade priced the period before the renewal", got.planID, e.payFlag(t, inv))
 	}
 }
+
+// I10: an offer needs a non-empty item code, unique among the plan's offers; the purchase check never skips it.
+func TestReview2I10_ItemCodeRequiredAndUnique(t *testing.T) {
+	e := newBillingEnv(t)
+	a := Actor{Email: "owner@example.com", Role: StaffOwner}
+	pro := e.planID(t, "pro")
+	for _, in := range [][]OfferInput{
+		{{Kind: "monthly", FormID: 1, FormPath: "a", ItemCode: " "}},
+		{{Kind: "monthly", FormID: 1, FormPath: "a", ItemCode: "X"}, {Kind: "trial", FormID: 2, FormPath: "b", ItemCode: "X"}},
+	} {
+		var fe *FieldError
+		if _, err := e.s.SetPlanOffers(a, pro, in); !errors.As(err, &fe) || fe.Field != "item_code" {
+			t.Fatalf("%+v: %v, want item_code", in, err)
+		}
+	}
+	// An empty code already stored (older data) is not sellable and never matches.
+	e.mapOffers(t)
+	e.s.db.Exec(`UPDATE plan_offers SET item_code = '' WHERE kind = 'monthly' AND plan_id = (SELECT id FROM plans WHERE slug = 'live')`)
+	if _, err := e.s.offerFor(e.s.db, e.planID(t, "live"), "monthly"); !errors.Is(err, ErrNotSellable) {
+		t.Fatalf("empty item code: %v, want not_sellable", err)
+	}
+}

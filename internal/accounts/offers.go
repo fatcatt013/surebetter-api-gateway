@@ -14,7 +14,7 @@ type PlanOffer struct {
 	Kind     string `json:"kind"`      // monthly, quarterly, trial
 	FormID   int64  `json:"form_id"`   // FAPI form id (discount codes are assigned to it)
 	FormPath string `json:"form_path"` // FAPI form path (the embed script's ?id=)
-	ItemCode string `json:"item_code"` // the form item's code (first-payment matching fallback)
+	ItemCode string `json:"item_code"` // the form item's code: required, unique among the plan's offers (grant check, matching)
 }
 
 // OfferInput is one mapping in PUT /api/admin/plans/{id}/offers.
@@ -29,12 +29,13 @@ type Sellable struct {
 
 var formPathRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
 
-// offerFor is the mapping of planID's offer kind; ErrNotSellable when it has none.
+// offerFor is the mapping of planID's offer kind; ErrNotSellable when it has none or it has no item code (review 2,
+// I10: what was bought could not be proven).
 func (s *Service) offerFor(q querier, planID int64, kind string) (PlanOffer, error) {
 	o := PlanOffer{Kind: kind}
 	err := q.QueryRow(`SELECT form_id, form_path, item_code FROM plan_offers WHERE plan_id = ? AND kind = ?`, planID, kind).
 		Scan(&o.FormID, &o.FormPath, &o.ItemCode)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && strings.TrimSpace(o.ItemCode) == "") {
 		return o, ErrNotSellable
 	}
 	return o, err
@@ -59,10 +60,10 @@ func planOffers(q rowsQuerier, planID int64) ([]PlanOffer, error) {
 	return out, rows.Err()
 }
 
-// SetPlanOffers replaces planID's offer mappings.
+// SetPlanOffers replaces planID's offer mappings. Each needs an item code, unique among the plan's offers (review 2, I10).
 func (s *Service) SetPlanOffers(a Actor, planID int64, in []OfferInput) ([]PlanOffer, error) {
 	defer s.clearPublicPlans()
-	seen := map[string]bool{}
+	seen, codes := map[string]bool{}, map[string]bool{}
 	for i := range in {
 		o := &in[i]
 		o.FormPath, o.ItemCode = strings.TrimSpace(o.FormPath), strings.TrimSpace(o.ItemCode)
@@ -73,10 +74,10 @@ func (s *Service) SetPlanOffers(a Actor, planID int64, in []OfferInput) ([]PlanO
 			return nil, &FieldError{Field: "form_id"}
 		case !formPathRe.MatchString(o.FormPath):
 			return nil, &FieldError{Field: "form_path"}
-		case len(o.ItemCode) > 64:
+		case o.ItemCode == "", len(o.ItemCode) > 64, codes[o.ItemCode]:
 			return nil, &FieldError{Field: "item_code"}
 		}
-		seen[o.Kind] = true
+		seen[o.Kind], codes[o.ItemCode] = true, true
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

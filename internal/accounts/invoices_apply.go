@@ -170,7 +170,7 @@ func (s *Service) checkPurchase(tx *sql.Tx, pi paidInvoice, co checkoutRow) (str
 		kind = "trial"
 	}
 	if o, err := s.offerFor(tx, co.planID, kind); err == nil {
-		if o.ItemCode != "" && !pi.inv.HasItemCode(o.ItemCode) {
+		if !pi.inv.HasItemCode(o.ItemCode) { // never skipped: an offer always has a code (review 2, I10)
 			return "offer_mismatch", nil
 		}
 	} else if !errors.Is(err, ErrNotSellable) {
