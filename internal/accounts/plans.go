@@ -24,6 +24,7 @@ type PlanView struct {
 	PriceMonthly   int64        `json:"price_monthly"`
 	PriceQuarterly *int64       `json:"price_quarterly"` // null = not sold quarterly
 	Entitlements   Entitlements `json:"entitlements"`
+	Offers         []PlanOffer  `json:"offers"` // FAPI form mappings (admin only; Phase 4)
 	ArchivedAt     *int64       `json:"archived_at"`
 	Subscribers    int          `json:"subscribers"` // current subscriptions (trialing, active, past due, free)
 	Trialing       int          `json:"trialing"`
@@ -82,6 +83,9 @@ func (s *Service) ListPlans() ([]PlanView, error) {
 		return nil, err
 	}
 	for i := range out {
+		if out[i].Offers, err = planOffers(s.db, out[i].ID); err != nil {
+			return nil, err
+		}
 		counts.apply(&out[i])
 	}
 	return out, nil
@@ -177,6 +181,9 @@ func (s *Service) planByID(q rowsQuerier, id int64) (PlanView, error) {
 		return p, err
 	}
 	counts.apply(&p)
+	if p.Offers, err = planOffers(q, p.ID); err != nil {
+		return p, err
+	}
 	return p, nil
 }
 

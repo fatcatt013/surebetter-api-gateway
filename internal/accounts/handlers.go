@@ -61,6 +61,7 @@ func (s *Service) Handler() http.Handler {
 	// Phase 1b admin API (admin_handlers.go); later tasks add their routes below this line.
 	staff(PermCustomersView, "GET /api/admin/plans", s.handleListPlans)
 	staff(PermPlans, "POST /api/admin/plans", s.handleCreatePlan)
+	staff(PermPlans, "PUT /api/admin/plans/{id}/offers", s.handleSetPlanOffers)
 	staff(PermPlans, "PUT /api/admin/plans/{id}", s.handleUpdatePlan)
 	staff(PermPlans, "PUT /api/admin/plans/order", s.handleReorderPlans) // more specific than plans/{id}
 	staff(PermPlans, "POST /api/admin/plans/{id}/archive", s.handleArchivePlan(true))

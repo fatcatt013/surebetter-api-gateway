@@ -18,6 +18,7 @@ type PublicPlan struct {
 	PriceQuarterly       *int64       `json:"price_quarterly"`        // null = not sold quarterly
 	QuarterlyDiscountPct int          `json:"quarterly_discount_pct"` // against three months, rounded; 0 without quarterly
 	Entitlements         Entitlements `json:"entitlements"`
+	Sellable             Sellable     `json:"sellable"` // offers with a FAPI form; all false while payments are off
 }
 
 // LegalDoc is the current version of a legal document.
@@ -106,6 +107,7 @@ func (s *Service) readPublicPlans() (PublicPlans, error) {
 		return out, err
 	}
 	defer rows.Close()
+	var planIDs []int64
 	for rows.Next() {
 		p, err := scanPlan(rows)
 		if err != nil {
@@ -120,8 +122,32 @@ func (s *Service) readPublicPlans() (PublicPlans, error) {
 			pp.QuarterlyDiscountPct = int(math.Round((1 - float64(*p.PriceQuarterly)/float64(p.PriceMonthly*3)) * 100))
 		}
 		out.Plans = append(out.Plans, pp)
+		planIDs = append(planIDs, p.ID)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	rows.Close()
+	if out.Payments == "off" {
+		return out, nil
+	}
+	for i := range out.Plans {
+		offers, err := planOffers(s.db, planIDs[i])
+		if err != nil {
+			return out, err
+		}
+		for _, o := range offers {
+			switch o.Kind {
+			case "monthly":
+				out.Plans[i].Sellable.Monthly = true
+			case "quarterly":
+				out.Plans[i].Sellable.Quarterly = out.Plans[i].PriceQuarterly != nil
+			case "trial":
+				out.Plans[i].Sellable.Trial = out.Plans[i].TrialDays > 0
+			}
+		}
+	}
+	return out, nil
 }
 
 // legalOf picks the current version of each legal document from the settings.

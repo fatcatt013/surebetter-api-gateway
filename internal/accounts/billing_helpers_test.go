@@ -88,3 +88,21 @@ func (e *billingEnv) hooksSent() []string {
 	defer e.mu.Unlock()
 	return append([]string(nil), e.sent...)
 }
+
+// mapOffers maps pro's monthly, quarterly and trial offers and live's monthly offer to testForms.
+func (e *billingEnv) mapOffers(t *testing.T) {
+	t.Helper()
+	a := Actor{ID: 0, Email: "owner@example.com", Role: StaffOwner}
+	if _, err := e.s.SetPlanOffers(a, e.planID(t, "pro"), []OfferInput{
+		{Kind: "monthly", FormID: 101, FormPath: "pro-monthly", ItemCode: "PRO-M"},
+		{Kind: "quarterly", FormID: 102, FormPath: "pro-quarterly", ItemCode: "PRO-Q"},
+		{Kind: "trial", FormID: 103, FormPath: "pro-trial", ItemCode: "PRO-T"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.SetPlanOffers(a, e.planID(t, "live"), []OfferInput{
+		{Kind: "monthly", FormID: 201, FormPath: "live-monthly", ItemCode: "LIVE-M"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
