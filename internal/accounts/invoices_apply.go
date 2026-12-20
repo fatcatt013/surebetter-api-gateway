@@ -112,6 +112,53 @@ func (s *Service) mailPaid(tx *sql.Tx, userID int64, email, plan string, pi paid
 	return err
 }
 
+// checkPurchase is "" when paid invoice pi is what checkout co offered, else the payment flag (nothing is granted):
+// amount_mismatch (paid less than the amount due, ±1 Kč), offer_mismatch (the invoice lacks the offer's item code, a
+// trial is paid for by an account that may not take it now, or a discount the checkout did not carry).
+func (s *Service) checkPurchase(tx *sql.Tx, pi paidInvoice, co checkoutRow) (string, error) {
+	if pi.amount() < co.amountDue-1 {
+		return "amount_mismatch", nil
+	}
+	kind := co.period
+	if co.trial {
+		kind = "trial"
+	}
+	if o, err := s.offerFor(tx, co.planID, kind); err == nil {
+		if o.ItemCode != "" && !pi.inv.HasItemCode(o.ItemCode) {
+			return "offer_mismatch", nil
+		}
+	} else if !errors.Is(err, ErrNotSellable) {
+		return "", err
+	} else {
+		return "offer_mismatch", nil // the offer is no longer mapped: cannot tell what was bought
+	}
+	if co.trial {
+		var email string
+		if err := tx.QueryRow(`SELECT email FROM users WHERE id = ?`, co.userID).Scan(&email); err != nil {
+			return "", err
+		}
+		if ok, err := s.trialEligible(tx, co.userID, email); err != nil {
+			return "", err
+		} else if !ok {
+			return "offer_mismatch", nil
+		}
+	}
+	if !co.couponID.Valid && invoiceHasDiscount(pi.inv) {
+		return "offer_mismatch", nil
+	}
+	return "", nil
+}
+
+// invoiceHasDiscount: a discount line (FAPI discount code) is on the invoice.
+func invoiceHasDiscount(inv fapi.Invoice) bool {
+	for _, it := range inv.Items {
+		if it.Type == "discount" || it.Price < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // applyFirstPayment turns paid checkout co into a subscription (Decision 10): trialing or active, the price locked,
 // provider_ref = the FAPI periodic invoice, the FAPI client stored, the coupon redeemed, the checkout paid. A paid
 // plan already entitled → recorded with flag double_purchase, nothing granted ("flagged"). Free time (invite, grant)
@@ -130,6 +177,23 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 	kind := "first"
 	if co.trial {
 		kind = "trial"
+	}
+	// Grant only what was bought (review C1): the token and the form come from the customer's URL.
+	if flag, err := s.checkPurchase(tx, pi, co); err != nil {
+		return "", 0, err
+	} else if flag != "" {
+		if _, err := s.insertPayment(tx, co.userID, sql.NullInt64{}, coID, kind, co.planID, co.period, pi, flag); err != nil {
+			return "", 0, err
+		}
+		if _, err := tx.Exec(`UPDATE checkouts SET status = 'failed', failure = 'Payment does not match the order',
+			provider_invoice_id = ?, updated_at = ? WHERE id = ?`, pi.inv.ID, now, co.id); err != nil {
+			return "", 0, err
+		}
+		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "payment.flagged", TargetKind: "user", TargetID: co.userID,
+			TargetLabel: email, Detail: fmt.Sprintf("%s · %s · %s: nothing granted", plan.Name, kc(pi.amount()), flag)}); err != nil {
+			return "", 0, err
+		}
+		return "flagged", 0, nil
 	}
 	if cur, ok, err := s.currentSub(tx, co.userID); err != nil {
 		return "", 0, err
@@ -172,11 +236,7 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 		"price": co.then, "trial": co.trial, "checkout": co.id, "invoice": pi.inv.ID}); err != nil {
 		return "", 0, err
 	}
-	flag := ""
-	if pi.amount() != co.amountDue {
-		flag = "amount_mismatch"
-	}
-	if _, err := s.insertPayment(tx, co.userID, sub, coID, kind, co.planID, co.period, pi, flag); err != nil {
+	if _, err := s.insertPayment(tx, co.userID, sub, coID, kind, co.planID, co.period, pi, ""); err != nil {
 		return "", 0, err
 	}
 	if _, err := tx.Exec(`UPDATE users SET provider_client_id = ? WHERE id = ?`, pi.inv.Client, co.userID); err != nil {
@@ -222,15 +282,16 @@ type subRow struct {
 	pendingPlan        sql.NullInt64
 	pendingPeriod      sql.NullString
 	pendingPrice       sql.NullInt64
+	firstPaid          sql.NullInt64
 }
 
 const subCols = `id, user_id, plan_id, state, COALESCE(period, ''), COALESCE(price, 0), current_period_end, cancel_at, trial_end,
-	ended_at, pending_plan_id, pending_period, pending_price`
+	ended_at, pending_plan_id, pending_period, pending_price, first_paid_at`
 
 func scanSub(sc scanner) (subRow, error) {
 	var r subRow
 	err := sc.Scan(&r.id, &r.userID, &r.planID, &r.state, &r.period, &r.price, &r.end, &r.cancelAt, &r.trialEnd, &r.endedAt,
-		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice)
+		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.firstPaid)
 	return r, err
 }
 
@@ -289,7 +350,15 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	if sub.pendingPrice.Valid {
 		price = sub.pendingPrice.Int64
 	}
-	newEnd := periodEnd(base, period)
+	// Anchored to the first period start (a converted trial: its end day), never previous end + period (review I3).
+	anchor := sub.firstPaid.Int64
+	if sub.trialEnd.Valid {
+		anchor = sub.trialEnd.Int64
+	}
+	if anchor == 0 {
+		anchor = base
+	}
+	newEnd := renewEnd(anchor, base, period)
 	flag := ""
 	cancelAt := sub.cancelAt
 	if cancelAt.Valid {

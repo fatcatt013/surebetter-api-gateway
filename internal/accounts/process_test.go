@@ -101,3 +101,41 @@ func TestProcess_CancelledInvoiceFailsThePendingCheckout(t *testing.T) {
 		t.Fatalf("checkout after cancelled = %+v", v)
 	}
 }
+
+// C2: a paid proforma and its tax document are one payment; a second order carrying a used token grants nothing.
+func TestProcess_ProformaAndChildApplyOnce(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "proforma@example.com")
+	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	code := "LIVE-M"
+	items := []fapi.Item{{Name: "m", Code: &code, Price: 1990, Count: 1, Type: "service"}}
+	field := []fapi.CustomField{{ID: testCheckoutField, Value: st.Token}}
+	proforma := paidInvoice{inv: fapi.Invoice{ID: 9001, Number: "P1", Type: "proforma", Paid: true, Client: 5, Total: 1990,
+		PeriodicInvoice: i64p(950), Items: items, CustomFields: field}, docID: 9002, docNo: "20260009"}
+	if out, _, err := e.s.applyPaid(proforma); err != nil || out != "applied" {
+		t.Fatalf("proforma: %q %v", out, err)
+	}
+	child := paidInvoice{inv: fapi.Invoice{ID: 9002, Number: "20260009", Type: "invoice", Paid: true, Client: 5, Total: 1990,
+		Parent: i64p(9001), PeriodicInvoice: i64p(950), Items: items, CustomFields: field}, docID: 9002, docNo: "20260009"}
+	if out, _, err := e.s.applyPaid(child); err != nil || out != "duplicate" {
+		t.Fatalf("its tax document: %q %v (must not apply again)", out, err)
+	}
+	// The child arriving without the token and without a periodic invoice must not become a renewal either.
+	bare := paidInvoice{inv: fapi.Invoice{ID: 9003, Number: "20260010", Type: "invoice", Paid: true, Total: 1990, Parent: i64p(9001)}}
+	if out, _, err := e.s.applyPaid(bare); err != nil || out != "duplicate" {
+		t.Fatalf("child by parent: %q %v", out, err)
+	}
+	// Another paid order with the same (already paid) token: recorded nowhere, nothing granted.
+	again := paidInvoice{inv: fapi.Invoice{ID: 9100, Number: "P2", Type: "invoice", Paid: true, Client: 5, Total: 1990,
+		PeriodicInvoice: i64p(951), Items: items, CustomFields: field}, docID: 9100, docNo: "P2"}
+	if out, _, err := e.s.applyPaid(again); err != nil || out != "unmatched" {
+		t.Fatalf("replayed token: %q %v", out, err)
+	}
+	var pays, subs int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM payments`).Scan(&pays)
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ?`, p.UserID).Scan(&subs)
+	if pays != 1 || subs != 1 {
+		t.Fatalf("payments %d subscriptions %d, want 1 and 1", pays, subs)
+	}
+}

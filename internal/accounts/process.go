@@ -76,6 +76,18 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 		return "", 0, err
 	}
 	defer tx.Rollback()
+	// A proforma's tax document (or the proforma a document belongs to) was applied with the first one (review C2).
+	var parent int64
+	if pi.inv.Parent != nil {
+		parent = *pi.inv.Parent
+	}
+	var twin bool
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE status NOT IN ('failed', 'pending') AND provider_invoice_id <> ?
+		AND (provider_document_id = ? OR provider_invoice_id = ?))`, pi.inv.ID, pi.inv.ID, parent).Scan(&twin); err != nil {
+		return "", 0, err
+	} else if twin {
+		return "duplicate", 0, nil
+	}
 	var payID int64
 	var status, invNo string
 	err = tx.QueryRow(`SELECT id, status, invoice_no FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &status, &invNo)
@@ -124,14 +136,16 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 func (s *Service) matchCheckout(tx *sql.Tx, pi paidInvoice) (checkoutRow, bool, error) {
 	if tok := strings.TrimSpace(pi.inv.CustomField(s.pay.cfg.CheckoutFieldID)); tok != "" {
 		co, err := checkoutByToken(tx, tok)
-		if err == nil {
+		if err == nil && (co.status == "pending" || co.status == "expired") {
 			return co, true, nil
+		} else if err == nil {
+			return co, false, nil // already paid, failed: a second payment with the same token grants nothing (review C2)
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return co, false, err
 		}
 	}
-	co, err := scanCheckout(tx.QueryRow(`SELECT `+checkoutCols+` FROM checkouts WHERE provider_invoice_id = ? AND kind = 'upgrade'`, pi.inv.ID))
+	co, err := scanCheckout(tx.QueryRow(`SELECT `+checkoutCols+` FROM checkouts WHERE provider_invoice_id = ? AND kind = 'upgrade' AND status IN ('pending', 'expired')`, pi.inv.ID))
 	if err == nil {
 		return co, true, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {

@@ -20,17 +20,43 @@ func periodMonths(period string) int {
 	return 1
 }
 
-// periodEnd is from (Unix ms) plus one period, by Prague calendar months (31 Jan + 1 month = 28 Feb, addMonths).
-func periodEnd(from int64, period string) int64 {
-	t := time.UnixMilli(from).In(prague)
-	local := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
-	end := addMonths(local, periodMonths(period))
-	return time.Date(end.Year(), end.Month(), end.Day(), end.Hour(), end.Minute(), end.Second(), 0, prague).UnixMilli()
+// endOfDay is the last millisecond of t's Prague calendar day (a period ends with the day of the charge date).
+func endOfDay(t time.Time) int64 {
+	y, m, d := t.In(prague).Date()
+	return time.Date(y, m, d, 23, 59, 59, 999_000_000, prague).UnixMilli()
 }
 
-// trialEnd is from plus days Prague calendar days, same clock time.
+// pragueDate is t's Prague calendar date as a UTC midnight (the shape addMonths works on).
+func pragueDate(ms int64) time.Time {
+	y, m, d := time.UnixMilli(ms).In(prague).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func endOfDayOf(d time.Time) int64 {
+	return time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 999_000_000, prague).UnixMilli()
+}
+
+// periodEnd is the end of the Prague day that is one period after from's day, by calendar months (31 Jan + 1 month =
+// 28 Feb, addMonths).
+func periodEnd(from int64, period string) int64 {
+	return endOfDayOf(addMonths(pragueDate(from), periodMonths(period)))
+}
+
+// renewEnd is the end of the period after prevEnd, anchored to the first period start so the day of the month does
+// not drift (31 Jan, 28 Feb, 31 Mar, not 28 Mar): the months from anchor's day to prevEnd's day are counted and one
+// period is added to that, always from the anchor.
+func renewEnd(anchor, prevEnd int64, period string) int64 {
+	a, p := pragueDate(anchor), pragueDate(prevEnd)
+	m := (p.Year()-a.Year())*12 + int(p.Month()) - int(a.Month())
+	if m < 0 {
+		m = 0
+	}
+	return endOfDayOf(addMonths(a, m+periodMonths(period)))
+}
+
+// trialEnd is the end of the Prague day days after from's day (a trial ends with its last day, not at the paid time).
 func trialEnd(from int64, days int) int64 {
-	return time.UnixMilli(from).In(prague).AddDate(0, 0, days).UnixMilli()
+	return endOfDayOf(pragueDate(from).AddDate(0, 0, days))
 }
 
 // daysBetween is the number of whole Prague calendar days from a to b (0 when b is before a).

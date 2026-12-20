@@ -177,7 +177,7 @@ func (s *Service) access(q querier, userID int64) (string, Entitlements, error) 
 	if err != nil {
 		return "", 0, err
 	}
-	if !state.Valid || !entitledState(effectiveState(state.String, periodEnd, cancelAt, s.nowMs(), graceOf(grace.String))) {
+	if !state.Valid || !entitledState(effectiveState(state.String, periodEnd, cancelAt, s.nowMs(), s.graceFor(grace.String))) {
 		return staff.String, 0, nil
 	}
 	return staff.String, parseEntitlements(keys.String), nil

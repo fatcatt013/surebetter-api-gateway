@@ -136,7 +136,7 @@ func (s *Service) ExpireDue() ([]int64, error) {
 	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'grace_days'`).Scan(&graceRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	grace := graceOf(graceRaw.String)
+	grace := s.graceFor(graceRaw.String)
 	type due struct {
 		id, userID, updatedAt int64
 		email                 string
@@ -226,7 +226,7 @@ func (s *Service) BotPauseCandidates() ([]int64, error) {
 	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'grace_days'`).Scan(&graceRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	grace := graceOf(graceRaw.String)
+	grace := s.graceFor(graceRaw.String)
 	now := s.nowMs()
 	rows, err := s.db.Query(`SELECT u.id, s.state, s.current_period_end, s.cancel_at,
 			EXISTS (SELECT 1 FROM plan_entitlements e WHERE e.plan_id = s.plan_id AND e.key = 'bots')

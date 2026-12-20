@@ -31,6 +31,17 @@ func (e *billingEnv) applyFirst(t *testing.T, token string, pi paidInvoice) stri
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(pi.inv.Items) == 0 { // a paidInv literal: carry the offer's item as FAPI's form would
+		kind := co.period
+		if co.trial {
+			kind = "trial"
+		}
+		o, err := e.s.offerFor(tx, co.planID, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pi.inv.Items = []fapi.Item{{Name: "item", Code: &o.ItemCode, Price: pi.inv.Total, Count: 1, Type: "service"}}
+	}
 	out, _, err := e.s.applyFirstPayment(tx, pi, co)
 	if err != nil {
 		t.Fatal(err)
@@ -114,14 +125,24 @@ func TestFirstPayment_OddMoney(t *testing.T) {
 	e.mapOffers(t)
 	p := e.customer(t, "odd@example.com")
 	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
-	e.applyFirst(t, st.Token, paidInv(701, 903, 80, 1500)) // the FAPI form price differs from our plan
-	var flag string
-	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 701`).Scan(&flag)
-	if flag != "amount_mismatch" {
-		t.Fatalf("flag %q, want amount_mismatch", flag)
+	// Underpaid (the FAPI form price differs from our plan): recorded, flagged, nothing granted (review C1).
+	if out := e.applyFirst(t, st.Token, paidInv(701, 903, 80, 1500)); out != "flagged" {
+		t.Fatalf("underpayment outcome %q", out)
 	}
-	if sub, _ := e.s.Subscription(p.UserID); sub == nil || sub.State != StateActive {
-		t.Fatal("a mismatched amount still grants (the customer paid)")
+	var flag, status string
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 701`).Scan(&flag)
+	e.s.db.QueryRow(`SELECT status FROM checkouts WHERE token = ?`, st.Token).Scan(&status)
+	if sub, _ := e.s.Subscription(p.UserID); flag != "amount_mismatch" || sub != nil || status != "failed" {
+		t.Fatalf("underpayment: flag %q sub %+v checkout %q", flag, sub, status)
+	}
+	// Within ±1 Kč and an overpayment grant.
+	st1, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	if out := e.applyFirst(t, st1.Token, paidInv(711, 913, 80, 1989)); out != "applied" {
+		t.Fatalf("1 Kč under: %q", out)
+	}
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 711`).Scan(&flag)
+	if flag != "" {
+		t.Fatalf("flag %q on a payment inside the tolerance", flag)
 	}
 	// A second checkout paid while the first plan is entitled (created before the first was paid).
 	st2 := CheckoutStart{Token: newCheckoutToken()}
@@ -133,6 +154,56 @@ func TestFirstPayment_OddMoney(t *testing.T) {
 	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 702`).Scan(&flag)
 	if sub, _ := e.s.Subscription(p.UserID); flag != "double_purchase" || sub.PlanName != "Live" {
 		t.Fatalf("double purchase: flag %q plan %s", flag, sub.PlanName)
+	}
+}
+
+// C1: swapping the form (pay the trial's 99 Kč for a quarterly checkout), a trial for an account that may not take
+// it, or a discount the checkout did not carry grants nothing.
+func TestFirstPayment_GrantsOnlyWhatWasBought(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "swap@example.com")
+	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "pro", Period: PeriodQuarterly, Consent: true, Billing: testBilling})
+	pi := paidInv(801, 921, 81, 99) // the trial form's price and item
+	code := "PRO-T"
+	pi.inv.Items = []fapi.Item{{Name: "trial", Code: &code, Price: 99, Count: 1, Type: "service"}}
+	if out := e.applyFirst(t, st.Token, pi); out != "flagged" {
+		t.Fatalf("form swap: %q", out)
+	}
+	var flag string
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 801`).Scan(&flag)
+	if sub, _ := e.s.Subscription(p.UserID); sub != nil || flag != "amount_mismatch" {
+		t.Fatalf("form swap granted: %+v flag %q", sub, flag)
+	}
+	// The right amount but another offer's item (monthly price paid for the quarterly checkout's amount ≤ it).
+	q := e.customer(t, "swap2@example.com")
+	st2, _ := e.s.CreateCheckout(q, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	pi2 := paidInv(802, 922, 82, 3990)
+	other := "PRO-Q"
+	pi2.inv.Items = []fapi.Item{{Name: "quarterly", Code: &other, Price: 3990, Count: 1, Type: "service"}}
+	if out := e.applyFirst(t, st2.Token, pi2); out != "flagged" {
+		t.Fatalf("item swap: %q", out)
+	}
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 802`).Scan(&flag)
+	if sub, _ := e.s.Subscription(q.UserID); sub != nil || flag != "offer_mismatch" {
+		t.Fatalf("item swap granted: %+v flag %q", sub, flag)
+	}
+	// A trial checkout whose account is no longer eligible (email off at payment time).
+	r := e.customer(t, "late-off@example.com")
+	st3, _ := e.s.CreateCheckout(r, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Trial: true, Consent: true, Billing: testBilling})
+	e.s.SetMailer(OffMailer{})
+	if out := e.applyFirst(t, st3.Token, paidInv(803, 923, 83, 99)); out != "flagged" {
+		t.Fatalf("trial while not eligible: %q", out)
+	}
+	e.s.SetMailer(&fakeMailer{})
+	// A discount line on a checkout without a coupon.
+	u := e.customer(t, "disc@example.com")
+	st4, _ := e.s.CreateCheckout(u, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	pi4 := paidInv(804, 924, 84, 1990)
+	lc := "LIVE-M"
+	pi4.inv.Items = []fapi.Item{{Name: "m", Code: &lc, Price: 2490, Count: 1, Type: "service"}, {Name: "code", Price: -500, Count: 1, Type: "discount"}}
+	if out := e.applyFirst(t, st4.Token, pi4); out != "flagged" {
+		t.Fatalf("foreign discount: %q", out)
 	}
 }
 
@@ -279,5 +350,29 @@ func TestRenewal_OddMoney(t *testing.T) {
 	}
 	if sub3, _ := e.s.Subscription(p.UserID); sub3 != nil {
 		t.Fatal("a payment for an ended subscription must not grant")
+	}
+}
+
+// I3: with payments on a past-due subscription stays entitled for at least 7 days (FAPI retries daily up to 5 times),
+// whatever the grace_days setting says; a trial ends with the end of its last Prague day.
+func TestPaidGraceIsAtLeastSevenDays(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.s.db.Exec(`UPDATE settings SET value = '1' WHERE key = 'grace_days'`)
+	p := e.customer(t, "grace@example.com")
+	sub := e.subscribed(t, p, "live", 960, 1601, false)
+	e.s.db.Exec(`UPDATE subscriptions SET state = 'past_due' WHERE id = ?`, sub.ID)
+	e.clk.advance(time.Duration(*sub.CurrentPeriodEnd-e.s.nowMs())*time.Millisecond + 6*24*time.Hour)
+	if got, _ := e.s.Subscription(p.UserID); got.State != StatePastDue || !got.Entitlements.Has(EntArbsLive) {
+		t.Fatalf("6 days past due: %+v, want past due and still entitled", got)
+	}
+	e.clk.advance(2 * 24 * time.Hour)
+	if got, _ := e.s.Subscription(p.UserID); got.State != StateExpired {
+		t.Fatalf("8 days past due: %+v, want expired", got)
+	}
+	q := e.customer(t, "trialday@example.com")
+	ts := e.subscribed(t, q, "pro", 961, 1602, true)
+	if end := time.UnixMilli(*ts.TrialEnd).In(prague); end.Hour() != 23 || end.Minute() != 59 {
+		t.Fatalf("trial ends %v, want the end of its last Prague day", end)
 	}
 }

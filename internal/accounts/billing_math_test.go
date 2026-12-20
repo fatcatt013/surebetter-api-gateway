@@ -9,16 +9,36 @@ func pragueMs(y int, m time.Month, d, h int) int64 {
 	return time.Date(y, m, d, h, 0, 0, 0, prague).UnixMilli()
 }
 
+func eodMs(y int, m time.Month, d int) int64 {
+	return time.Date(y, m, d, 23, 59, 59, 999_000_000, prague).UnixMilli()
+}
+
 func TestPeriodEnd(t *testing.T) {
 	from := pragueMs(2026, time.January, 31, 10)
-	if got := periodEnd(from, PeriodMonthly); got != pragueMs(2026, time.February, 28, 10) {
+	if got := periodEnd(from, PeriodMonthly); got != eodMs(2026, time.February, 28) {
 		t.Fatalf("monthly from 31 Jan = %v", time.UnixMilli(got).In(prague))
 	}
-	if got := periodEnd(pragueMs(2026, time.November, 18, 9), PeriodQuarterly); got != pragueMs(2027, time.February, 18, 9) {
+	if got := periodEnd(pragueMs(2026, time.November, 18, 9), PeriodQuarterly); got != eodMs(2027, time.February, 18) {
 		t.Fatalf("quarterly = %v", time.UnixMilli(got).In(prague))
 	}
-	if got := trialEnd(pragueMs(2026, time.December, 18, 12), 8); got != pragueMs(2026, time.December, 26, 12) {
+	if got := trialEnd(pragueMs(2026, time.December, 18, 12), 8); got != eodMs(2026, time.December, 26) {
 		t.Fatalf("8-day trial = %v", time.UnixMilli(got).In(prague))
+	}
+}
+
+// Renewals are anchored to the first period start: no drift through a short month (review I3).
+func TestRenewEnd_NoDrift(t *testing.T) {
+	anchor := pragueMs(2026, time.January, 31, 14)
+	end := periodEnd(anchor, PeriodMonthly) // 28 Feb
+	want := []int64{eodMs(2026, time.March, 31), eodMs(2026, time.April, 30), eodMs(2026, time.May, 31)}
+	for i, w := range want {
+		end = renewEnd(anchor, end, PeriodMonthly)
+		if end != w {
+			t.Fatalf("renewal %d ends %v, want %v", i+1, time.UnixMilli(end).In(prague), time.UnixMilli(w).In(prague))
+		}
+	}
+	if got := renewEnd(anchor, eodMs(2026, time.April, 30), PeriodQuarterly); got != eodMs(2026, time.July, 31) {
+		t.Fatalf("monthly to quarterly = %v", time.UnixMilli(got).In(prague))
 	}
 }
 

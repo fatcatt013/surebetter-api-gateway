@@ -41,8 +41,21 @@ func (s *Service) grace(q querier) (time.Duration, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	return graceOf(v.String), nil
+	return s.graceFor(v.String), nil
 }
+
+// graceFor is graceOf(raw), at least minPaidGrace while payments are on: FAPI retries a failed charge daily up to 5
+// times, and the customer stays entitled while it still tries (review I3).
+func (s *Service) graceFor(raw string) time.Duration {
+	g := graceOf(raw)
+	if s.pay != nil && g < minPaidGrace {
+		g = minPaidGrace
+	}
+	return g
+}
+
+// minPaidGrace is the shortest past-due grace while payments are on.
+const minPaidGrace = 7 * 24 * time.Hour
 
 // Subscription is userID's current subscription, nil when there is none.
 func (s *Service) Subscription(userID int64) (*SubscriptionView, error) {
@@ -62,7 +75,7 @@ func (s *Service) Subscription(userID int64) (*SubscriptionView, error) {
 	if err != nil {
 		return nil, err
 	}
-	v.State = effectiveState(stored, end, cancelAt, s.nowMs(), graceOf(grace.String))
+	v.State = effectiveState(stored, end, cancelAt, s.nowMs(), s.graceFor(grace.String))
 	if entitledState(v.State) {
 		v.Entitlements = parseEntitlements(keys.String)
 	}

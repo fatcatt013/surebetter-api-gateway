@@ -831,7 +831,7 @@ var migrations = []string{
 		retries              INTEGER NOT NULL DEFAULT 0,
 		last_failed_at       INTEGER,
 		refunded             INTEGER NOT NULL DEFAULT 0,
-		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched')),
+		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched')),
 		created_at           INTEGER NOT NULL,
 		paid_at              INTEGER,
 		updated_at           INTEGER NOT NULL
