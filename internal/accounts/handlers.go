@@ -111,6 +111,8 @@ func (s *Service) Handler() http.Handler {
 	staff(PermTeam, "DELETE /api/admin/team/{id}", s.handleRemoveTeamMember)
 	staff(PermTeam, "GET /api/admin/settings", s.handleGetSettings)
 	staff(PermTeam, "PUT /api/admin/settings", s.handlePutSettings)
+	staff(PermTeam, "PUT /api/admin/settings/billing", s.handleUpdateBillingSettings)
+	staff(PermTeam, "POST /api/admin/payments/test-webhook", s.handleTestWebhook)
 	staff(PermTeam, "POST /api/admin/terms-versions", s.handlePublishTerms)
 	staff(PermTeam, "GET /api/admin/email", s.handleEmailStatus)
 	staff(PermTeam, "POST /api/admin/email/test", s.handleEmailTest)

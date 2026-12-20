@@ -51,7 +51,8 @@ func (s *Service) handleFAPIHook(w http.ResponseWriter, r *http.Request) {
 		event := r.URL.Query().Get("event")
 		ext = event + ":" + strconv.FormatInt(id, 10)
 		outcome, err = s.processFormAction(event, id)
-	// Task 24 adds case "test".
+	case "test": // Settings › Send test webhook (SendTestWebhook): proves the route and the token, changes nothing
+		ext, outcome = "test", "test"
 	default:
 		http.NotFound(w, r)
 		return

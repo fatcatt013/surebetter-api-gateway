@@ -11,10 +11,11 @@ import (
 
 // AdminSettings is the admin Settings screen (payment provider settings come in Phase 4).
 type AdminSettings struct {
-	SignupMode    string         `json:"signup_mode"` // open, invite_only (open since 2026-12-20; the default stays invite_only)
-	GraceDays     int            `json:"grace_days"`  // past due → expired after this many days
-	Require2FA    []string       `json:"require_2fa"` // staff roles that must use 2FA (Phase 5)
-	TermsVersions []TermsVersion `json:"terms_versions"`
+	SignupMode    string           `json:"signup_mode"` // open, invite_only (open since 2026-12-20; the default stays invite_only)
+	GraceDays     int              `json:"grace_days"`  // past due → expired after this many days
+	Require2FA    []string         `json:"require_2fa"` // staff roles that must use 2FA (Phase 5)
+	TermsVersions []TermsVersion   `json:"terms_versions"`
+	Billing       *BillingSettings `json:"billing"` // the payment card (Settings() fills it; nil on the transaction read)
 }
 
 // TermsVersion is one published version of the terms, privacy notice or withdrawal form.
@@ -35,7 +36,14 @@ type SettingsInput struct {
 }
 
 // Settings reads the settings (defaults for missing rows) and the terms versions, newest first.
-func (s *Service) Settings() (AdminSettings, error) { return s.readSettings(s.db) }
+func (s *Service) Settings() (AdminSettings, error) {
+	out, err := s.readSettings(s.db)
+	if err != nil {
+		return out, err
+	}
+	out.Billing, err = s.billingSettings(s.db)
+	return out, err
+}
 
 // settingsQuerier is what readSettings needs: a connection or a transaction.
 type settingsQuerier interface {

@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"sync"
@@ -42,6 +43,7 @@ type PublicPlans struct {
 	FormURL      string       `json:"form_url,omitempty"` // FAPI's form host while payments are not off: the app loads the form script only from here
 	Plans        []PublicPlan `json:"plans"`
 	Legal        PublicLegal  `json:"legal"`
+	Issuer       Issuer       `json:"issuer"` // the company on documents and in the legal texts (Settings › Issuer)
 }
 
 // publicPlansTTL is how long GET /api/public/plans is served from memory (an unauthenticated route: the cache keeps a
@@ -91,11 +93,14 @@ func (s *Service) PublicPlans() (PublicPlans, error) {
 
 // readPublicPlans lists the plans a guest may choose: public, not archived, with a monthly price, in their order.
 func (s *Service) readPublicPlans() (PublicPlans, error) {
-	set, err := s.Settings()
+	set, err := s.readSettings(s.db)
 	if err != nil {
 		return PublicPlans{}, err
 	}
 	out := PublicPlans{SignupMode: set.SignupMode, EmailEnabled: s.EmailEnabled(), Plans: []PublicPlan{}, Legal: legalOf(set)}
+	if err := settingJSON(s.db, "issuer", &out.Issuer); err != nil {
+		return out, fmt.Errorf("setting issuer: %w", err)
+	}
 	if out.Payments, err = s.paymentsMode(s.db); err != nil {
 		return out, err
 	}
