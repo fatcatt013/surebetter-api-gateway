@@ -94,17 +94,21 @@ func everyCoupon(q querier, sub subRow) (bool, error) {
 	return d == "every", nil
 }
 
-// changeTiming is how a change scheduled now reaches FAPI (Decision 14, review 2 C1). FAPI issues the next invoice 7
-// days before the period ends: once it is issued, a template edit no longer changes it.
+// changeTiming is how a change made now reaches FAPI (Decision 14, review 2 C1, review 3 N3/N4). FAPI issues the next
+// invoice 7 days before the period ends: once it is issued, a template edit no longer changes it.
 type changeTiming struct {
-	editOpen bool // an unpaid next invoice is issued and its charge is at least 2 Prague days away: edit it too
-	deferred bool // an unpaid next invoice is issued and cannot be edited safely: the change waits one renewal more
+	issued   bool    // an unpaid next invoice is issued
+	editOpen bool    // issued and its charge is at least 2 Prague days away: a scheduled change edits it too
+	deferred bool    // issued and closer than that: a scheduled change waits one renewal more
+	editable bool    // issued and charged on a known day after today: an edit queued now still counts (H73)
+	openIDs  []int64 // the issued invoices
 }
 
-// openEditable: every issued invoice is charged on a known day at least 2 Prague days after now (an edit made before
-// about 08:00 on the charge day counts, H73; the margin covers the task queue's backoff).
-func openEditable(open []fapi.Invoice, now int64) bool {
-	limit := pragueDate(now).AddDate(0, 0, 2).Format("2006-01-02")
+// openEditable: every issued invoice is charged on a known day at least days Prague days after now (an edit made
+// before about 08:00 on the charge day counts, H73; the 2-day margin of a scheduled change covers the task queue's
+// backoff).
+func openEditable(open []fapi.Invoice, now int64, days int) bool {
+	limit := pragueDate(now).AddDate(0, 0, days).Format("2006-01-02")
 	for _, inv := range open {
 		if inv.AutomaticChargeDate == nil || len(*inv.AutomaticChargeDate) < 10 || (*inv.AutomaticChargeDate)[:10] < limit {
 			return false
@@ -127,11 +131,17 @@ func (s *Service) timingOf(sub subRow) (changeTiming, error) {
 	if err != nil {
 		return t, providerErr("open invoice", err)
 	}
-	switch {
-	case len(open) == 0:
-	case openEditable(open, s.nowMs()):
+	if len(open) == 0 {
+		return t, nil
+	}
+	t.issued = true
+	for _, inv := range open {
+		t.openIDs = append(t.openIDs, inv.ID)
+	}
+	t.editable = openEditable(open, s.nowMs(), 1)
+	if openEditable(open, s.nowMs(), 2) {
 		t.editOpen = true
-	default:
+	} else {
 		t.deferred = true
 	}
 	return t, nil
@@ -229,6 +239,9 @@ func (s *Service) changeQuote(q querier, p Principal, in ChangeInput, tm changeT
 		out.Kind, out.When = "downgrade", "renewal"
 		return scheduled()
 	}
+	if tm.issued && !tm.editable { // review 3, N3: the renewal invoice charges the old price whatever we do now
+		return out, ErrRenewalPending
+	}
 	out.ThenFrom, out.EffectiveAt = end, s.nowMs()
 	out.DaysLeft, out.DaysTotal = daysBetween(s.nowMs(), end), daysBetween(periodStartOf(sub), end)
 	pr := proration(sub.price, newPrice, out.DaysLeft, out.DaysTotal)
@@ -248,10 +261,11 @@ func (s *Service) ChangeQuote(p Principal, in ChangeInput) (ChangeQuote, error) 
 	return s.changeQuote(s.db, p, in, tm)
 }
 
-// quoteTiming asks FAPI about the next invoice when the change would be scheduled (never for an upgrade now).
+// quoteTiming asks FAPI about the next invoice: a scheduled change may be deferred, and an upgrade now is refused while
+// the issued renewal invoice can no longer be edited (review 3, N3).
 func (s *Service) quoteTiming(p Principal, in ChangeInput) (changeTiming, error) {
 	pre, err := s.changeQuote(s.db, p, in, changeTiming{})
-	if err != nil || pre.When == "now" {
+	if err != nil {
 		return changeTiming{}, err
 	}
 	return s.timingOf(pre.sub)

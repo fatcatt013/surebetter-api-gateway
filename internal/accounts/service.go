@@ -114,6 +114,9 @@ var (
 	ErrAlreadyRefunded    = errors.New("already_refunded") // this payment already has its withdrawal or cancel refund
 	// ErrWithdrawAfterUpgrade: the period was upgraded (paid twice); staff refund instead (review 2, I7)
 	ErrWithdrawAfterUpgrade = errors.New("withdraw_after_upgrade")
+	// ErrRenewalPending: the issued renewal invoice can no longer be edited (its charge day) and the change would make
+	// it charge something else than what is granted; try again after the renewal (review 3, N3, N4)
+	ErrRenewalPending = errors.New("renewal_pending")
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.

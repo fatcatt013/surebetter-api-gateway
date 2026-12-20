@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -185,5 +186,66 @@ func TestReview3N5_UnmatchedPeriodicIsStopped(t *testing.T) {
 	}
 	if !mine || !theirs {
 		t.Fatalf("recurring on the account %v, stranger %v: rows %+v", mine, theirs, rows)
+	}
+}
+
+// N3 (the reviewer's V2): an upgrade on the renewal invoice's charge day: the issued invoice can no longer be edited,
+// so "now" is refused (quote and change) with renewal_pending instead of granting the higher plan at the old price.
+func TestReview3N3_UpgradeOnChargeDayIsRefused(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "n3@example.com") // live 1 990
+	end := *sv.CurrentPeriodEnd
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 6*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeQuote(p, ChangeInput{Plan: "pro", Period: PeriodMonthly}); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("quote: %v, want renewal_pending", err)
+	}
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly}); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("change: %v, want renewal_pending", err)
+	}
+	rec := httptest.NewRecorder()
+	writeServiceError(rec, ErrRenewalPending)
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), `"renewal_pending"`) {
+		t.Fatalf("HTTP %d %s", rec.Code, rec.Body.String())
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(6 * time.Hour)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if inv != open || got.planID != e.planID(t, "live") || got.price != 1990 || e.payFlag(t, inv) != "" {
+		t.Fatalf("renewal: plan %d price %d flag %q: 1 990 Kč renews Live", got.planID, got.price, e.payFlag(t, inv))
+	}
+	// after the renewal the next invoice is not issued yet: the upgrade is offered again
+	if q, err := e.s.ChangeQuote(p, ChangeInput{Plan: "pro", Period: PeriodMonthly}); err != nil || q.When != "now" {
+		t.Fatalf("quote after the renewal: %+v %v", q, err)
+	}
+}
+
+// N3: an upgrade while the issued renewal invoice can still be edited: paid, it edits that invoice to the new price, so
+// the renewal charges and grants the new plan.
+func TestReview3N3_UpgradeEditsTheIssuedInvoice(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "n3edit@example.com")
+	end := *sv.CurrentPeriodEnd
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	res, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly})
+	if err != nil || res.Checkout == nil {
+		t.Fatalf("change: %+v %v", res, err)
+	}
+	if _, err := e.fake.PayPath(res.Checkout.PayURL[strings.LastIndex(res.Checkout.PayURL, "/")+1:]); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if total, _ := e.fake.InvoiceTotal(open); total != 3990 {
+		t.Fatalf("issued invoice charges %d, want Pro's 3 990", total)
+	}
+	e.clk.advance(5 * 24 * time.Hour)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "pro") || got.price != 3990 || e.payFlag(t, inv) != "" {
+		t.Fatalf("renewal: plan %d price %d flag %q", got.planID, got.price, e.payFlag(t, inv))
 	}
 }
