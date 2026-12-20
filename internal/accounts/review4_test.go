@@ -304,3 +304,27 @@ func TestReview4I3b_FlaggedUpgradeStopsAPeriodic(t *testing.T) {
 func fakeOrder(email, token string) fake.OrderInput {
 	return fake.OrderInput{Email: email, Name: "X Y", CustomFields: map[int64]string{testCheckoutField: token}}
 }
+
+// M1 (the reviewer's probe C): the row wants the current plan (Live monthly 1 990), but the invoice carries Pro
+// quarterly's item code at the same price (recorded edit): the amount alone does not prove the current plan; the
+// renewal grants what the code says was charged.
+func TestReview4M1_EqualPriceCodeDecides(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "r4m1@example.com")
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs())*time.Millisecond - 24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, "")
+	ctx, cancel := fapiCtx()
+	inv, _ := e.s.pay.fapi.Invoice(ctx, open)
+	e.s.pay.fapi.UpdateItem(ctx, inv.Items[0].ID, "Pro · quarterly", 1990, "PRO-Q")
+	cancel()
+	e.s.db.Exec(`UPDATE subscriptions SET open_inv_plan_id = ?, open_inv_period = 'quarterly', open_inv_price = 1990, open_inv_id = ? WHERE id = ?`,
+		e.planID(t, "pro"), open, sv.ID)
+	e.clk.advance(24 * time.Hour)
+	e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "pro") || got.period != PeriodQuarterly || got.price != 1990 || e.payFlag(t, open) != "change_not_charged" {
+		t.Fatalf("renewal: plan %d %s price %d flag %q: PRO-Q was charged", got.planID, got.period, got.price, e.payFlag(t, open))
+	}
+}

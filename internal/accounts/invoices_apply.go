@@ -123,10 +123,12 @@ func absDiff(a, b int64) int64 {
 	return b - a
 }
 
-// invoiceCharges: paid renewal pi charged plan planID · period at price (review 2, C1): the amount within ±1 Kč, and,
-// when that cannot tell it from the current price (cur, ±2 Kč), the plan line named as the template edit names it; a
-// line that carries an item code must carry that offer's code (renewal invoices usually carry none).
-func (s *Service) invoiceCharges(tx *sql.Tx, pi paidInvoice, planID int64, period string, price, cur int64) (bool, error) {
+// invoiceCharges: paid renewal pi charged plan planID · period at price (review 2, C1): the amount within ±1 Kč, and
+// then, when a line carries an item code, that offer's code (codes are unique across plans and periods: the code
+// decides, review 4 M1); without codes (renewal invoices usually carry none), when the amount cannot tell it from the
+// current price (cur, ±2 Kč), the plan line named as the template edit names it. sameAsCur: price is the current
+// plan's own (the row wants the current plan), which the amount proves when no line carries a code.
+func (s *Service) invoiceCharges(tx *sql.Tx, pi paidInvoice, planID int64, period string, price, cur int64, sameAsCur bool) (bool, error) {
 	if absDiff(pi.amount(), price) > 1 {
 		return false, nil
 	}
@@ -141,11 +143,9 @@ func (s *Service) invoiceCharges(tx *sql.Tx, pi paidInvoice, planID int64, perio
 		} else if err != nil {
 			return false, err
 		}
-		if !pi.inv.HasItemCode(o.ItemCode) {
-			return false, nil
-		}
+		return pi.inv.HasItemCode(o.ItemCode), nil
 	}
-	if absDiff(price, cur) > 2 {
+	if sameAsCur || absDiff(price, cur) > 2 {
 		return true, nil
 	}
 	name, err := planName(tx, planID)
@@ -514,7 +514,7 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	base := renewalBase(sub)
 	// What the renewal grants is what this invoice charged (review 2 C1, review 3 N4):
 	//  1. what our row wants for this renewal (the pending change due now, else the current plan), when the invoice
-	//     proves it (invoiceCharges; the current plan by the amount alone);
+	//     proves it (invoiceCharges: an item code decides; without codes the current plan by the amount alone);
 	//  2. else what update_open_invoice last wrote to this invoice, or what it charged when issued before our last
 	//     change (open_inv_*), when the invoice proves that;
 	//  3. else the offer the invoice's plan line names by its item code (review 4, I1), at the amount charged;
@@ -526,19 +526,15 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	want := renewalWant(sub)
 	hasPending := sub.pendingPlan.Valid || sub.pendingPeriod.Valid
 	got, proven := cur, false
-	if want == cur {
-		proven = absDiff(pi.amount(), cur.price) <= 1
-	} else {
-		var err error
-		if proven, err = s.invoiceCharges(tx, pi, want.planID, want.period, want.price, cur.price); err != nil {
-			return "", 0, err
-		}
+	// the current plan by the amount alone only when no line carries an item code (review 4, M1)
+	if proven, err = s.invoiceCharges(tx, pi, want.planID, want.period, want.price, cur.price, want == cur); err != nil {
+		return "", 0, err
 	}
 	if proven {
 		got = want
 	} else if sub.openPrice.Valid && sub.openPlan.Valid && sub.openPeriod.Valid && sub.openID.Valid && sub.openID.Int64 == pi.inv.ID {
 		rec := charge{sub.openPlan.Int64, sub.openPeriod.String, sub.openPrice.Int64}
-		ok, err := s.invoiceCharges(tx, pi, rec.planID, rec.period, rec.price, want.price)
+		ok, err := s.invoiceCharges(tx, pi, rec.planID, rec.period, rec.price, want.price, false)
 		if err != nil {
 			return "", 0, err
 		}
