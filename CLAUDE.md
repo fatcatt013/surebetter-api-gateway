@@ -20,6 +20,10 @@ Key types in that file:
 - `WSMessage` / `PatchOp` — WebSocket protocol types (RFC 6902 JSON Patch)
 - `botHub` (`bot.go`) — per user, the bot agents online (one socket per bot code: last status, windows, idle-since per window), the waiting and running orders (`botOrder`, `bot_sched.go`; reservations are derived from the running orders) and the cached settings, in memory; the agent registry, logs, settings and order history are in the accounts DB, screenshots in `bot-screenshots/` next to it
 
+### Payments (Phase 4a, `PAYMENTS_PROVIDER=off` in production)
+
+`internal/fapi` is the FAPI client (`fapi/fake` + `cmd/fakefapi` the dev fake, `PAYMENTS_PROVIDER=fake`); `cmd/gateway/payments_config.go` turns env into `accounts.PaymentsConfig` (a half-configured provider stays off). In `internal/accounts`: `billing.go` (provider switch, `paymentsMode`, `requirePayments`), `billing_math.go` (proration, withdrawal refund, coupon discount, period ends, `renewEnd`), `trial.go` (`trialEligible`: the one trial rule), `offers.go`, `coupons.go`, `checkout.go`, `process.go` (`processInvoice`: fetch back, tax document, matching) with `invoices_apply.go` (`checkPurchase`: grants only what was bought), `failures.go`, `hooks_fapi.go` (receivers, `provider_events`, webhook health), `reconcile.go`, `provider_tasks.go` (`RunBilling`), `subscription_change.go`, `cancel.go`, `withdrawal.go`, `refunds.go` (row first, FAPI never inside a transaction, one in flight, unknown outcome resolved by `refunded_amount`), `billing_view.go` (Plan & billing, invoices, PDFs, billing details), `payments_admin.go` (admin list, tiles, payment links, customer money), `metrics.go` + `overview_money.go` (MRR, churn, the chart, the money rows of Needs attention), `billing_settings.go` (Settings payment card, issuer, Disconnect, test webhook), `billing_mails.go` (reminders). Every effective state (plan tallies, MRR, tiles, Needs attention) uses `graceFor`, never the raw `grace_days`. Docs: `surebetter-common/docs/api-reference.md` (Accounts), `docs/configuration.md` (`PAYMENTS_PROVIDER`, `FAPI_*`), plans `docs/superpowers/plans/2026-12-20-phase4-gateway-4a.md`.
+
 ## Running & Building
 
 All Docker operations are run from `../surebetter-common/`:
@@ -75,6 +79,7 @@ Plan gating (accounts entitlements; every `Principal` carries `StaffRole` and `E
 
 Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before broadcasting.
 
+
 ## Environment Variables
 
 | Variable | Default | Notes |
@@ -93,6 +98,7 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
 | `EVICTION_INTERVAL_S` | `3` | Eviction sweep cadence in seconds (shared by both hubs) |
 | `VALUE_EVICTION_TTL_S` | `120` | Seconds before an unseen **prematch** value bet is evicted |
 | `VALUE_LIVE_EVICTION_TTL_S` | `15` | Seconds before an unseen **live** value bet (`is_live`, fallback `event_id` sport `-live`) is evicted |
+| `PAYMENTS_PROVIDER` | `off` | `off` \| `fake` \| `fapi`; production stays `off` until CP-4 passes in FAPI test mode (see `docs/configuration.md` for `FAPI_API_URL`, `FAPI_PUBLIC_URL`, `FAPI_FORM_URL`, `FAPI_USERNAME`, `FAPI_API_KEY`, `FAPI_WEBHOOK_SECRET`, `FAPI_CHECKOUT_FIELD_ID`, `FAPI_TEST_MODE`, `FAPI_RETRY_BY_DATE`) |
 | `TELEGRAM_POLL` | `""` | `1`: Telegram bot alerts on (the `getUpdates` linker and the sends to private chats; needs `TELEGRAM_TOKEN`). One reader per token: only the VPS sets it. Off: `GET /api/me/telegram` says `available: false` |
 | `APP_PUBLIC_URL` | `""` | The app's address (`https://host`) for the links in Telegram alerts; unset → the alerts go out without a link |
 | `BOT_LOGINS_KEY` | `""` | 32 random bytes, standard base64 (`openssl rand -base64 32`): the key of the bot logins (AES-256-GCM). Missing or not 32 bytes → the logins are off (one error line, every login route 503). Never logged; keep `.env` backed up apart from the DB |
@@ -107,6 +113,7 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
 - One `writePump` goroutine per connected client (per-client send channel buffer: 64).
 - Two `sync.RWMutex` on `Hub`: one for the client map (`mu`), one for the odds state (`stateMu`). Keep locks short.
 - Plan changes: `acc.RunSubscriptionSweep` (one goroutine, started once at boot, where it first runs `RepairMissingSubscriptions`: invite-registered accounts with no subscription row get their latest used invite's plan and free time counted from sign-up (a Phase 1 invite: Free · Pro without end; one already over is expired by the sweep that follows), then `AccessChanged` for each, system audit `subscription.repaired`; then every 30 s, after the `connRegistry` hooks `access` / `botsLost` are wired) runs `ExpireDue` (one transaction per row, survives a bad row, `updated_at` guard against a row changed meanwhile, writes the `subscription_events` and system `audit_log` rows) and then re-asserts the bot pause for users with a non-revoked bot code whose plan has no `bots`. `connRegistry.AccessChanged(userID)` is always called outside every lock (no `r.mu`, `b.mu` or `h.mu` held): it reads the entitlements, calls `botsLost` (`planPause`) first, then closes the sockets; a failed read is retried after 5 s, 30 s and 2 min; a socket that opens while a plan change runs is rechecked after it is tracked. `planPause` lock order: `HasBotCode` and `loadSettings` (database) before `b.mu`, then `release` as for every botHub change; it pauses once (an already paused user is left alone, so repeats change nothing) and sends the agents nothing. Marshalling of per-class patch payloads happens outside `h.mu`.
+- Billing: `acc.RunBilling` (one goroutine, started once at boot, only does anything while payments are on) runs the due `provider_tasks` every 10 s (suspend, activate, cancel an invoice, edit a template, credit note; backoff 30 s, 2 min, 10 min, 1 h, 6 h, 24 h, then `failed` → Needs attention `provider_task_failed`) and `ReconcileOnce` every `reconcileEvery` (expires pending checkouts, processes paid FAPI invoices a lost webhook missed, fills missing tax documents, notices FAPI-side stops). **FAPI calls never run inside a transaction** (one SQLite connection): a state change commits together with its task row. The sweep also writes the daily MRR snapshot (at most hourly) and sends the trial-ends / plan-ends reminders (`SendReminders`).
 - Email: `acc.RunMailer` (one goroutine, started once at boot) puts back mails a crash left `sending`, then sends due
   `email_log` rows every 5 s and whenever `wakeMailer` (a non-blocking send on a 1-slot channel) is called after a
   commit; hourly it prunes (`email_log` 180 days, codes and reset links 30 days). Each mail is claimed (`sending`) in its
