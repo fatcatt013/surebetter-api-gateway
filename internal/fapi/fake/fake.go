@@ -39,6 +39,7 @@ type Config struct {
 	Username, APIKey string
 	Forms            []Form
 	CheckoutFieldID  int64
+	RenewalPaths     bool   // renewal invoices get a public path (FAPI question 6)
 	PaidURL          string // global webhook "paid"
 	CancelledURL     string // global webhook "cancelled"
 	AlertURL         string // alert webhook (JSON)
@@ -570,3 +571,6 @@ func (s *Server) send(channel, target string, body url.Values) {
 
 // SetHooksOff stops (true) or resumes webhook deliveries; Notify still sees them.
 func (s *Server) SetHooksOff(off bool) { s.mu.Lock(); s.hooksOff = off; s.mu.Unlock() }
+
+// SetRenewalPaths turns the public path of renewal invoices on or off (FAPI question 6).
+func (s *Server) SetRenewalPaths(on bool) { s.mu.Lock(); s.cfg.RenewalPaths = on; s.mu.Unlock() }

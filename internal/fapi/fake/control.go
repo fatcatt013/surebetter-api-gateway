@@ -101,6 +101,9 @@ func (s *Server) issueNext(id int64) (*invoice, error) {
 	}
 	inv := s.newInvoice(s.invoices[p.Invoice].Client, items, false)
 	inv.PeriodicInvoice = i64p(id)
+	if s.cfg.RenewalPaths {
+		inv.Path = strp(token())
+	}
 	return inv, nil
 }
 

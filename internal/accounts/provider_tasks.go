@@ -179,12 +179,17 @@ func templateItem(ctx context.Context, f billingProvider, pid int64, discount bo
 	return fapi.Item{}, errNoItem
 }
 
-// RunBilling runs due provider tasks every `every` until ctx ends (the reconcile joins it in Task 15).
+// RunBilling runs due provider tasks every `every` and the reconcile every reconcileEvery, until ctx ends.
 func (s *Service) RunBilling(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	var last time.Time
 	for {
 		s.RunTasksOnce()
+		if now := s.now(); now.Sub(last) >= reconcileEvery {
+			last = now
+			s.ReconcileOnce()
+		}
 		select {
 		case <-ctx.Done():
 			return

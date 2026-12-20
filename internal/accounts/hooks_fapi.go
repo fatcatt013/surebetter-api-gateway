@@ -3,6 +3,7 @@ package accounts
 import (
 	"crypto/subtle"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -33,7 +34,15 @@ func (s *Service) handleFAPIHook(w http.ResponseWriter, r *http.Request) {
 		}
 		ext = strconv.FormatInt(id, 10)
 		outcome, err = s.processInvoice(id)
-	// Task 15 adds case "alert"; Task 17 adds case "form"; Task 24 adds case "test".
+	case "alert":
+		var a fapiAlert
+		if err := json.NewDecoder(r.Body).Decode(&a); err != nil || a.ID <= 0 {
+			writeErr(w, http.StatusBadRequest, "bad_alert")
+			return
+		}
+		ext = strconv.FormatInt(a.ID, 10)
+		outcome, err = s.processAlert(a)
+	// Task 17 adds case "form"; Task 24 adds case "test".
 	default:
 		http.NotFound(w, r)
 		return
