@@ -346,9 +346,21 @@ func (c *Client) SetPeriodicPeriod(ctx context.Context, id int64, period string)
 	return c.api(ctx, http.MethodPut, "/periodic-invoices/"+strconv.FormatInt(id, 10), map[string]any{"period": period}, nil)
 }
 
-// UpdateItem sets an invoice line's name and price (PUT /items/{id}).
-func (c *Client) UpdateItem(ctx context.Context, id int64, name string, price int64) error {
-	return c.api(ctx, http.MethodPut, "/items/"+strconv.FormatInt(id, 10), map[string]any{"name": name, "price": price}, nil)
+// UpdateItem sets an invoice line's name and price, and its code when code is not "" (PUT /items/{id}).
+func (c *Client) UpdateItem(ctx context.Context, id int64, name string, price int64, code string) error {
+	body := map[string]any{"name": name, "price": price}
+	if code != "" {
+		body["code"] = code
+	}
+	return c.api(ctx, http.MethodPut, "/items/"+strconv.FormatInt(id, 10), body, nil)
+}
+
+// CreateNextInvoice issues periodic invoice id's next invoice now (POST /periodic-invoices/create-next-invoice/{id});
+// FAPI moves its charge date by the same number of days.
+func (c *Client) CreateNextInvoice(ctx context.Context, id int64) (Invoice, error) {
+	var inv Invoice
+	err := c.api(ctx, http.MethodPost, "/periodic-invoices/create-next-invoice/"+strconv.FormatInt(id, 10), map[string]any{}, &inv)
+	return inv, err
 }
 
 // DeleteItem removes an invoice line (DELETE /items/{id}).

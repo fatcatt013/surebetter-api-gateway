@@ -139,7 +139,7 @@ func (s *Service) MyBilling(p Principal) (BillingView, error) {
 	var pp sql.NullInt64
 	var pper sql.NullString
 	var pprice, end sql.NullInt64
-	err = s.db.QueryRow(`SELECT pending_plan_id, pending_period, pending_price, current_period_end FROM subscriptions
+	err = s.db.QueryRow(`SELECT pending_plan_id, pending_period, pending_price, COALESCE(pending_from, current_period_end) FROM subscriptions
 		WHERE user_id = ? AND ended_at IS NULL`, p.UserID).Scan(&pp, &pper, &pprice, &end)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err

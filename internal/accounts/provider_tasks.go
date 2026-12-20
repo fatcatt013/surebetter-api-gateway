@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +18,9 @@ var taskBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.M
 
 // queueTask adds a FAPI write to run after the caller's transaction commits (q is that transaction). subID 0 = none.
 // Kinds and args: suspend / activate {periodic}; cancel_invoice {invoice, reason}; cancel_open_invoice {periodic,
-// reason}; update_template {periodic, name, price}; set_period {periodic, period}; delete_discount_item {periodic};
-// delete_discount_code {provider_id}.
+// reason}; update_template {periodic, name, price}; set_period {periodic, period}; update_open_invoice {periodic};
+// delete_discount_item {periodic}; delete_discount_code {provider_id}. A task with a subscription reads what to write
+// from that row when it runs (wantedCharge), so an older task never undoes a newer choice.
 func (s *Service) queueTask(q querier, kind string, subID int64, args map[string]any) error {
 	b, err := json.Marshal(args)
 	if err != nil {
@@ -33,6 +35,7 @@ func (s *Service) queueTask(q querier, kind string, subID int64, args map[string
 type providerTask struct {
 	id       int64
 	kind     string
+	subID    int64 // 0 = none
 	args     map[string]any
 	attempts int
 }
@@ -56,8 +59,8 @@ func (s *Service) RunTasksOnce() int {
 	if s.pay == nil {
 		return 0
 	}
-	rows, err := s.db.Query(`SELECT id, kind, args_json, attempts FROM provider_tasks WHERE status = 'queued' AND next_attempt_at <= ?
-		ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
+	rows, err := s.db.Query(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks WHERE status = 'queued'
+		AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
 	if err != nil {
 		log.Error().Err(err).Msg("billing: read tasks")
 		return 0
@@ -66,7 +69,7 @@ func (s *Service) RunTasksOnce() int {
 	for rows.Next() {
 		var t providerTask
 		var args string
-		if err := rows.Scan(&t.id, &t.kind, &args, &t.attempts); err != nil {
+		if err := rows.Scan(&t.id, &t.kind, &t.subID, &args, &t.attempts); err != nil {
 			rows.Close()
 			log.Error().Err(err).Msg("billing: scan task")
 			return 0
@@ -136,13 +139,31 @@ func (s *Service) runTask(t providerTask) error {
 		}
 		return nil
 	case "update_template":
+		name, price, code := argStr(t.args, "name"), argInt(t.args, "price"), ""
+		if t.subID != 0 {
+			w, err := s.wantedCharge(t.subID, false)
+			if err != nil || !w.ok {
+				return err
+			}
+			name, price, code = w.name, w.price, w.code
+		}
 		item, err := templateItem(ctx, f, pid, false)
 		if err != nil {
 			return err
 		}
-		return f.UpdateItem(ctx, item.ID, argStr(t.args, "name"), argInt(t.args, "price"))
+		return f.UpdateItem(ctx, item.ID, name, price, code)
 	case "set_period":
-		return f.SetPeriodicPeriod(ctx, pid, argStr(t.args, "period"))
+		period := argStr(t.args, "period")
+		if t.subID != 0 {
+			w, err := s.wantedCharge(t.subID, false)
+			if err != nil || !w.ok {
+				return err
+			}
+			period = fapiPeriod(w.period)
+		}
+		return f.SetPeriodicPeriod(ctx, pid, period)
+	case "update_open_invoice":
+		return s.updateOpenInvoice(ctx, t.subID, pid)
 	case "delete_discount_item":
 		item, err := templateItem(ctx, f, pid, true)
 		if errors.Is(err, errNoItem) {
@@ -161,6 +182,93 @@ func (s *Service) runTask(t providerTask) error {
 }
 
 var errNoItem = errors.New("no such item on the template")
+
+// wanted is what a subscription's FAPI documents should charge, read from our row when a task runs (review 2, I2).
+type wanted struct {
+	ok           bool // the subscription is open (an ended one has nothing to edit)
+	name, code   string
+	period       string
+	price        int64
+	planID       int64
+	stopped      bool // the template should be suspended (a cancel is scheduled, or the subscription ended)
+	pendingDue   bool // the pending change is due at the next renewal (not deferred)
+	hasPending   bool
+	periodicID   int64
+	subscription subRow
+}
+
+// wantedCharge reads subscription id: the template carries the pending change (else the current plan); an already
+// issued next invoice (forOpen) carries it only when it is due at the next renewal.
+func (s *Service) wantedCharge(id int64, forOpen bool) (wanted, error) {
+	var w wanted
+	sub, err := scanSub(s.db.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return w, nil
+	} else if err != nil {
+		return w, err
+	}
+	w.subscription, w.periodicID = sub, sub.periodicID()
+	w.stopped = sub.endedAt.Valid || sub.cancelAt.Valid
+	w.hasPending = sub.pendingPlan.Valid || sub.pendingPeriod.Valid
+	w.pendingDue = w.hasPending && !pendingDeferred(sub)
+	if sub.endedAt.Valid || sub.price == 0 || sub.period == "" {
+		return w, nil
+	}
+	w.ok, w.planID, w.period, w.price = true, sub.planID, sub.period, sub.price
+	if w.hasPending && (!forOpen || w.pendingDue) {
+		if sub.pendingPlan.Valid {
+			w.planID = sub.pendingPlan.Int64
+		}
+		if sub.pendingPeriod.Valid {
+			w.period = sub.pendingPeriod.String
+		}
+		if sub.pendingPrice.Valid {
+			w.price = sub.pendingPrice.Int64
+		}
+	}
+	plan, err := planName(s.db, w.planID)
+	if err != nil {
+		return w, err
+	}
+	w.name = itemName(plan, w.period)
+	if o, err := s.offerFor(s.db, w.planID, w.period); err == nil {
+		w.code = o.ItemCode
+	} else if !errors.Is(err, ErrNotSellable) {
+		return w, err
+	}
+	return w, nil
+}
+
+// updateOpenInvoice edits the plan line of periodic pid's issued, unpaid invoices to what subscription subID wants
+// (Decision 14). An invoice charged today or earlier (Prague) is left alone: an edit after about 08:00 on the charge
+// day does not count (H73), and the renewal proves by the paid amount whether a change was charged (review 2, C1).
+func (s *Service) updateOpenInvoice(ctx context.Context, subID, pid int64) error {
+	w, err := s.wantedCharge(subID, true)
+	if err != nil || !w.ok {
+		return err
+	}
+	f := s.pay.fapi
+	open, err := f.ListInvoices(ctx, fapi.InvoiceQuery{PeriodicInvoice: pid, Status: "issued", Limit: 5})
+	if err != nil {
+		return err
+	}
+	today := pragueDate(s.nowMs()).Format("2006-01-02")
+	for _, inv := range open {
+		if inv.AutomaticChargeDate != nil && len(*inv.AutomaticChargeDate) >= 10 && (*inv.AutomaticChargeDate)[:10] <= today {
+			continue
+		}
+		for _, it := range inv.Items {
+			if it.Type == "discount" || it.Price < 0 {
+				continue
+			}
+			if err := f.UpdateItem(ctx, it.ID, w.name, w.price, w.code); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return nil
+}
 
 // templateItem is periodic pid's template line: the plan line (discount false: the first line that is not a
 // discount) or the discount line.

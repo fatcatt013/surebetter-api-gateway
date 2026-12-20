@@ -144,6 +144,39 @@ func (s *Server) openInvoice(id int64) (*invoice, error) {
 	return s.issueNext(id)
 }
 
+// IssueNext issues periodic id's next invoice now, as FAPI does 7 days before the period ends, with automatic charge
+// date chargeDay (YYYY-MM-DD; "" = none). An open invoice already issued is answered instead.
+func (s *Server) IssueNext(id int64, chargeDay string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inv, err := s.openInvoice(id)
+	if err != nil {
+		return 0, err
+	}
+	if chargeDay != "" {
+		inv.AutomaticChargeDate = strp(chargeDay)
+	}
+	return inv.ID, nil
+}
+
+// CreatedNext lists the invoices issued through create-next-invoice.
+func (s *Server) CreatedNext() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]int64(nil), s.created...)
+}
+
+// InvoiceTotal is invoice id's total (0 = unknown) and whether it is cancelled.
+func (s *Server) InvoiceTotal(id int64) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inv, ok := s.invoices[id]
+	if !ok {
+		return 0, false
+	}
+	return int64(inv.Total), inv.Cancelled
+}
+
 // Renew charges periodic id's next invoice successfully (the open one if a charge failed before) and sends "paid".
 func (s *Server) Renew(id int64) (int64, error) {
 	s.mu.Lock()
@@ -308,6 +341,10 @@ func (s *Server) controlRoutes(mux *http.ServeMux) {
 		inv, err := s.Renew(id)
 		return map[string]int64{"invoice_id": inv}, err
 	})
+	ctl("POST /_fake/issue/{id}", func(id int64, r *http.Request) (any, error) {
+		inv, err := s.IssueNext(id, r.URL.Query().Get("charge"))
+		return map[string]int64{"invoice_id": inv}, err
+	})
 	ctl("POST /_fake/fail/{id}", func(id int64, r *http.Request) (any, error) {
 		inv, err := s.Fail(id, r.URL.Query().Get("final") == "1")
 		return map[string]int64{"invoice_id": inv}, err
@@ -418,7 +455,7 @@ func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
 		id := i64s(p.ID)
 		rows.WriteString(`<tr><td>` + id + `</td><td>` + html.EscapeString(s.emails[s.invoices[p.Invoice].Client]) + `</td><td>` + html.EscapeString(p.Status) +
 			`</td><td>` + html.EscapeString(p.Period) + `</td><td>`)
-		for _, a := range []string{"renew", "fail", "stop", "card-removed"} {
+		for _, a := range []string{"issue", "renew", "fail", "stop", "card-removed"} {
 			rows.WriteString(`<form method="post" action="/_fake/` + a + `/` + id + `" style="display:inline"><button>` + a + `</button></form> `)
 		}
 		rows.WriteString(`<form method="post" action="/_fake/fail/` + id + `?final=1" style="display:inline"><button>fail final</button></form></td></tr>`)

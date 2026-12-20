@@ -121,6 +121,7 @@ type Server struct {
 	failRefund string
 	hooksOff   bool
 	sent       []string // "channel id status" of every delivered webhook
+	created    []int64  // invoices issued by create-next-invoice
 }
 
 // New makes a fake FAPI.
@@ -135,7 +136,7 @@ func (s *Server) reset() {
 	s.seq, s.number = 1000, 20260000
 	s.clients, s.emails = map[string]int64{}, map[int64]string{}
 	s.invoices, s.periodics, s.payments = map[int64]*invoice{}, map[int64]*periodic{}, map[int64]*payment{}
-	s.discounts, s.forms, s.sent, s.failRefund = map[int64]map[string]any{}, map[string]Form{}, nil, ""
+	s.discounts, s.forms, s.sent, s.failRefund, s.created = map[int64]map[string]any{}, map[string]Form{}, nil, "", nil
 	for _, f := range s.cfg.Forms {
 		s.forms[f.Path] = f
 	}
@@ -212,6 +213,7 @@ func (s *Server) Handler() http.Handler {
 	api("PUT /invoices/{id}", s.updateInvoice)
 	api("GET /periodic-invoices/{id}", s.getPeriodic)
 	api("PUT /periodic-invoices/{id}", s.updatePeriodic)
+	api("POST /periodic-invoices/create-next-invoice/{id}", s.createNext)
 	api("PUT /items/{id}", s.updateItem)
 	api("DELETE /items/{id}", s.deleteItem)
 	api("GET /payments/", s.listPayments)
@@ -373,6 +375,25 @@ func (s *Server) getPeriodic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cp)
 }
 
+// createNext issues the periodic invoice's next invoice now (charge date: 7 days later).
+func (s *Server) createNext(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	inv, err := s.issueNext(idOf(r))
+	var cp invoice
+	if err == nil {
+		inv.AutomaticChargeDate = strp(time.Now().AddDate(0, 0, 7).Format("2006-01-02"))
+		s.created = append(s.created, inv.ID)
+		cp = *inv
+		cp.Items = snapshotItems(inv.Items)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
 func (s *Server) updatePeriodic(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Status string `json:"status"`
@@ -415,6 +436,7 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name  *string  `json:"name"`
 		Price *float64 `json:"price"`
+		Code  *string  `json:"code"`
 	}
 	json.NewDecoder(r.Body).Decode(&in)
 	s.mu.Lock()
@@ -424,8 +446,15 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
+	if inv.Paid || inv.Cancelled {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "invoice is closed"})
+		return
+	}
 	if in.Name != nil {
 		inv.Items[i].Name = *in.Name
+	}
+	if in.Code != nil {
+		inv.Items[i].Code = strp(*in.Code)
 	}
 	if in.Price != nil {
 		inv.Total += (*in.Price - inv.Items[i].Price) * inv.Items[i].Count

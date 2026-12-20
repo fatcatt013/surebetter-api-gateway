@@ -112,6 +112,51 @@ func (s *Service) mailPaid(tx *sql.Tx, userID int64, email, plan string, pi paid
 	return err
 }
 
+func absDiff(a, b int64) int64 {
+	if a > b {
+		return a - b
+	}
+	return b - a
+}
+
+// invoiceCharges: paid renewal pi charged plan planID · period at price (review 2, C1): the amount within ±1 Kč, and,
+// when that cannot tell it from the current price (cur, ±2 Kč), the plan line named as the template edit names it; a
+// line that carries an item code must carry that offer's code (renewal invoices usually carry none).
+func (s *Service) invoiceCharges(tx *sql.Tx, pi paidInvoice, planID int64, period string, price, cur int64) (bool, error) {
+	if absDiff(pi.amount(), price) > 1 {
+		return false, nil
+	}
+	coded := false
+	for _, it := range pi.inv.Items {
+		coded = coded || (it.Code != nil && *it.Code != "")
+	}
+	if coded {
+		o, err := s.offerFor(tx, planID, period)
+		if errors.Is(err, ErrNotSellable) {
+			return false, nil
+		} else if err != nil {
+			return false, err
+		}
+		if !pi.inv.HasItemCode(o.ItemCode) {
+			return false, nil
+		}
+	}
+	if absDiff(price, cur) > 2 {
+		return true, nil
+	}
+	name, err := planName(tx, planID)
+	if err != nil {
+		return false, err
+	}
+	want := itemName(name, period)
+	for _, it := range pi.inv.Items {
+		if it.Name == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // checkPurchase is "" when paid invoice pi is what checkout co offered, else the payment flag (nothing is granted):
 // amount_mismatch (paid less than the amount due, ±1 Kč), offer_mismatch (the invoice lacks the offer's item code, a
 // trial is paid for by an account that may not take it now, or a discount the checkout did not carry).
@@ -282,19 +327,20 @@ type subRow struct {
 	pendingPlan        sql.NullInt64
 	pendingPeriod      sql.NullString
 	pendingPrice       sql.NullInt64
+	pendingFrom        sql.NullInt64
 	firstPaid          sql.NullInt64
 	couponID           sql.NullInt64
 	providerRef        int64 // the FAPI periodic invoice id (0 = none)
 }
 
 const subCols = `id, user_id, plan_id, state, COALESCE(period, ''), COALESCE(price, 0), current_period_end, cancel_at, trial_end,
-	ended_at, pending_plan_id, pending_period, pending_price, first_paid_at, coupon_id,
+	ended_at, pending_plan_id, pending_period, pending_price, pending_from, first_paid_at, coupon_id,
 	CAST(COALESCE(NULLIF(provider_ref, ''), '0') AS INTEGER)`
 
 func scanSub(sc scanner) (subRow, error) {
 	var r subRow
 	err := sc.Scan(&r.id, &r.userID, &r.planID, &r.state, &r.period, &r.price, &r.end, &r.cancelAt, &r.trialEnd, &r.endedAt,
-		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.firstPaid, &r.couponID, &r.providerRef)
+		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.pendingFrom, &r.firstPaid, &r.couponID, &r.providerRef)
 	return r, err
 }
 
@@ -341,39 +387,60 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 		_, err := s.insertPayment(tx, sub.userID, subID, sql.NullInt64{}, "renewal", sub.planID, sub.period, pi, "paid_after_end")
 		return "flagged", sub.userID, err
 	}
-	base := sub.end.Int64
-	if sub.state == StateTrialing && sub.trialEnd.Valid {
-		base = sub.trialEnd.Int64
-	}
+	base := renewalBase(sub)
 	planID, period, price := sub.planID, sub.period, sub.price
-	changed := sub.pendingPlan.Valid || sub.pendingPeriod.Valid
-	if sub.pendingPlan.Valid {
-		planID = sub.pendingPlan.Int64
+	hasPending := sub.pendingPlan.Valid || sub.pendingPeriod.Valid
+	changed, flag := false, ""
+	if hasPending {
+		// The pending change is applied only when this invoice charged it (review 2, C1): FAPI issues the next invoice
+		// 7 days ahead, so a template edited later does not reach it.
+		pPlan, pPeriod, pPrice := planID, period, price
+		if sub.pendingPlan.Valid {
+			pPlan = sub.pendingPlan.Int64
+		}
+		if sub.pendingPeriod.Valid {
+			pPeriod = sub.pendingPeriod.String
+		}
+		if sub.pendingPrice.Valid {
+			pPrice = sub.pendingPrice.Int64
+		}
+		proven, err := s.invoiceCharges(tx, pi, pPlan, pPeriod, pPrice, price)
+		if err != nil {
+			return "", 0, err
+		}
+		switch {
+		case proven:
+			planID, period, price, changed = pPlan, pPeriod, pPrice, true
+		case !pendingDeferred(sub):
+			flag = "change_not_charged" // renewed as it was charged; the change waits for the next invoice
+		}
 	}
-	if sub.pendingPeriod.Valid {
-		period = sub.pendingPeriod.String
+	if !changed && flag == "" && absDiff(pi.amount(), price) > 1 {
+		flag = "amount_mismatch" // granted (FAPI charged what its template says), staff check (review 2, I4)
 	}
-	if sub.pendingPrice.Valid {
-		price = sub.pendingPrice.Int64
-	}
-	// Anchored to the first period start (a converted trial: its end day), never previous end + period (review I3).
-	anchor := sub.firstPaid.Int64
-	if sub.trialEnd.Valid {
-		anchor = sub.trialEnd.Int64
-	}
-	if anchor == 0 {
-		anchor = base
-	}
-	newEnd := renewEnd(anchor, base, period)
-	flag := ""
+	newEnd := renewEnd(renewalAnchor(sub), base, period)
 	cancelAt := sub.cancelAt
 	if cancelAt.Valid {
 		flag, cancelAt = "charged_after_cancel", sql.NullInt64{Int64: newEnd, Valid: true}
 	}
+	pendingSQL := `pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,`
+	if !changed {
+		pendingSQL = ``
+	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET state = 'active', plan_id = ?, period = ?, price = ?, current_period_end = ?,
-			cancel_at = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, renewals = renewals + 1, updated_at = ?
+			cancel_at = ?, `+pendingSQL+` renewals = renewals + 1, updated_at = ?
 		WHERE id = ?`, planID, period, price, newEnd, cancelAt, now, sub.id); err != nil {
 		return "", 0, err
+	}
+	if hasPending && !changed && sub.periodicID() != 0 {
+		// The template should already carry the change; edit it again so the next invoice charges it.
+		pname, err := planName(tx, planID)
+		if err != nil {
+			return "", 0, err
+		}
+		if err := s.queueTemplateEdit(tx, sub, pname, period, price, sub.pendingPeriod.Valid && sub.pendingPeriod.String != period, false); err != nil {
+			return "", 0, err
+		}
 	}
 	kind := "renewed"
 	if sub.state == StateTrialing {

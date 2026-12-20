@@ -30,8 +30,13 @@ type ChangeQuote struct {
 	Period    string `json:"period"`
 	DaysLeft  int64  `json:"days_left"`
 	DaysTotal int64  `json:"days_total"`
-	toPlanID  int64
-	sub       subRow
+	// EffectiveAt is when the new plan and price start (now for an upgrade now; the renewal it waits for otherwise).
+	// Deferred: the next invoice is already issued and cannot be edited safely, so the change waits one renewal more
+	// (review 2, C1); ThenFrom = EffectiveAt.
+	EffectiveAt int64 `json:"effective_at"`
+	Deferred    bool  `json:"deferred"`
+	toPlanID    int64
+	sub         subRow
 }
 
 // ChangeResult is POST /api/me/subscription/change: an upgrade answers the checkout to pay (its pay_url), a free
@@ -89,8 +94,77 @@ func everyCoupon(q querier, sub subRow) (bool, error) {
 	return d == "every", nil
 }
 
-// changeQuote prices in against p's current paid subscription (q: connection or transaction).
-func (s *Service) changeQuote(q querier, p Principal, in ChangeInput) (ChangeQuote, error) {
+// changeTiming is how a change scheduled now reaches FAPI (Decision 14, review 2 C1). FAPI issues the next invoice 7
+// days before the period ends: once it is issued, a template edit no longer changes it.
+type changeTiming struct {
+	editOpen bool // an unpaid next invoice is issued and its charge is at least 2 Prague days away: edit it too
+	deferred bool // an unpaid next invoice is issued and cannot be edited safely: the change waits one renewal more
+}
+
+// openEditable: every issued invoice is charged on a known day at least 2 Prague days after now (an edit made before
+// about 08:00 on the charge day counts, H73; the margin covers the task queue's backoff).
+func openEditable(open []fapi.Invoice, now int64) bool {
+	limit := pragueDate(now).AddDate(0, 0, 2).Format("2006-01-02")
+	for _, inv := range open {
+		if inv.AutomaticChargeDate == nil || len(*inv.AutomaticChargeDate) < 10 || (*inv.AutomaticChargeDate)[:10] < limit {
+			return false
+		}
+	}
+	return true
+}
+
+// timingOf asks FAPI whether sub's next invoice is already issued (outside every transaction). No provider or no
+// periodic invoice: nothing to ask.
+func (s *Service) timingOf(sub subRow) (changeTiming, error) {
+	var t changeTiming
+	pid := sub.periodicID()
+	if s.pay == nil || pid == 0 {
+		return t, nil
+	}
+	ctx, cancel := fapiCtx()
+	defer cancel()
+	open, err := s.pay.fapi.ListInvoices(ctx, fapi.InvoiceQuery{PeriodicInvoice: pid, Status: "issued", Limit: 5})
+	if err != nil {
+		return t, providerErr("open invoice", err)
+	}
+	switch {
+	case len(open) == 0:
+	case openEditable(open, s.nowMs()):
+		t.editOpen = true
+	default:
+		t.deferred = true
+	}
+	return t, nil
+}
+
+// renewalBase is the end the next renewal extends (a trial's end on conversion).
+func renewalBase(sub subRow) int64 {
+	if sub.state == StateTrialing && sub.trialEnd.Valid {
+		return sub.trialEnd.Int64
+	}
+	return sub.end.Int64
+}
+
+// renewalAnchor is the first period start renewals are anchored to (review I3).
+func renewalAnchor(sub subRow) int64 {
+	anchor := sub.firstPaid.Int64
+	if sub.trialEnd.Valid {
+		anchor = sub.trialEnd.Int64
+	}
+	if anchor == 0 {
+		anchor = renewalBase(sub)
+	}
+	return anchor
+}
+
+// pendingDeferred: sub's pending change waits for a later renewal than the next one.
+func pendingDeferred(sub subRow) bool {
+	return sub.pendingFrom.Valid && sub.pendingFrom.Int64 > renewalBase(sub)+12*3_600_000
+}
+
+// changeQuote prices in against p's current paid subscription (q: connection or transaction); tm is the FAPI timing
+// of a scheduled change (zero = the next invoice is not issued yet).
+func (s *Service) changeQuote(q querier, p Principal, in ChangeInput, tm changeTiming) (ChangeQuote, error) {
 	var out ChangeQuote
 	if in.Period != PeriodMonthly && in.Period != PeriodQuarterly {
 		return out, &FieldError{Field: "period"}
@@ -132,24 +206,30 @@ func (s *Service) changeQuote(q querier, p Principal, in ChangeInput) (ChangeQuo
 	}
 	out = ChangeQuote{FromPlan: from, ToPlan: to.Name, Then: newPrice, Period: in.Period, toPlanID: to.ID, sub: sub}
 	end := sub.end.Int64
-	out.ThenFrom = end
+	out.ThenFrom = renewalBase(sub)
+	scheduled := func() (ChangeQuote, error) {
+		if tm.deferred {
+			out.When, out.Deferred = "renewal", true
+			out.ThenFrom = renewEnd(renewalAnchor(sub), renewalBase(sub), sub.period)
+		}
+		out.EffectiveAt = out.ThenFrom
+		return out, nil
+	}
 	switch {
 	case sub.state == StateTrialing:
 		out.Kind, out.When = "upgrade", "conversion"
 		if newPrice < sub.price {
 			out.Kind = "downgrade"
 		}
-		if sub.trialEnd.Valid {
-			out.ThenFrom = sub.trialEnd.Int64
-		}
-		return out, nil
+		return scheduled()
 	case in.Period != sub.period:
 		out.Kind, out.When = "period", "renewal"
-		return out, nil
+		return scheduled()
 	case newPrice <= sub.price:
 		out.Kind, out.When = "downgrade", "renewal"
-		return out, nil
+		return scheduled()
 	}
+	out.ThenFrom, out.EffectiveAt = end, s.nowMs()
 	out.DaysLeft, out.DaysTotal = daysBetween(s.nowMs(), end), daysBetween(periodStartOf(sub), end)
 	pr := proration(sub.price, newPrice, out.DaysLeft, out.DaysTotal)
 	out.Kind, out.When, out.NewPart, out.Credit, out.DueNow = "upgrade", "now", pr.NewPart, pr.Credit, max(pr.Due, 0)
@@ -161,12 +241,27 @@ func (s *Service) ChangeQuote(p Principal, in ChangeInput) (ChangeQuote, error) 
 	if err := s.requirePayments(false); err != nil {
 		return ChangeQuote{}, err
 	}
-	return s.changeQuote(s.db, p, in)
+	tm, err := s.quoteTiming(p, in)
+	if err != nil {
+		return ChangeQuote{}, err
+	}
+	return s.changeQuote(s.db, p, in, tm)
 }
 
-// queueTemplateEdit edits sub's FAPI template (name and price, the period when it differs) by tasks; a subscription
-// with no periodic invoice has no template.
-func (s *Service) queueTemplateEdit(tx querier, sub subRow, plan, period string, price int64, periodChanged bool) error {
+// quoteTiming asks FAPI about the next invoice when the change would be scheduled (never for an upgrade now).
+func (s *Service) quoteTiming(p Principal, in ChangeInput) (changeTiming, error) {
+	pre, err := s.changeQuote(s.db, p, in, changeTiming{})
+	if err != nil || pre.When == "now" {
+		return changeTiming{}, err
+	}
+	return s.timingOf(pre.sub)
+}
+
+// queueTemplateEdit edits sub's FAPI template (name, price and item code, the period when it differs) by tasks; the
+// tasks read what to write from the subscription row when they run (review 2, I2), the args are for the log. openToo:
+// the already-issued unpaid next invoice is edited as well (update_open_invoice). A subscription with no periodic
+// invoice has no template.
+func (s *Service) queueTemplateEdit(tx querier, sub subRow, plan, period string, price int64, periodChanged, openToo bool) error {
 	pid := sub.periodicID()
 	if pid == 0 {
 		return nil
@@ -175,7 +270,12 @@ func (s *Service) queueTemplateEdit(tx querier, sub subRow, plan, period string,
 		return err
 	}
 	if periodChanged {
-		return s.queueTask(tx, "set_period", sub.id, map[string]any{"periodic": pid, "period": fapiPeriod(period)})
+		if err := s.queueTask(tx, "set_period", sub.id, map[string]any{"periodic": pid, "period": fapiPeriod(period)}); err != nil {
+			return err
+		}
+	}
+	if openToo {
+		return s.queueTask(tx, "update_open_invoice", sub.id, map[string]any{"periodic": pid})
 	}
 	return nil
 }
@@ -187,12 +287,16 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 	if err := s.requirePayments(true); err != nil {
 		return ChangeResult{}, err
 	}
+	tm, err := s.quoteTiming(p, in) // FAPI is asked before the transaction (Decision 7)
+	if err != nil {
+		return ChangeResult{}, err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return ChangeResult{}, err
 	}
 	defer tx.Rollback()
-	q, err := s.changeQuote(tx, p, in)
+	q, err := s.changeQuote(tx, p, in, tm)
 	if err != nil {
 		return ChangeResult{}, err
 	}
@@ -272,7 +376,7 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		if err := s.subscriptionEvent(tx, q.sub.id, p.UserID, "plan_changed", 0, map[string]any{"plan_id": q.toPlanID, "price": q.Then, "charge": 0}); err != nil {
 			return res, err
 		}
-		if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, false); err != nil {
+		if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, false, true); err != nil {
 			return res, err
 		}
 		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, ActorEmail: p.Email, Action: "subscription.plan_changed", TargetKind: "user",
@@ -285,15 +389,15 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		s.conns.AccessChanged(p.UserID)
 		return res, nil
 	}
-	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, updated_at = ? WHERE id = ?`,
-		q.toPlanID, q.Period, q.Then, now, q.sub.id); err != nil {
+	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, pending_from = ?, updated_at = ?
+		WHERE id = ?`, q.toPlanID, q.Period, q.Then, q.ThenFrom, now, q.sub.id); err != nil {
 		return res, err
 	}
 	if err := s.subscriptionEvent(tx, q.sub.id, p.UserID, "change_scheduled", 0, map[string]any{"plan_id": q.toPlanID,
-		"period": q.Period, "price": q.Then, "from": q.ThenFrom}); err != nil {
+		"period": q.Period, "price": q.Then, "from": q.ThenFrom, "deferred": q.Deferred}); err != nil {
 		return res, err
 	}
-	if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, q.Period != q.sub.period); err != nil {
+	if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, q.Period != q.sub.period, tm.editOpen); err != nil {
 		return res, err
 	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, ActorEmail: p.Email, Action: "subscription.change_scheduled", TargetKind: "user",
@@ -330,8 +434,8 @@ func (s *Service) CancelPendingChange(p Principal) error {
 	if !sub.pendingPlan.Valid && !sub.pendingPeriod.Valid {
 		return ErrNothingPending
 	}
-	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, updated_at = ? WHERE id = ?`,
-		s.nowMs(), sub.id); err != nil {
+	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,
+		updated_at = ? WHERE id = ?`, s.nowMs(), sub.id); err != nil {
 		return err
 	}
 	name, err := planName(tx, sub.planID)
@@ -341,7 +445,7 @@ func (s *Service) CancelPendingChange(p Principal) error {
 	if err := s.subscriptionEvent(tx, sub.id, p.UserID, "change_cancelled", 0, nil); err != nil {
 		return err
 	}
-	if err := s.queueTemplateEdit(tx, sub, name, sub.period, sub.price, sub.pendingPeriod.Valid && sub.pendingPeriod.String != sub.period); err != nil {
+	if err := s.queueTemplateEdit(tx, sub, name, sub.period, sub.price, sub.pendingPeriod.Valid && sub.pendingPeriod.String != sub.period, true); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -391,7 +495,7 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 		return "", 0, err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, price = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL,
-		updated_at = ? WHERE id = ?`, co.planID, co.then, now, sub.id); err != nil {
+		pending_from = NULL, updated_at = ? WHERE id = ?`, co.planID, co.then, now, sub.id); err != nil {
 		return "", 0, err
 	}
 	if err := s.subscriptionEvent(tx, sub.id, co.userID, "plan_changed", 0, map[string]any{"plan_id": co.planID, "price": co.then,
@@ -405,7 +509,7 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 	if err != nil {
 		return "", 0, err
 	}
-	if err := s.queueTemplateEdit(tx, sub, name, co.period, co.then, sub.period != co.period); err != nil {
+	if err := s.queueTemplateEdit(tx, sub, name, co.period, co.then, sub.period != co.period, true); err != nil {
 		return "", 0, err
 	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "subscription.upgraded", TargetKind: "user", TargetID: co.userID,

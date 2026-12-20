@@ -756,7 +756,7 @@ var migrations = []string{
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
 	// FAPI writes queued by a committed state change, run by RunBilling with backoff. billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
-	// renewal (pending_*), the cancel reason, the first payment (withdrawal window), the coupon and a renewal count;
+	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon and a renewal count;
 	// provider_ref (FAPI periodic invoice id) becomes unique when set. Users gain billing details (JSON) and the FAPI
 	// client id. Settings: issuer, series and card gateway are placeholders until the owner's company exists (P0-4).
 	`CREATE TABLE coupons (
@@ -831,7 +831,7 @@ var migrations = []string{
 		retries              INTEGER NOT NULL DEFAULT 0,
 		last_failed_at       INTEGER,
 		refunded             INTEGER NOT NULL DEFAULT 0,
-		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched')),
+		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched', 'change_not_charged')),
 		created_at           INTEGER NOT NULL,
 		paid_at              INTEGER,
 		updated_at           INTEGER NOT NULL
@@ -897,6 +897,7 @@ var migrations = []string{
 	ALTER TABLE subscriptions ADD COLUMN pending_plan_id INTEGER REFERENCES plans (id);
 	ALTER TABLE subscriptions ADD COLUMN pending_period TEXT CHECK (pending_period IS NULL OR pending_period IN ('monthly', 'quarterly'));
 	ALTER TABLE subscriptions ADD COLUMN pending_price INTEGER;
+	ALTER TABLE subscriptions ADD COLUMN pending_from INTEGER;
 	ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT '';
 	ALTER TABLE subscriptions ADD COLUMN first_paid_at INTEGER;
 	ALTER TABLE subscriptions ADD COLUMN coupon_id INTEGER REFERENCES coupons (id);

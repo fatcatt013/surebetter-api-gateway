@@ -116,6 +116,14 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	if err := checkText(&note, 500, "note"); err != nil {
 		return nil, err
 	}
+	var tm changeTiming
+	if when == "renewal" { // FAPI is asked before the transaction: is the next invoice already issued (review 2, C1)?
+		if cur, err := currentPaid(s.db, userID); err == nil {
+			if tm, err = s.timingOf(cur); err != nil {
+				return nil, err
+			}
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -136,9 +144,19 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	if planID == sub.planID {
 		return nil, ErrSamePlan
 	}
-	if when == "now" {
-		if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, updated_at = ? WHERE id = ?`, planID, s.nowMs(), sub.id); err != nil {
+	if when == "now" { // an earlier pending change is dropped: "now" is the newer choice (review 2, minor 15)
+		if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL,
+			pending_from = NULL, updated_at = ? WHERE id = ?`, planID, s.nowMs(), sub.id); err != nil {
 			return nil, err
+		}
+		if sub.pendingPlan.Valid || sub.pendingPeriod.Valid {
+			cur, err := planName(tx, planID)
+			if err != nil {
+				return nil, err
+			}
+			if err := s.queueTemplateEdit(tx, sub, cur, sub.period, sub.price, sub.pendingPeriod.Valid && sub.pendingPeriod.String != sub.period, true); err != nil {
+				return nil, err
+			}
 		}
 		if err := s.subscriptionEvent(tx, sub.id, userID, "plan_changed", a.ID, map[string]any{"plan_id": planID, "charge": 0, "note": note}); err != nil {
 			return nil, err
@@ -160,11 +178,15 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 			}
 			price = *to.PriceQuarterly
 		}
-		if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, updated_at = ? WHERE id = ?`,
-			planID, sub.period, price, s.nowMs(), sub.id); err != nil {
+		from := renewalBase(sub)
+		if tm.deferred {
+			from = renewEnd(renewalAnchor(sub), renewalBase(sub), sub.period)
+		}
+		if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, pending_from = ?, updated_at = ?
+			WHERE id = ?`, planID, sub.period, price, from, s.nowMs(), sub.id); err != nil {
 			return nil, err
 		}
-		if err := s.queueTemplateEdit(tx, sub, name, sub.period, price, false); err != nil {
+		if err := s.queueTemplateEdit(tx, sub, name, sub.period, price, false, tm.editOpen); err != nil {
 			return nil, err
 		}
 		if err := s.subscriptionEvent(tx, sub.id, userID, "change_scheduled", a.ID, map[string]any{"plan_id": planID, "price": price, "note": note}); err != nil {

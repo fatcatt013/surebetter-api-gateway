@@ -32,7 +32,8 @@ type billingProvider interface {
 	PeriodicInvoice(ctx context.Context, id int64) (fapi.PeriodicInvoice, error)
 	SetPeriodicStatus(ctx context.Context, id int64, status string) (fapi.PeriodicInvoice, error)
 	SetPeriodicPeriod(ctx context.Context, id int64, period string) error
-	UpdateItem(ctx context.Context, id int64, name string, price int64) error
+	UpdateItem(ctx context.Context, id int64, name string, price int64, code string) error
+	CreateNextInvoice(ctx context.Context, id int64) (fapi.Invoice, error)
 	DeleteItem(ctx context.Context, id int64) error
 	PaymentsForInvoice(ctx context.Context, id int64, number string) ([]fapi.Payment, error)
 	Refund(ctx context.Context, id, amount int64, reason string) (fapi.Payment, error)
