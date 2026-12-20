@@ -1,8 +1,12 @@
 package accounts
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/surebetter/api-gateway/internal/fapi"
 )
 
 // I1 (the reviewer's probe E): a change made before FAPI issued the next invoice writes no record (FAPI issues that
@@ -79,5 +83,107 @@ func TestReview4I1_ItemCodeProvesWhatWasCharged(t *testing.T) {
 	got := e.subRowOf(t, p.UserID)
 	if got.planID != e.planID(t, "pro") || got.period != PeriodMonthly || got.price != 3990 || e.payFlag(t, open) != "change_not_charged" {
 		t.Fatalf("renewal: plan %d %s price %d flag %q: PRO-M at 3 990 buys Pro", got.planID, got.period, got.price, e.payFlag(t, open))
+	}
+}
+
+// failSuspend makes FAPI refuse every suspend while fail is set.
+type failSuspend struct {
+	billingProvider
+	fail bool
+}
+
+func (f *failSuspend) SetPeriodicStatus(ctx context.Context, id int64, st string) (fapi.PeriodicInvoice, error) {
+	if f.fail && st == "suspended" {
+		return fapi.PeriodicInvoice{}, errors.New("fapi: HTTP 500")
+	}
+	return f.billingProvider.SetPeriodicStatus(ctx, id, st)
+}
+
+// cancelledWithFailedSuspend cancels a live subscription whose suspend FAPI refuses until it fails for good.
+func (e *billingEnv) cancelledWithFailedSuspend(t *testing.T, email string) (Principal, int64, int64, *failSuspend) {
+	t.Helper()
+	p, _, pid := e.paidSubscription(t, email)
+	e.s.RunTasksOnce()
+	f := &failSuspend{billingProvider: e.s.pay.fapi, fail: true}
+	e.s.pay.fapi = f
+	if _, err := e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		e.clk.advance(time.Hour)
+		e.s.RunTasksOnce()
+	}
+	var id int64
+	e.s.db.QueryRow(`SELECT id FROM provider_tasks WHERE kind = 'suspend' AND status = 'failed'`).Scan(&id)
+	if id == 0 {
+		t.Fatal("no failed suspend")
+	}
+	return p, pid, id, f
+}
+
+// I2 (the reviewer's probe A): a failed suspend of a cancelled subscription cannot be skipped while FAPI still keeps
+// the template active (stop_still_needed): the customer would be charged with nothing in Needs attention. Once FAPI
+// reports it suspended with no open invoice, the skip goes through.
+func TestReview4I2_SkipAFailedStopIsRefusedWhileNeeded(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	_, pid, id, f := e.cancelledWithFailedSuspend(t, "r4i2@example.com")
+	owner := Actor{Email: "owner@example.com", Role: StaffOwner}
+	if err := e.s.SkipProviderTask(owner, id); !errors.Is(err, ErrStopStillNeeded) {
+		t.Fatalf("skip while FAPI still charges: %v, want stop_still_needed", err)
+	}
+	var st string
+	e.s.db.QueryRow(`SELECT status FROM provider_tasks WHERE id = ?`, id).Scan(&st)
+	if st != "failed" {
+		t.Fatalf("task %q after the refused skip, want failed (Needs attention)", st)
+	}
+	f.fail = false
+	ctx, cancel := fapiCtx()
+	f.SetPeriodicStatus(ctx, pid, "suspended") // staff stopped it in FAPI by hand
+	cancel()
+	if err := e.s.SkipProviderTask(owner, id); err != nil {
+		t.Fatalf("skip once FAPI is stopped: %v", err)
+	}
+}
+
+// I2: a renewal FAPI charged after a cancel queues the stop again (as account_deleted does).
+func TestReview4I2_ChargedAfterCancelQueuesTheStopAgain(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "r4i2b@example.com")
+	e.s.RunTasksOnce()
+	e.s.db.Exec(`UPDATE subscriptions SET cancel_at = current_period_end WHERE id = ?`, sv.ID) // FAPI never got the stop
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs()) * time.Millisecond)
+	inv, _ := e.fake.Renew(pid)
+	if e.payFlag(t, inv) != "charged_after_cancel" {
+		t.Fatalf("flag %q", e.payFlag(t, inv))
+	}
+	for _, kind := range []string{"suspend", "cancel_open_invoice"} {
+		if got := e.taskStatus(t, kind, sv.ID); got != "queued" {
+			t.Fatalf("%s %q after the charged-after-cancel renewal, want queued", kind, got)
+		}
+	}
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "suspended" {
+		t.Fatalf("periodic %q", st)
+	}
+	_ = p
+}
+
+// I2: a renewal paid into an ended subscription queues the stop again.
+func TestReview4I2_PaidAfterEndQueuesTheStopAgain(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	_, sv, pid := e.paidSubscription(t, "r4i2c@example.com")
+	e.s.RunTasksOnce()
+	e.s.db.Exec(`UPDATE subscriptions SET ended_at = ?, state = 'cancelled' WHERE id = ?`, e.s.nowMs(), sv.ID) // FAPI never got the stop
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs()) * time.Millisecond)
+	inv, _ := e.fake.Renew(pid)
+	if e.payFlag(t, inv) != "paid_after_end" {
+		t.Fatalf("flag %q", e.payFlag(t, inv))
+	}
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "suspended" {
+		t.Fatalf("periodic %q after a renewal paid into an ended subscription", st)
 	}
 }

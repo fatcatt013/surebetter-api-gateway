@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -462,18 +463,76 @@ func (s *Service) handleRetryProviderTask(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// stopWanted: our records want periodic pid stopped: subscription subID wants it stopped (an ended subscription or a
+// cancel scheduled), or, subID 0 (a periodic invoice we never granted: an account deleted, a payment that matches no
+// subscription), no subscription that holds pid now wants it running.
+func (s *Service) stopWanted(subID, pid int64) (bool, error) {
+	if subID == 0 {
+		holder, err := subByProviderRef(s.db, strconv.FormatInt(pid, 10))
+		if errors.Is(err, ErrNotFound) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+		subID = holder.id
+	}
+	w, err := s.wantedCharge(subID, false)
+	if err != nil {
+		return false, err
+	}
+	return w.stopped || w.periodicID == 0, nil
+}
+
+// providerStopped: FAPI reports periodic pid suspended and no issued, unpaid invoice of it (or does not know it).
+func (s *Service) providerStopped(pid int64) (bool, error) {
+	ctx, cancel := fapiCtx()
+	defer cancel()
+	p, err := s.pay.fapi.PeriodicInvoice(ctx, pid)
+	if errors.Is(err, fapi.ErrNotFound) {
+		return true, nil
+	} else if err != nil {
+		return false, providerErr("periodic invoice", err)
+	}
+	if p.Status != "suspended" {
+		return false, nil
+	}
+	open, err := s.pay.fapi.ListInvoices(ctx, fapi.InvoiceQuery{PeriodicInvoice: pid, Status: "issued", Limit: 1})
+	if err != nil {
+		return false, providerErr("open invoice", err)
+	}
+	return len(open) == 0, nil
+}
+
 // SkipProviderTask is POST /api/admin/provider-tasks/{id}/skip: staff settle a failed task by hand (or decide it is not
 // needed); it becomes skipped (final), no longer holds the tasks waiting for it and leaves Needs attention
-// (ErrNotFound: no failed task with that id).
+// (ErrNotFound: no failed task with that id). A suspend or cancel of the open invoice is refused with
+// ErrStopStillNeeded while our records want the periodic invoice stopped, unless FAPI reports it suspended with no open
+// invoice (review 4, I2): staff stop it in FAPI first.
 func (s *Service) SkipProviderTask(a Actor, id int64) error {
 	if err := s.requirePayments(false); err != nil {
 		return err
 	}
-	var kind string
-	if err := s.db.QueryRow(`SELECT kind FROM provider_tasks WHERE id = ? AND status = 'failed'`, id).Scan(&kind); errors.Is(err, sql.ErrNoRows) {
+	var kind, args string
+	var subID int64
+	if err := s.db.QueryRow(`SELECT kind, COALESCE(subscription_id, 0), args_json FROM provider_tasks WHERE id = ? AND status = 'failed'`, id).
+		Scan(&kind, &subID, &args); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
+	}
+	if kind == "suspend" || kind == "cancel_open_invoice" { // review 4, I2: never skip a stop FAPI still needs
+		var a map[string]any
+		json.Unmarshal([]byte(args), &a)
+		pid := argInt(a, "periodic")
+		if want, err := s.stopWanted(subID, pid); err != nil {
+			return err
+		} else if want {
+			if stopped, err := s.providerStopped(pid); err != nil {
+				return err
+			} else if !stopped {
+				return ErrStopStillNeeded
+			}
+		}
 	}
 	if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'skipped', updated_at = ? WHERE id = ? AND status = 'failed'`, s.nowMs(), id); err != nil {
 		return err

@@ -490,12 +490,13 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 		return "", 0, err
 	}
 	if sub.endedAt.Valid || deleted {
-		flag := "paid_after_end"
-		if deleted { // review 2, I6: and FAPI is stopped again (the deletion's tasks may not have reached it)
-			flag = "account_deleted"
-			if err := s.queueStopTasks(tx, sub, "Account deleted"); err != nil {
-				return "", 0, err
-			}
+		// FAPI is stopped again (the deletion's or the end's tasks may not have reached it: review 2 I6, review 4 I2)
+		flag, reason := "paid_after_end", "Subscription ended"
+		if deleted {
+			flag, reason = "account_deleted", "Account deleted"
+		}
+		if err := s.queueStopTasks(tx, sub, reason); err != nil {
+			return "", 0, err
 		}
 		if payID != 0 {
 			_, err := tx.Exec(`UPDATE payments SET status = 'paid', flag = ?, amount = ?, provider_document_id = ?, invoice_no = ?, paid_at = ?,
@@ -572,6 +573,10 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 			flag = "charged_after_cancel"
 		}
 		cancelAt = sql.NullInt64{Int64: newEnd, Valid: true}
+		// FAPI charged after the cancel: its stop did not land (or staff skipped it); queue it again (review 4, I2)
+		if err := s.queueStopTasks(tx, sub, "Subscription cancelled"); err != nil {
+			return "", 0, err
+		}
 	}
 	// pending afterwards: cleared when the due change was granted; set to what the row wanted when that was the current
 	// plan but the invoice charged something else; else kept (a deferred change, or a due one not charged).

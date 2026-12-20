@@ -117,6 +117,9 @@ var (
 	// ErrRenewalPending: the issued renewal invoice can no longer be edited (its charge day) and the change would make
 	// it charge something else than what is granted; try again after the renewal (review 3, N3, N4)
 	ErrRenewalPending = errors.New("renewal_pending")
+	// ErrStopStillNeeded: a failed suspend or cancel of the open invoice cannot be skipped while our row wants the
+	// subscription stopped and FAPI does not report the template suspended with no open invoice (review 4, I2)
+	ErrStopStillNeeded = errors.New("stop_still_needed")
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.
