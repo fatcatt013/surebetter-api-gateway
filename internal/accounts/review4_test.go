@@ -421,3 +421,22 @@ func TestReview4M4_StaffRenewalChangeOnChargeDay(t *testing.T) {
 		t.Fatalf("staff change at renewal on the charge day: %v, want renewal_pending", err)
 	}
 }
+
+// M5: a resume whose activate has not reached FAPI yet leaves the template suspended there; the reconcile must not
+// read that as a FAPI-side stop and cancel the subscription again.
+func TestReview4M5_ReconcileStopsSkipsAPendingActivate(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "r4m5@example.com")
+	e.s.RunTasksOnce()
+	ctx, cancel := fapiCtx()
+	e.s.pay.fapi.SetPeriodicStatus(ctx, pid, "suspended") // the cancel reached FAPI
+	cancel()
+	e.s.queueTask(e.s.db, "activate", sv.ID, map[string]any{"periodic": pid}) // the resume's activate, not run yet
+	e.s.db.Exec(`UPDATE provider_tasks SET status = 'failed' WHERE kind = 'activate'`)
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs())*time.Millisecond - 24*time.Hour)
+	e.s.ReconcileOnce()
+	if got := e.subRowOf(t, p.UserID); got.cancelAt.Valid {
+		t.Fatal("the reconcile cancelled a resumed subscription whose activate is still unsettled")
+	}
+}

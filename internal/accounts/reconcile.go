@@ -177,11 +177,13 @@ func (s *Service) queryInts(q string, args ...any) []int64 {
 }
 
 // reconcileStops finds FAPI-side stops whose form action was lost: open, not cancelled subscriptions renewing within
-// 2 days whose periodic invoice FAPI reports suspended.
+// 2 days whose periodic invoice FAPI reports suspended. A subscription with an unsettled activate (a resume FAPI has
+// not got yet) is left alone (review 4, M5).
 func (s *Service) reconcileStops() {
 	now := s.nowMs()
-	rows, err := s.db.Query(`SELECT `+subCols+` FROM subscriptions WHERE ended_at IS NULL AND cancel_at IS NULL AND provider_ref <> ''
-		AND current_period_end <= ?`, now+2*86_400_000)
+	rows, err := s.db.Query(`SELECT `+subCols+` FROM subscriptions s WHERE ended_at IS NULL AND cancel_at IS NULL AND provider_ref <> ''
+		AND current_period_end <= ? AND NOT EXISTS (SELECT 1 FROM provider_tasks t WHERE t.subscription_id = s.id AND t.kind = 'activate'
+			AND t.status IN ('queued', 'running', 'failed'))`, now+2*86_400_000)
 	if err != nil {
 		log.Error().Err(err).Msg("billing: reconcile stops")
 		return
