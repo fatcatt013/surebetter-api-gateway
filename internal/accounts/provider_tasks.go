@@ -20,6 +20,7 @@ var taskBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.M
 // queueTask adds a FAPI write to run after the caller's transaction commits (q is that transaction). subID 0 = none.
 // Kinds and args: suspend / activate {periodic}; cancel_invoice {invoice, reason}; cancel_open_invoice {periodic,
 // reason}; update_template {periodic, name, price}; set_period {periodic, period}; update_open_invoice {periodic};
+// create_next_invoice {periodic};
 // delete_discount_item {periodic}; delete_discount_code {provider_id}. A task with a subscription reads what to write
 // from that row when it runs (wantedCharge), so an older task never undoes a newer choice.
 func (s *Service) queueTask(q querier, kind string, subID int64, args map[string]any) error {
@@ -150,13 +151,14 @@ func (s *Service) runTask(t providerTask) error {
 	f := s.pay.fapi
 	pid := argInt(t.args, "periodic")
 	switch t.kind {
-	case "suspend", "activate", "cancel_open_invoice":
+	case "suspend", "activate", "cancel_open_invoice", "create_next_invoice":
 		if t.subID != 0 { // the state our row wants now (review 2, I2): a stale task is a no-op
 			w, err := s.wantedCharge(t.subID, false)
 			if err != nil {
 				return err
 			}
-			if w.periodicID != 0 && w.stopped != (t.kind != "activate") {
+			wantStopped := t.kind == "suspend" || t.kind == "cancel_open_invoice"
+			if w.periodicID != 0 && w.stopped != wantStopped {
 				return nil
 			}
 		}
@@ -207,6 +209,8 @@ func (s *Service) runTask(t providerTask) error {
 		return f.SetPeriodicPeriod(ctx, pid, period)
 	case "update_open_invoice":
 		return s.updateOpenInvoice(ctx, t.subID, pid)
+	case "create_next_invoice":
+		return reissueCancelled(ctx, f, pid)
 	case "delete_discount_item":
 		item, err := templateItem(ctx, f, pid, true)
 		if errors.Is(err, errNoItem) {
@@ -330,6 +334,27 @@ func templateItem(ctx context.Context, f billingProvider, pid int64, discount bo
 		}
 	}
 	return fapi.Item{}, errNoItem
+}
+
+// reissueCancelled issues periodic pid's next invoice again when its newest invoice is a cancelled, unpaid one and none
+// is open (a resume after our cancel of the issued renewal invoice, review 2, I3). FAPI moves the new invoice's charge
+// date by the days between (fapi-capability-check.md, CP-4 risks).
+func reissueCancelled(ctx context.Context, f billingProvider, pid int64) error {
+	list, err := f.ListInvoices(ctx, fapi.InvoiceQuery{PeriodicInvoice: pid, Limit: 10})
+	if err != nil {
+		return err
+	}
+	for _, inv := range list { // newest first
+		if inv.CreditNote {
+			continue
+		}
+		if !inv.Cancelled || inv.Paid {
+			return nil // open or paid: nothing was lost
+		}
+		_, err := f.CreateNextInvoice(ctx, pid)
+		return err
+	}
+	return nil
 }
 
 // RunBilling runs due provider tasks every `every` and the reconcile every reconcileEvery, until ctx ends.

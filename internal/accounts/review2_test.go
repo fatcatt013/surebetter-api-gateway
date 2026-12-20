@@ -396,3 +396,42 @@ func TestReview2M3_RefundRunsOnlyItsCreditNote(t *testing.T) {
 		t.Fatalf("unrelated suspend task %q: a refund request must not run the queue", st)
 	}
 }
+
+// I3: a cancel inside the 7-day window cancelled the issued renewal invoice; a resume issues the next one again.
+func TestReview2I3_ResumeIssuesTheCancelledRenewalAgain(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "i3@example.com")
+	end := *sv.CurrentPeriodEnd
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 72*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"})
+	e.s.RunTasksOnce()
+	if _, cancelled := e.fake.InvoiceTotal(open); !cancelled {
+		t.Fatal("the cancel did not cancel the issued renewal invoice")
+	}
+	if _, err := e.s.ResumeSubscription(p); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	e.s.RunTasksOnce()
+	if got := e.fake.CreatedNext(); len(got) != 1 {
+		t.Fatalf("create-next-invoice calls %v, want 1", got)
+	}
+	e.clk.advance(72 * time.Hour)
+	if _, err := e.fake.Renew(pid); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.subRowOf(t, p.UserID); got.end.Int64 <= end {
+		t.Fatal("the re-issued renewal did not renew")
+	}
+	// A resume without a cancelled invoice issues nothing.
+	q, _, _ := e.paidSubscription(t, "i3b@example.com")
+	e.s.CancelSubscription(q, CancelInput{Reason: "taking_break"})
+	e.s.RunTasksOnce()
+	e.s.ResumeSubscription(q)
+	e.s.RunTasksOnce()
+	if got := e.fake.CreatedNext(); len(got) != 1 {
+		t.Fatalf("create-next-invoice calls %v: nothing was cancelled the second time", got)
+	}
+}

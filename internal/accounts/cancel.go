@@ -117,6 +117,11 @@ func (s *Service) ResumeSubscription(p Principal) (*SubscriptionView, error) {
 		if err := s.queueTask(tx, "activate", sub.id, map[string]any{"periodic": pid}); err != nil {
 			return nil, err
 		}
+		// The cancel may have cancelled the already-issued renewal invoice; FAPI issues no other one for this period
+		// (review 2, I3). The task asks FAPI and issues it again only then.
+		if err := s.queueTask(tx, "create_next_invoice", sub.id, map[string]any{"periodic": pid}); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, ActorEmail: p.Email, Action: "subscription.resumed", TargetKind: "user",
 		TargetID: p.UserID, TargetLabel: p.Email}); err != nil {
