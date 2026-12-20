@@ -111,6 +111,9 @@ var (
 	ErrAlreadyCancelled   = errors.New("already_cancelled")
 	ErrCouponLocked       = errors.New("coupon_locked")    // an every-payment coupon is on the subscription: staff change it
 	ErrRefundInFlight     = errors.New("refund_in_flight") // another refund of this payment is not settled (requesting, unknown)
+	ErrAlreadyRefunded    = errors.New("already_refunded") // this payment already has its withdrawal or cancel refund
+	// ErrWithdrawAfterUpgrade: the period was upgraded (paid twice); staff refund instead (review 2, I7)
+	ErrWithdrawAfterUpgrade = errors.New("withdraw_after_upgrade")
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.

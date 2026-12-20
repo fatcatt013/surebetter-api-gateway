@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/rs/zerolog/log"
 
@@ -108,6 +109,16 @@ func (s *Service) refund(paymentID, amount int64, full bool, reason, kind string
 	if inFlight {
 		return RefundView{}, ErrRefundInFlight
 	}
+	if kind == "withdrawal" || kind == "cancel" { // once per payment (review 2, I8; refunds_once enforces it too)
+		var once bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM refunds WHERE payment_id = ? AND kind IN ('withdrawal', 'cancel') AND status <> 'failed')`,
+			paymentID).Scan(&once); err != nil {
+			return RefundView{}, err
+		}
+		if once {
+			return RefundView{}, ErrAlreadyRefunded
+		}
+	}
 	rest := paid - refunded
 	if full {
 		amount = rest
@@ -125,7 +136,9 @@ func (s *Service) refund(paymentID, amount int64, full bool, reason, kind string
 	}
 	res, err := tx.Exec(`INSERT INTO refunds (payment_id, user_id, kind, amount, reason, status, actor_id, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, 'requesting', ?, ?, ?)`, paymentID, userID, kind, amount, reason, nullID(actorID), now, now)
-	if err != nil {
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return RefundView{}, ErrAlreadyRefunded
+	} else if err != nil {
 		return RefundView{}, err
 	}
 	refundID, _ := res.LastInsertId()

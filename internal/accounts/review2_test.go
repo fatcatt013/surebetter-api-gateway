@@ -573,3 +573,104 @@ func TestReview2I6_UpgradeAfterDeletion(t *testing.T) {
 		t.Fatalf("upgrade flag %q", e.payFlag(t, inv))
 	}
 }
+
+// upgraded pays live monthly, upgrades to pro after 6 days and pays the difference; answers the upgrade invoice.
+func (e *billingEnv) upgraded(t *testing.T, email string) (Principal, int64) {
+	t.Helper()
+	p, _, _ := e.paidSubscription(t, email)
+	e.clk.advance(6 * 24 * time.Hour)
+	res, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := e.fake.PayPath(res.Checkout.PayURL[strings.LastIndex(res.Checkout.PayURL, "/")+1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, inv
+}
+
+// I7: withdrawal after an upgrade is refused with withdraw_after_upgrade (staff refund).
+func TestReview2I7_NoWithdrawalAfterAnUpgrade(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _ := e.upgraded(t, "i7w@example.com")
+	v, err := e.s.WithdrawalQuote(p)
+	if err != nil || v.Eligible || v.Reason != "upgraded" {
+		t.Fatalf("quote = %+v, %v", v, err)
+	}
+	if _, err := e.s.Withdraw(p); !errors.Is(err, ErrWithdrawAfterUpgrade) {
+		t.Fatalf("withdraw: %v, want withdraw_after_upgrade", err)
+	}
+}
+
+// I7: admin cancel refunds the unused part of every payment of the current period (first + upgrade), exactly as quoted.
+func TestReview2I7_AdminCancelCountsTheUpgrade(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	a := testActor(t, e.s)
+	p, upInv := e.upgraded(t, "i7c@example.com")
+	e.clk.advance(4 * 24 * time.Hour)
+	sub := e.subRowOf(t, p.UserID)
+	var upAmount, upPaid, firstID, upID int64
+	e.s.db.QueryRow(`SELECT id, amount, paid_at FROM payments WHERE provider_invoice_id = ?`, upInv).Scan(&upID, &upAmount, &upPaid)
+	e.s.db.QueryRow(`SELECT id FROM payments WHERE user_id = ? AND kind = 'first'`, p.UserID).Scan(&firstID)
+	start, now, end := periodStartOf(sub), e.s.nowMs(), sub.end.Int64
+	wantUnused := withdrawalRefund(1990, daysBetween(start, now), daysBetween(start, end)) +
+		withdrawalRefund(upAmount, daysBetween(upPaid, now), daysBetween(upPaid, end))
+	q, err := e.s.AdminCancelQuote(a, p.UserID)
+	if err != nil || q.RefundUnused != wantUnused || q.RefundFull != 1990+upAmount || q.PaymentID != upID || q.Currency != "CZK" {
+		t.Fatalf("quote = %+v, %v; want unused %d full %d", q, err, wantUnused, 1990+upAmount)
+	}
+	res, err := e.s.AdminCancel(a, p.UserID, AdminCancelInput{When: "now", Refund: "unused", Reason: "customer_request"})
+	if err != nil || len(res.Refunds) != 2 {
+		t.Fatalf("cancel = %+v, %v", res, err)
+	}
+	var sum int64
+	for _, r := range res.Refunds {
+		if r.Status != "done" {
+			t.Fatalf("refund %+v", r)
+		}
+		sum += r.Amount
+	}
+	if sum != wantUnused {
+		t.Fatalf("refunded %d, quoted %d", sum, wantUnused)
+	}
+	_ = firstID
+}
+
+// I8: a second withdrawal or cancel refund of one payment is refused, even after the first one is done.
+func TestReview2I8_OneWithdrawalOrCancelRefundPerPayment(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, _ := e.paidSubscription(t, "i8@example.com")
+	pay := paymentOf(t, e, p.UserID)
+	if r, err := e.s.refund(pay, 100, false, "withdrawal", "withdrawal", nil); err != nil || r.Status != "done" {
+		t.Fatalf("first: %+v %v", r, err)
+	}
+	if _, err := e.s.refund(pay, 100, false, "withdrawal", "withdrawal", nil); !errors.Is(err, ErrAlreadyRefunded) {
+		t.Fatalf("second withdrawal refund: %v, want already_refunded", err)
+	}
+	if _, err := e.s.refund(pay, 100, false, "unused", "cancel", nil); !errors.Is(err, ErrAlreadyRefunded) {
+		t.Fatalf("cancel refund after a withdrawal: %v, want already_refunded", err)
+	}
+	if r, err := e.s.refund(pay, 100, false, "other", "staff", nil); err != nil || r.Status != "done" {
+		t.Fatalf("a staff refund is still allowed: %+v %v", r, err)
+	}
+}
+
+// Minor 8: an admin cancel with a refund needs the payments permission as well.
+func TestReview2M8_CancelWithRefundNeedsPayments(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, _ := e.paidSubscription(t, "m8@example.com")
+	support := Actor{Email: "support@example.com", Role: StaffSupport}
+	if _, err := e.s.AdminCancel(support, p.UserID, AdminCancelInput{When: "now", Refund: "full", Reason: "customer_request"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("refund without payments: %v", err)
+	}
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM refunds`).Scan(&n)
+	if n != 0 {
+		t.Fatal("refunded anyway")
+	}
+}

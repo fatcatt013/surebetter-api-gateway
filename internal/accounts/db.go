@@ -867,6 +867,7 @@ var migrations = []string{
 		note                TEXT    NOT NULL DEFAULT ''
 	);
 	CREATE INDEX refunds_payment ON refunds (payment_id);
+	CREATE UNIQUE INDEX refunds_once ON refunds (payment_id) WHERE kind IN ('withdrawal', 'cancel') AND status <> 'failed';
 	CREATE INDEX refunds_created ON refunds (created_at);
 	CREATE TABLE provider_events (
 		id      INTEGER PRIMARY KEY,

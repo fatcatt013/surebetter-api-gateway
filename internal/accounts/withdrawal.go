@@ -11,7 +11,7 @@ const withdrawalDays = 14
 // WithdrawalView is GET /api/me/subscription/withdrawal (#c-acc-withdraw).
 type WithdrawalView struct {
 	Eligible  bool   `json:"eligible"`
-	Reason    string `json:"reason"` // when not: no_subscription, not_paid, window_over, renewed, not_first, refunded
+	Reason    string `json:"reason"` // when not: no_subscription, not_paid, window_over, renewed, not_first, refunded, upgraded
 	PaidAt    int64  `json:"paid_at"`
 	Paid      int64  `json:"paid"`
 	UsedDays  int64  `json:"used_days"`
@@ -64,6 +64,11 @@ func (s *Service) withdrawal(q querier, userID int64, email string) (WithdrawalV
 		v.paymentID, v.PaidAt, userID, email).Scan(&earlier); err != nil {
 		return v, err
 	}
+	var upgraded bool // review 2, I7: the period was paid twice; staff refund it (admin cancel counts every payment)
+	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE subscription_id = ? AND kind = 'upgrade' AND flag = ''
+		AND status IN ('paid', 'partially_refunded', 'refunded'))`, sub.id).Scan(&upgraded); err != nil {
+		return v, err
+	}
 	now := s.nowMs()
 	v.Until = trialEnd(v.PaidAt, withdrawalDays)
 	end := sub.end.Int64
@@ -77,6 +82,8 @@ func (s *Service) withdrawal(q querier, userID int64, email string) (WithdrawalV
 		v.Reason = "renewed"
 	case earlier:
 		v.Reason = "not_first"
+	case upgraded && !v.started:
+		v.Reason = "upgraded"
 	case status != "paid" && !v.started:
 		v.Reason = "refunded"
 	case now > v.Until:
@@ -113,6 +120,9 @@ func (s *Service) Withdraw(p Principal) (WithdrawResult, error) {
 		return WithdrawResult{}, err
 	}
 	if !v.Eligible {
+		if v.Reason == "upgraded" {
+			return WithdrawResult{WithdrawalView: v}, ErrWithdrawAfterUpgrade
+		}
 		return WithdrawResult{WithdrawalView: v}, ErrNotWithdrawable
 	}
 	res := WithdrawResult{WithdrawalView: v}

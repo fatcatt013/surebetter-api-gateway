@@ -14,17 +14,108 @@ type AdminCancelInput struct {
 	Reason string `json:"reason"`
 }
 
-// AdminCancelResult carries the refund made, if any.
+// AdminCancelResult carries the refunds made, if any (Refund: the last one, as before).
 type AdminCancelResult struct {
 	Subscription *SubscriptionView `json:"subscription"`
 	Refund       *RefundView       `json:"refund"`
+	Refunds      []RefundView      `json:"refunds"`
 }
 
-// AdminCancel cancels a customer's paid subscription at period end or now (with a refund of the unused days or all of
-// the latest payment's rest). The refund runs first and never twice: a cancel retried after the refund went through
-// finds that payment's cancel refund and only ends the subscription.
+// cancelPart is one payment of the current period and what a cancel now would refund of it.
+type cancelPart struct {
+	paymentID    int64
+	full, unused int64 // the rest; the unused days' share of it
+	done         bool  // it already has its withdrawal or cancel refund: never refunded again
+}
+
+// grantedFlags are the payment flags whose payment bought access (the others granted nothing).
+const grantedFlags = `('', 'amount_mismatch', 'charged_after_cancel', 'change_not_charged', 'coupon_overused')`
+
+// cancelParts are the payments of sub's current period (review 2, I7): its period payment (the newest first, trial
+// or renewal) and the upgrades paid after it, each with the unused share of what it covered (the period from its start,
+// a trial from its payment, an upgrade from its payment, to the period end), at most its rest. ErrNotPaid: none.
+func (s *Service) cancelParts(q rowsQuerier, sub subRow) ([]cancelPart, error) {
+	var periodID, periodAt int64
+	err := q.QueryRow(`SELECT id, COALESCE(paid_at, created_at) FROM payments WHERE subscription_id = ? AND kind IN ('first', 'trial', 'renewal')
+		AND status IN ('paid', 'partially_refunded', 'refunded') AND flag IN `+grantedFlags+` ORDER BY id DESC LIMIT 1`, sub.id).Scan(&periodID, &periodAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotPaid
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := q.Query(`SELECT p.id, p.kind, p.amount, p.amount - p.refunded, COALESCE(p.paid_at, p.created_at),
+			EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.kind IN ('withdrawal', 'cancel') AND r.status <> 'failed')
+		FROM payments p WHERE p.subscription_id = ? AND (p.id = ? OR (p.id > ? AND p.kind = 'upgrade'))
+		AND p.status IN ('paid', 'partially_refunded', 'refunded') AND p.flag IN `+grantedFlags+` ORDER BY p.id`, sub.id, periodID, periodID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	now, end := s.nowMs(), sub.end.Int64
+	var out []cancelPart
+	for rows.Next() {
+		var c cancelPart
+		var kind string
+		var amount, at int64
+		if err := rows.Scan(&c.paymentID, &kind, &amount, &c.full, &at, &c.done); err != nil {
+			return nil, err
+		}
+		start := at
+		if kind != "upgrade" && kind != "trial" {
+			start = periodStartOf(sub)
+		}
+		c.unused = min(withdrawalRefund(amount, daysBetween(start, now), daysBetween(start, end)), c.full)
+		if c.done {
+			c.full, c.unused = 0, 0
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// AdminCancelQuote is GET /api/admin/customers/{id}/cancel/quote: what a cancel now would refund (full = the rest of
+// every payment of the current period, unused = their unused days), exactly as AdminCancel computes it. PaymentID is
+// the period's newest payment.
+type AdminCancelQuote struct {
+	PaymentID    int64   `json:"payment_id"`
+	PaymentIDs   []int64 `json:"payment_ids"`
+	RefundFull   int64   `json:"refund_full"`
+	RefundUnused int64   `json:"refund_unused"`
+	Currency     string  `json:"currency"`
+}
+
+// AdminCancelQuote quotes a cancel now with a refund of userID's paid subscription.
+func (s *Service) AdminCancelQuote(a Actor, userID int64) (AdminCancelQuote, error) {
+	out := AdminCancelQuote{Currency: "CZK", PaymentIDs: []int64{}}
+	if err := s.requirePayments(false); err != nil {
+		return out, err
+	}
+	if _, err := s.checkTarget(s.db, a, userID, false); err != nil {
+		return out, err
+	}
+	sub, err := currentPaid(s.db, userID)
+	if err != nil {
+		return out, err
+	}
+	parts, err := s.cancelParts(s.db, sub)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range parts {
+		out.PaymentID = c.paymentID
+		out.PaymentIDs = append(out.PaymentIDs, c.paymentID)
+		out.RefundFull += c.full
+		out.RefundUnused += c.unused
+	}
+	return out, nil
+}
+
+// AdminCancel cancels a customer's paid subscription at period end or now (with a refund of the unused days, or of
+// everything left, of every payment of the current period: the period payment and its upgrades, review 2 I7). The
+// refunds run first and never twice: a cancel retried after a refund went through skips that payment (its cancel
+// refund exists) and refunds the rest. A refund needs the payments permission too (review 2, minor 8).
 func (s *Service) AdminCancel(a Actor, userID int64, in AdminCancelInput) (AdminCancelResult, error) {
-	var out AdminCancelResult
+	out := AdminCancelResult{Refunds: []RefundView{}}
 	if err := s.requirePayments(false); err != nil {
 		return out, err
 	}
@@ -40,6 +131,9 @@ func (s *Service) AdminCancel(a Actor, userID int64, in AdminCancelInput) (Admin
 	if in.Refund != "none" && (in.When != "now" || (in.Refund != "unused" && in.Refund != "full")) {
 		return out, &FieldError{Field: "refund"}
 	}
+	if in.Refund != "none" && !Can(a.Role, PermPayments) {
+		return out, ErrForbidden
+	}
 	if _, err := s.checkTarget(s.db, a, userID, false); err != nil {
 		return out, err
 	}
@@ -48,31 +142,21 @@ func (s *Service) AdminCancel(a Actor, userID int64, in AdminCancelInput) (Admin
 		return out, err
 	}
 	if in.Refund != "none" {
-		var payID, paid, rest int64
-		var payStatus string
-		err := s.db.QueryRow(`SELECT id, amount, amount - refunded, status FROM payments WHERE subscription_id = ? AND status IN ('paid', 'partially_refunded', 'refunded')
-			ORDER BY id DESC LIMIT 1`, sub.id).Scan(&payID, &paid, &rest, &payStatus)
-		if errors.Is(err, sql.ErrNoRows) {
-			return out, ErrNotPaid
-		} else if err != nil {
+		parts, err := s.cancelParts(s.db, sub)
+		if err != nil {
 			return out, err
 		}
-		var done bool
-		if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM refunds WHERE payment_id = ? AND kind = 'cancel' AND status IN ('requesting', 'done', 'unknown'))`,
-			payID).Scan(&done); err != nil {
-			return out, err
-		}
-		amount, full, reason := rest, true, "customer_request"
-		if in.Refund == "unused" {
-			start := periodStartOf(sub)
-			amount, full, reason = min(withdrawalRefund(paid, daysBetween(start, s.nowMs()), daysBetween(start, sub.end.Int64)), rest), false, "unused"
-		}
-		if !done && payStatus == "refunded" {
-			return out, ErrNotPaid
-		}
-		if !done && amount > 0 {
-			r, err := s.refund(payID, amount, full, reason, "cancel", &a)
-			out.Refund = &r
+		for _, c := range parts {
+			amount, full, reason := c.full, true, "customer_request"
+			if in.Refund == "unused" {
+				amount, full, reason = c.unused, false, "unused"
+			}
+			if c.done || amount <= 0 {
+				continue
+			}
+			r, err := s.refund(c.paymentID, amount, full, reason, "cancel", &a)
+			out.Refunds = append(out.Refunds, r)
+			out.Refund = &out.Refunds[len(out.Refunds)-1]
 			if err != nil {
 				return out, err
 			}
@@ -103,6 +187,19 @@ func (s *Service) AdminCancel(a Actor, userID int64, in AdminCancelInput) (Admin
 	s.conns.AccessChanged(userID)
 	out.Subscription, err = s.Subscription(userID)
 	return out, err
+}
+
+func (s *Service) handleAdminCancelQuote(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	q, err := s.AdminCancelQuote(ActorOf(r), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
 }
 
 // ChangePlanPaid changes a paid subscription's plan by staff: now (no charge; the locked price stays, the template
