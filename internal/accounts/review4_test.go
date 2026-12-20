@@ -440,3 +440,27 @@ func TestReview4M5_ReconcileStopsSkipsAPendingActivate(t *testing.T) {
 		t.Fatal("the reconcile cancelled a resumed subscription whose activate is still unsettled")
 	}
 }
+
+// M6: an earlier first payment flagged offer_mismatch, amount_mismatch or account_deleted granted nothing: the first
+// real purchase may still be withdrawn.
+func TestReview4M6_UngrantedFirstPaymentIsNoEarlierPurchase(t *testing.T) {
+	for _, flag := range []string{"offer_mismatch", "amount_mismatch", "account_deleted"} {
+		t.Run(flag, func(t *testing.T) {
+			e := newBillingEnv(t)
+			e.mapOffers(t)
+			p := e.customer(t, "r4m6-"+flag+"@example.com")
+			e.s.db.Exec(`INSERT INTO payments (user_id, kind, plan_id, period, amount, status, method, provider_invoice_id, flag, created_at, paid_at, updated_at)
+				VALUES (?, 'first', ?, 'monthly', 1990, 'paid', 'Card', 9601, ?, ?, ?, ?)`, p.UserID, e.planID(t, "live"), flag, e.s.nowMs(), e.s.nowMs(), e.s.nowMs())
+			e.clk.advance(time.Hour)
+			st, err := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.payCheckout(t, st)
+			v, err := e.s.WithdrawalQuote(p)
+			if err != nil || !v.Eligible {
+				t.Fatalf("withdrawal %+v %v: a %s payment granted nothing", v, err, flag)
+			}
+		})
+	}
+}
