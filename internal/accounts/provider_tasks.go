@@ -154,6 +154,8 @@ func (s *Service) runTask(t providerTask) error {
 		return f.DeleteItem(ctx, item.ID)
 	case "delete_discount_code":
 		return f.DeleteDiscountCode(ctx, argInt(t.args, "provider_id"))
+	case "credit_note":
+		return s.creditNoteTask(argInt(t.args, "refund"))
 	}
 	return fmt.Errorf("unknown task kind %q", t.kind)
 }

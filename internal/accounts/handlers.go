@@ -80,6 +80,8 @@ func (s *Service) Handler() http.Handler {
 	staff(PermPlans, "PUT /api/admin/plans/order", s.handleReorderPlans) // more specific than plans/{id}
 	staff(PermPlans, "POST /api/admin/plans/{id}/archive", s.handleArchivePlan(true))
 	staff(PermPlans, "POST /api/admin/plans/{id}/restore", s.handleArchivePlan(false))
+	staff(PermPayments, "POST /api/admin/payments/{id}/refund", s.handleRefund)
+	staff(PermPayments, "POST /api/admin/refunds/{id}/resolve", s.handleResolveRefund)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/grant", s.handleGrant)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/remove-free", s.handleRemoveFree)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/change-plan", s.handleChangePlan)

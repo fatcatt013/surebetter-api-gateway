@@ -45,7 +45,7 @@ func (s *Service) processInvoice(id int64) (string, error) {
 		return "", providerErr("fetch invoice", err)
 	}
 	if inv.CreditNote {
-		return "credit_note", nil // Task 18 replaces this line with s.applyProviderCreditNote(inv)
+		return s.applyProviderCreditNote(inv)
 	}
 	if inv.Cancelled {
 		return s.applyCancelledInvoice(inv)
