@@ -32,7 +32,7 @@ type MeView struct {
 	EmailEnabled  bool        `json:"email_enabled"`  // false only with EMAIL_PROVIDER=off
 	CreatedAt     int64       `json:"created_at"`
 	Plan          *MePlan     `json:"plan"`           // null = never had a subscription
-	TrialEligible bool        `json:"trial_eligible"` // no trial or paid plan ever, also not on a deleted account with this email
+	TrialEligible bool        `json:"trial_eligible"` // trialEligible (trial.go): email on, mailbox proven, no trial or paid plan before
 	SignupPlan    *SignupPlan `json:"signup_plan"`    // the plan chosen before sign-up, until the first subscription
 }
 
@@ -73,9 +73,7 @@ func (s *Service) Me(p Principal) (MeView, error) {
 		mp.CancelAt, mp.TrialEnd, mp.EndedAt = nullable(cancelAt), nullable(trialEnd), nullable(ended)
 		v.Plan = &mp
 	}
-	if err := s.db.QueryRow(`SELECT NOT EXISTS (SELECT 1 FROM subscriptions s JOIN users u ON u.id = s.user_id
-		WHERE (u.id = ? OR u.deleted_email = ?) AND (s.trial_end IS NOT NULL OR s.price IS NOT NULL))`, p.UserID, p.Email).
-		Scan(&v.TrialEligible); err != nil {
+	if v.TrialEligible, err = s.trialEligible(s.db, p.UserID, p.Email); err != nil {
 		return v, err
 	}
 	return v, nil
