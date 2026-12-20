@@ -126,16 +126,17 @@ func TestProcess_ProformaAndChildApplyOnce(t *testing.T) {
 	if out, _, err := e.s.applyPaid(bare); err != nil || out != "duplicate" {
 		t.Fatalf("child by parent: %q %v", out, err)
 	}
-	// Another paid order with the same (already paid) token: recorded nowhere, nothing granted.
+	// Another paid order with the same (already paid) token: nothing granted, recorded flagged unmatched on the account
+	// of FAPI's client (review 2, I5).
 	again := paidInvoice{inv: fapi.Invoice{ID: 9100, Number: "P2", Type: "invoice", Paid: true, Client: 5, Total: 1990,
 		PeriodicInvoice: i64p(951), Items: items, CustomFields: field}, docID: 9100, docNo: "P2"}
 	if out, _, err := e.s.applyPaid(again); err != nil || out != "unmatched" {
 		t.Fatalf("replayed token: %q %v", out, err)
 	}
 	var pays, subs int
-	e.s.db.QueryRow(`SELECT COUNT(*) FROM payments`).Scan(&pays)
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM payments WHERE flag = ''`).Scan(&pays)
 	e.s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ?`, p.UserID).Scan(&subs)
-	if pays != 1 || subs != 1 {
-		t.Fatalf("payments %d subscriptions %d, want 1 and 1", pays, subs)
+	if pays != 1 || subs != 1 || e.payFlag(t, 9100) != "unmatched" {
+		t.Fatalf("payments %d subscriptions %d, want 1 and 1 (+ the replay flagged unmatched)", pays, subs)
 	}
 }

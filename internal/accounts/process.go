@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -136,8 +137,11 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 		case serr == nil:
 			out, userID, err = s.applyRenewal(tx, pi, sub)
 		case errors.Is(serr, ErrNotFound):
-			log.Warn().Int64("invoice", pi.inv.ID).Str("email", pi.inv.Customer.Email).Msg("billing: paid invoice matches nothing")
-			return "unmatched", 0, nil
+			log.Warn().Int64("invoice", pi.inv.ID).Msg("billing: paid invoice matches nothing; recorded for staff")
+			if err := s.recordUnmatched(tx, pi); err != nil {
+				return "", 0, err
+			}
+			return "unmatched", 0, tx.Commit()
 		default:
 			return "", 0, serr
 		}
@@ -146,6 +150,73 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 		return "", 0, err
 	}
 	return out, userID, tx.Commit()
+}
+
+// recordUnmatched records a paid invoice that matches nothing (review 2, I5): on the account FAPI's client id names
+// (else the customer email's live account) as a payment flagged unmatched, else in unmatched_payments. Both show in
+// Needs attention; a repeat changes nothing.
+func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
+	email := strings.ToLower(strings.TrimSpace(pi.inv.Customer.Email))
+	var userID int64
+	err := tx.QueryRow(`SELECT id FROM users WHERE (? <> 0 AND provider_client_id = ?) OR (? <> '' AND email = ? AND deleted_at IS NULL)
+		ORDER BY (provider_client_id = ?) DESC, deleted_at IS NOT NULL, id LIMIT 1`, pi.inv.Client, pi.inv.Client, email, email, pi.inv.Client).Scan(&userID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	now := s.nowMs()
+	if userID != 0 {
+		_, err := tx.Exec(`INSERT INTO payments (user_id, kind, amount, status, method, provider_invoice_id, provider_document_id, invoice_no, flag,
+				created_at, paid_at, updated_at) VALUES (?, 'first', ?, 'paid', ?, ?, ?, ?, 'unmatched', ?, ?, ?)
+			ON CONFLICT (provider_invoice_id) DO NOTHING`,
+			userID, pi.amount(), pi.method(), pi.inv.ID, nullID(pi.docID), pi.docNo, now, now, now)
+		return err
+	}
+	no := pi.docNo
+	if no == "" {
+		no = pi.inv.Number
+	}
+	_, err = tx.Exec(`INSERT INTO unmatched_payments (provider_invoice_id, provider_client_id, email, amount, invoice_no, created_at)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (provider_invoice_id) DO NOTHING`, pi.inv.ID, nullID(pi.inv.Client), email, pi.amount(), no, now)
+	return err
+}
+
+// ResolveUnmatched is POST /api/admin/unmatched-payments/{id}/resolve: staff settled an unmatched payment outside the
+// app (refunded or granted in FAPI); it leaves Needs attention. ErrNotFound: no open row with that id.
+func (s *Service) ResolveUnmatched(a Actor, id int64, note string) error {
+	if err := checkText(&note, 500, "note"); err != nil {
+		return err
+	}
+	var inv, amount int64
+	if err := s.db.QueryRow(`SELECT provider_invoice_id, amount FROM unmatched_payments WHERE id = ? AND resolved_at IS NULL`, id).
+		Scan(&inv, &amount); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE unmatched_payments SET resolved_at = ?, resolved_by = ?, note = ? WHERE id = ? AND resolved_at IS NULL`,
+		s.nowMs(), nullID(a.ID), note, id); err != nil {
+		return err
+	}
+	s.logAudit(a.entry("payment.unmatched_resolved", "payment", id, strconv.FormatInt(inv, 10), kc(amount)+" · "+note))
+	return nil
+}
+
+func (s *Service) handleResolveUnmatched(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Note string `json:"note"`
+	}
+	if !decodeJSON(w, r, &in, 2<<10) {
+		return
+	}
+	if err := s.ResolveUnmatched(ActorOf(r), id, in.Note); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // matchCheckout finds the checkout a paid invoice belongs to: our token in the custom field; an upgrade invoice we

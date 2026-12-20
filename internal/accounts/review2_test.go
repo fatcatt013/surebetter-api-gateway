@@ -435,3 +435,62 @@ func TestReview2I3_ResumeIssuesTheCancelledRenewalAgain(t *testing.T) {
 		t.Fatalf("create-next-invoice calls %v: nothing was cancelled the second time", got)
 	}
 }
+
+// I5: a paid invoice that matches nothing is recorded: on the account FAPI's client id (or the email) names, flagged
+// unmatched; otherwise in unmatched_payments. Both show in Needs attention with FAPI's invoice id, amount and email.
+func TestReview2I5_UnmatchedPaymentsAreRecorded(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, _ := e.paidSubscription(t, "i5@example.com")
+	var client int64
+	e.s.db.QueryRow(`SELECT provider_client_id FROM users WHERE id = ?`, p.UserID).Scan(&client)
+	known := paidInv(9301, 0, client, 777)
+	known.inv.PeriodicInvoice = nil
+	if out, _, err := e.s.applyPaid(known); err != nil || out != "unmatched" {
+		t.Fatalf("known client: %q %v", out, err)
+	}
+	if e.payFlag(t, 9301) != "unmatched" {
+		t.Fatal("not recorded on the client's account")
+	}
+	stranger := paidInv(9302, 0, 0, 555)
+	stranger.inv.PeriodicInvoice = nil
+	stranger.inv.Customer.Email = "Nobody@Example.com"
+	for i := 0; i < 2; i++ {
+		if out, _, err := e.s.applyPaid(stranger); err != nil || out != "unmatched" {
+			t.Fatalf("stranger: %q %v", out, err)
+		}
+	}
+	var n int
+	var email string
+	var amount int64
+	e.s.db.QueryRow(`SELECT COUNT(*), MAX(email), MAX(amount) FROM unmatched_payments WHERE provider_invoice_id = 9302`).Scan(&n, &email, &amount)
+	if n != 1 || email != "nobody@example.com" || amount != 555 {
+		t.Fatalf("unmatched rows %d %q %d", n, email, amount)
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	var mine, theirs *AttentionRow
+	for i := range rows {
+		if rows[i].Kind == "unmatched" && rows[i].ProviderInvoiceID == 9301 {
+			mine = &rows[i]
+		}
+		if rows[i].Kind == "unmatched" && rows[i].ProviderInvoiceID == 9302 {
+			theirs = &rows[i]
+		}
+	}
+	if mine == nil || mine.UserID != p.UserID || theirs == nil || theirs.Email != "nobody@example.com" || theirs.UnmatchedID == 0 {
+		t.Fatalf("attention rows %+v", rows)
+	}
+	a := testActor(t, e.s)
+	if err := e.s.ResolveUnmatched(a, theirs.UnmatchedID, "refunded in FAPI"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.ResolveUnmatched(a, theirs.UnmatchedID, "again"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second resolve: %v", err)
+	}
+	rows, _ = e.s.moneyAttention(e.s.nowMs())
+	for _, r := range rows {
+		if r.UnmatchedID == theirs.UnmatchedID {
+			t.Fatal("a resolved unmatched payment stays in Needs attention")
+		}
+	}
+}

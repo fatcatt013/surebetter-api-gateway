@@ -854,6 +854,18 @@ var migrations = []string{
 		created_at              INTEGER NOT NULL,
 		updated_at              INTEGER NOT NULL
 	);
+	CREATE TABLE unmatched_payments (
+		id                  INTEGER PRIMARY KEY,
+		provider_invoice_id INTEGER NOT NULL UNIQUE,
+		provider_client_id  INTEGER,
+		email               TEXT    NOT NULL DEFAULT '',
+		amount              INTEGER NOT NULL,
+		invoice_no          TEXT    NOT NULL DEFAULT '',
+		created_at          INTEGER NOT NULL,
+		resolved_at         INTEGER,
+		resolved_by         INTEGER REFERENCES users (id),
+		note                TEXT    NOT NULL DEFAULT ''
+	);
 	CREATE INDEX refunds_payment ON refunds (payment_id);
 	CREATE INDEX refunds_created ON refunds (created_at);
 	CREATE TABLE provider_events (
