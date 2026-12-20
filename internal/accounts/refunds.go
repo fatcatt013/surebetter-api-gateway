@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -174,7 +175,7 @@ func (s *Service) refund(paymentID, amount int64, full bool, reason, kind string
 	if err := s.settleRefund(refundID, a, ""); err != nil {
 		return s.mustRefundView(refundID), err
 	}
-	s.RunTasksOnce() // the credit note, now when FAPI answers
+	s.runCreditNote(refundID) // the credit note, now when FAPI answers
 	return s.refundView(refundID)
 }
 
@@ -200,7 +201,7 @@ func (s *Service) checkRefund(refundID, invID, before, amount int64, a *Actor) b
 		log.Error().Err(err).Int64("refund", refundID).Msg("billing: settle checked refund")
 		return false
 	}
-	s.RunTasksOnce()
+	s.runCreditNote(refundID)
 	return true
 }
 
@@ -325,7 +326,7 @@ func (s *Service) ResolveRefund(a Actor, id int64, status, creditNo string) (Ref
 		switch got := pay.RefundedAmount.Kc(); got {
 		case known + r.Amount:
 			err = s.settleRefund(id, &a, "")
-			s.RunTasksOnce()
+			s.runCreditNote(id)
 		case known:
 			_, err = s.db.Exec(`UPDATE refunds SET status = 'failed', error = 'FAPI shows it was not refunded', updated_at = ? WHERE id = ?
 				AND status IN ('requesting', 'unknown')`, s.nowMs(), id)
@@ -349,6 +350,33 @@ func (s *Service) ResolveRefund(a Actor, id int64, status, creditNo string) (Ref
 		return r, &FieldError{Field: "status"}
 	}
 	return s.refundView(id)
+}
+
+// runCreditNote runs the queued credit_note task of refund id now (review 2, minor 3: a request never runs the whole
+// queue). The claim is the same guarded update as RunTasksOnce's, so the background runner never runs it twice.
+func (s *Service) runCreditNote(id int64) {
+	if s.pay == nil {
+		return
+	}
+	var t providerTask
+	var args string
+	err := s.db.QueryRow(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks
+		WHERE kind = 'credit_note' AND status = 'queued' AND json_extract(args_json, '$.refund') = ? ORDER BY id LIMIT 1`, id).
+		Scan(&t.id, &t.kind, &t.subID, &args, &t.attempts)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Error().Err(err).Int64("refund", id).Msg("billing: find credit note task")
+		}
+		return
+	}
+	json.Unmarshal([]byte(args), &t.args)
+	if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'`, s.nowMs(), t.id); err != nil {
+		log.Error().Err(err).Int64("task", t.id).Msg("billing: claim credit note task")
+		return
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	s.settleTask(t, s.runTask(t))
 }
 
 // creditNoteTask creates the credit note of refund id (provider task credit_note). A credit note already on the

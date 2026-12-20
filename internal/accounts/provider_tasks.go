@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -54,11 +55,29 @@ func argInt(a map[string]any, k string) int64 {
 
 func argStr(a map[string]any, k string) string { v, _ := a[k].(string); return v }
 
-// RunTasksOnce runs the due tasks (at most 20) and answers how many ran. Payments off: nothing runs (tasks wait).
+// staleRunning is how long a task may stay running before it counts as interrupted (a crash between the claim and
+// the settle; a FAPI call is bounded by a 20 s timeout).
+const staleRunning = 120_000
+
+// requeueStale puts tasks a crash left running back in the queue (review 2, I1); the attempt counts.
+func (s *Service) requeueStale() {
+	now := s.nowMs()
+	if _, err := s.db.Exec(`UPDATE provider_tasks SET status = 'queued', attempts = attempts + 1, last_error = 'interrupted (left running)',
+		next_attempt_at = ?, updated_at = ? WHERE status = 'running' AND updated_at <= ?`, now, now, now-staleRunning); err != nil {
+		log.Error().Err(err).Msg("billing: requeue stale tasks")
+	}
+}
+
+// RunTasksOnce runs the due tasks (at most 20) and answers how many ran. Payments off: nothing runs (tasks wait). A
+// task of a subscription waits while an earlier task of the same subscription is queued, running or failed (review 2,
+// I2): a failed one holds the rest until staff retry it.
 func (s *Service) RunTasksOnce() int {
 	if s.pay == nil {
 		return 0
 	}
+	s.taskMu.Lock()
+	defer s.taskMu.Unlock()
+	s.requeueStale()
 	rows, err := s.db.Query(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks WHERE status = 'queued'
 		AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
 	if err != nil {
@@ -78,18 +97,30 @@ func (s *Service) RunTasksOnce() int {
 		due = append(due, t)
 	}
 	rows.Close()
+	ran := 0
 	for _, t := range due {
-		if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'`,
-			s.nowMs(), t.id); err != nil {
+		if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'
+			AND NOT EXISTS (SELECT 1 FROM provider_tasks e WHERE ? <> 0 AND e.subscription_id = ? AND e.id < ?
+				AND e.status IN ('queued', 'running', 'failed'))`,
+			s.nowMs(), t.id, t.subID, t.subID, t.id); err != nil {
 			log.Error().Err(err).Int64("task", t.id).Msg("billing: claim task")
 			continue
 		} else if n, _ := res.RowsAffected(); n == 0 {
 			continue
 		}
+		ran++
 		runErr := s.runTask(t)
 		s.settleTask(t, runErr)
 	}
-	return len(due)
+	return ran
+}
+
+// nudgeTasks asks RunBilling for a pass now (non-blocking; a pass already asked for is enough).
+func (s *Service) nudgeTasks() {
+	select {
+	case s.taskNudge <- struct{}{}:
+	default:
+	}
 }
 
 // settleTask records a task's attempt: done, queued again after its backoff, or failed.
@@ -118,6 +149,18 @@ func (s *Service) runTask(t providerTask) error {
 	defer cancel()
 	f := s.pay.fapi
 	pid := argInt(t.args, "periodic")
+	switch t.kind {
+	case "suspend", "activate", "cancel_open_invoice":
+		if t.subID != 0 { // the state our row wants now (review 2, I2): a stale task is a no-op
+			w, err := s.wantedCharge(t.subID, false)
+			if err != nil {
+				return err
+			}
+			if w.periodicID != 0 && w.stopped != (t.kind != "activate") {
+				return nil
+			}
+		}
+	}
 	switch t.kind {
 	case "suspend":
 		_, err := f.SetPeriodicStatus(ctx, pid, "suspended")
@@ -304,6 +347,42 @@ func (s *Service) RunBilling(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-s.taskNudge:
 		}
 	}
+}
+
+// RetryProviderTask is POST /api/admin/provider-tasks/{id}/retry: a failed task is queued again with fresh attempts
+// (ErrNotFound: no failed task with that id). Tasks read the wanted state from our row, so a retry never undoes a newer
+// choice.
+func (s *Service) RetryProviderTask(a Actor, id int64) error {
+	if err := s.requirePayments(false); err != nil {
+		return err
+	}
+	var kind string
+	if err := s.db.QueryRow(`SELECT kind FROM provider_tasks WHERE id = ? AND status = 'failed'`, id).Scan(&kind); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	now := s.nowMs()
+	if _, err := s.db.Exec(`UPDATE provider_tasks SET status = 'queued', attempts = 0, next_attempt_at = ?, updated_at = ? WHERE id = ? AND status = 'failed'`,
+		now, now, id); err != nil {
+		return err
+	}
+	s.logAudit(a.entry("payments.task_retried", "provider_task", id, kind, ""))
+	s.nudgeTasks()
+	return nil
+}
+
+func (s *Service) handleRetryProviderTask(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.RetryProviderTask(ActorOf(r), id); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

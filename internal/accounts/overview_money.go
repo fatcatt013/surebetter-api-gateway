@@ -48,9 +48,15 @@ func (s *Service) moneyAttention(now int64) ([]AttentionRow, error) {
 		return rows.Scan(&r.UserID, &r.Email, &r.Detail, &r.At, &r.PaymentID, &r.RefundID)
 	}
 	specs := []spec{
-		{"provider_task_failed", `SELECT COALESCE(s.user_id, 0), COALESCE(u.email, ''), t.kind || ' · ' || t.last_error, t.updated_at, 0, 0
+		// failed for good, or left running by a crash (review 2, I1; the next pass puts it back)
+		{"provider_task_failed", `SELECT COALESCE(s.user_id, 0), COALESCE(u.email, ''),
+				t.kind || ' · ' || CASE t.status WHEN 'running' THEN 'interrupted, running since ' || datetime(t.updated_at / 1000, 'unixepoch') ELSE t.last_error END,
+				t.updated_at, t.id
 			FROM provider_tasks t LEFT JOIN subscriptions s ON s.id = t.subscription_id LEFT JOIN users u ON u.id = s.user_id
-			WHERE t.status = 'failed' ORDER BY t.id DESC LIMIT ?`, []any{attentionPerKind}, plain},
+			WHERE t.status = 'failed' OR (t.status = 'running' AND t.updated_at <= ?) ORDER BY t.id DESC LIMIT ?`,
+			[]any{now - staleRunning, attentionPerKind}, func(rows *sql.Rows, r *AttentionRow) error {
+				return rows.Scan(&r.UserID, &r.Email, &r.Detail, &r.At, &r.TaskID)
+			}},
 		{"refund_unknown", `SELECT u.id, u.email, 'Refund ' || r.amount || ' Kč · ' ||
 				CASE r.status WHEN 'unknown' THEN 'outcome unknown' ELSE 'stuck requesting' END || ' · check FAPI', r.created_at, r.payment_id, r.id
 			FROM refunds r JOIN users u ON u.id = r.user_id

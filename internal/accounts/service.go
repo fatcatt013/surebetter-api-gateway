@@ -151,6 +151,8 @@ type Service struct {
 	mailPendMu          sync.Mutex                     // guards mailPending
 	mailPending         []pendingSettle                // sends whose settle write failed (mail.go)
 	mailWake            chan struct{}                  // wakeMailer → RunMailer
+	taskMu              sync.Mutex                     // one RunTasksOnce pass at a time
+	taskNudge           chan struct{}                  // nudgeTasks → RunBilling
 	appURL              string                         // SetAppURL: https://host for links in emails ("" = paths only)
 	mailFrom            string                         // SetMailSender: the sender the admin email card shows
 	brevoSecret         string                         // SetBrevoWebhookSecret: the delivery webhook's secret ("" = route off)
@@ -212,6 +214,7 @@ func NewService(db *sql.DB, now func() time.Time) *Service {
 		tickets:             newTickets(30*time.Second, now),
 		mailer:              LogMailer{},
 		mailWake:            make(chan struct{}, 1),
+		taskNudge:           make(chan struct{}, 1),
 	}
 }
 

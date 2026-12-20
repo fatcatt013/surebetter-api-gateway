@@ -206,7 +206,7 @@ func (s *Service) processFormAction(event string, id int64) (string, error) {
 	case "resumed":
 		var ours bool // our own suspend has not run yet: the template is still active only because of that
 		if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM provider_tasks WHERE subscription_id = ? AND kind = 'suspend'
-			AND status IN ('queued', 'running'))`, sub.id).Scan(&ours); err != nil {
+			AND (status = 'queued' OR (status = 'running' AND updated_at > ?)))`, sub.id, s.nowMs()-staleRunning).Scan(&ours); err != nil {
 			return "", err
 		}
 		if ours {

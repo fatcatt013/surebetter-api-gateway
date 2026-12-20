@@ -1,6 +1,8 @@
 package accounts
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -276,5 +278,121 @@ func TestReview2I4_RenewalAmountMismatchFlagged(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("amount_mismatch not in Needs attention")
+	}
+}
+
+// flaky fails the next n periodic status writes (suspend / activate) like a FAPI outage.
+type flaky struct {
+	billingProvider
+	statusFails int
+	statuses    []string // every status write that reached FAPI
+}
+
+func (f *flaky) SetPeriodicStatus(ctx context.Context, id int64, status string) (fapi.PeriodicInvoice, error) {
+	if f.statusFails > 0 {
+		f.statusFails--
+		return fapi.PeriodicInvoice{}, errors.New("fapi: HTTP 503")
+	}
+	f.statuses = append(f.statuses, status)
+	return f.billingProvider.SetPeriodicStatus(ctx, id, status)
+}
+
+// I2: cancel → the suspend fails → resume → the old suspend retries: it must not undo the resume.
+func TestReview2I2_OldSuspendNeverUndoesAResume(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, pid := e.paidSubscription(t, "i2@example.com")
+	f := &flaky{billingProvider: e.s.pay.fapi, statusFails: 1}
+	e.s.pay.fapi = f
+	if _, err := e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce() // the suspend fails and waits 30 s
+	if _, err := e.s.ResumeSubscription(p); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce() // the activate waits behind the suspend
+	e.clk.advance(time.Minute)
+	e.s.RunTasksOnce()
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "active" {
+		t.Fatalf("template %q after cancel, failed suspend, resume (writes %v): the newer choice wins", st, f.statuses)
+	}
+	var open int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE status <> 'done'`).Scan(&open)
+	if open != 0 || len(f.statuses) != 1 || f.statuses[0] != "active" {
+		t.Fatalf("tasks left %d, writes %v: the stale suspend is a no-op", open, f.statuses)
+	}
+}
+
+// I2: a later task of a subscription waits while an earlier one is queued, running or failed.
+func TestReview2I2_TasksOfASubscriptionRunInOrder(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	_, sv, pid := e.paidSubscription(t, "i2order@example.com")
+	e.s.queueTask(e.s.db, "suspend", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "activate", sv.ID, map[string]any{"periodic": pid})
+	e.s.db.Exec(`UPDATE provider_tasks SET status = 'failed' WHERE kind = 'suspend'`)
+	if n := e.s.RunTasksOnce(); n != 0 {
+		t.Fatalf("ran %d: the activate waits behind the failed suspend", n)
+	}
+	var taskID int64
+	e.s.db.QueryRow(`SELECT id FROM provider_tasks WHERE kind = 'suspend'`).Scan(&taskID)
+	if err := e.s.RetryProviderTask(Actor{Email: "owner@example.com", Role: StaffOwner}, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.s.RunTasksOnce(); n != 2 {
+		t.Fatalf("ran %d after the retry, want 2", n)
+	}
+}
+
+// I1: a task a crash left running is put back after 2 minutes, shown meanwhile, and a stale running suspend is not
+// "ours" for a FAPI-side resume.
+func TestReview2I1_StaleRunningTasksAreRequeued(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "i1@example.com")
+	e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"})
+	e.s.db.Exec(`UPDATE provider_tasks SET status = 'running', updated_at = ?`, e.s.nowMs())
+	e.clk.advance(3 * time.Minute)
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	found := false
+	for _, r := range rows {
+		found = found || (r.Kind == "provider_task_failed" && r.TaskID != 0)
+	}
+	if !found {
+		t.Fatalf("stale running task not in Needs attention: %+v", rows)
+	}
+	// The customer resumed on FAPI's page meanwhile (template active): our crashed suspend is not "ours" any more.
+	e.s.db.Exec(`UPDATE subscriptions SET cancel_at = cancel_at WHERE id = ?`, sv.ID)
+	if out, err := e.s.processFormAction("resumed", pid); err != nil || out != "applied" {
+		t.Fatalf("FAPI-side resume with a stale running suspend: %q %v", out, err)
+	}
+	e.s.RunTasksOnce()
+	var left int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE status = 'running'`).Scan(&left)
+	if left != 0 {
+		t.Fatalf("%d tasks still running after a pass", left)
+	}
+}
+
+// Minor 3: a refund request runs only its own credit note, never the whole task queue.
+func TestReview2M3_RefundRunsOnlyItsCreditNote(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	a := testActor(t, e.s)
+	p, _, pid := e.paidSubscription(t, "m3@example.com")
+	e.s.queueTask(e.s.db, "suspend", 0, map[string]any{"periodic": pid})
+	r, err := e.s.RefundPayment(a, paymentOf(t, e, p.UserID), RefundInput{Amount: 100, Reason: "service_issue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _ = e.s.refundView(r.ID); r.CreditNoteNo == "" {
+		t.Fatal("the refund's credit note is made at once")
+	}
+	var st string
+	e.s.db.QueryRow(`SELECT status FROM provider_tasks WHERE kind = 'suspend'`).Scan(&st)
+	if st != "queued" || e.periodicStatus(t, pid) != "active" {
+		t.Fatalf("unrelated suspend task %q: a refund request must not run the queue", st)
 	}
 }

@@ -58,6 +58,7 @@ type AttentionRow struct {
 	At        int64  `json:"at"`
 	PaymentID int64  `json:"payment_id,omitempty"`
 	RefundID  int64  `json:"refund_id,omitempty"`
+	TaskID    int64  `json:"task_id,omitempty"`
 }
 
 const attentionWindow = 48 * time.Hour
