@@ -211,3 +211,118 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 	}
 	return "applied", co.userID, s.mailPaid(tx, co.userID, email, plan.Name, pi)
 }
+
+// subRow is a subscription found by its FAPI periodic invoice (ended ones included: the newest).
+type subRow struct {
+	id, userID, planID int64
+	state, period      string
+	price              int64
+	end, cancelAt      sql.NullInt64
+	trialEnd, endedAt  sql.NullInt64
+	pendingPlan        sql.NullInt64
+	pendingPeriod      sql.NullString
+	pendingPrice       sql.NullInt64
+}
+
+const subCols = `id, user_id, plan_id, state, COALESCE(period, ''), COALESCE(price, 0), current_period_end, cancel_at, trial_end,
+	ended_at, pending_plan_id, pending_period, pending_price`
+
+func scanSub(sc scanner) (subRow, error) {
+	var r subRow
+	err := sc.Scan(&r.id, &r.userID, &r.planID, &r.state, &r.period, &r.price, &r.end, &r.cancelAt, &r.trialEnd, &r.endedAt,
+		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice)
+	return r, err
+}
+
+// subByProviderRef is the subscription whose FAPI periodic invoice is ref (ErrNotFound: none).
+func subByProviderRef(q querier, ref string) (subRow, error) {
+	if ref == "" {
+		return subRow{}, ErrNotFound
+	}
+	r, err := scanSub(q.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE provider_ref = ? ORDER BY id DESC LIMIT 1`, ref))
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// applyRenewal applies paid renewal pi to sub (Decision 10): the period runs from the old end (a trial's end on
+// conversion), a pending change is applied, past due recovers, the payment row an earlier failure wrote becomes paid.
+// An ended subscription is not revived: recorded paid_after_end ("flagged"). A renewal paid after a cancel moves
+// cancel_at to the new end (charged_after_cancel).
+func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, int64, error) {
+	now := s.nowMs()
+	subID := sql.NullInt64{Int64: sub.id, Valid: true}
+	var email string
+	if err := tx.QueryRow(`SELECT email FROM users WHERE id = ?`, sub.userID).Scan(&email); err != nil {
+		return "", 0, err
+	}
+	var payID int64
+	var payStatus string
+	err := tx.QueryRow(`SELECT id, status FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &payStatus)
+	switch {
+	case err == nil && payStatus != "failed" && payStatus != "pending":
+		return "duplicate", 0, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return "", 0, err
+	}
+	if sub.endedAt.Valid {
+		if payID != 0 {
+			_, err := tx.Exec(`UPDATE payments SET status = 'paid', flag = 'paid_after_end', paid_at = ?, updated_at = ? WHERE id = ?`, now, now, payID)
+			return "flagged", sub.userID, err
+		}
+		_, err := s.insertPayment(tx, sub.userID, subID, sql.NullInt64{}, "renewal", sub.planID, sub.period, pi, "paid_after_end")
+		return "flagged", sub.userID, err
+	}
+	base := sub.end.Int64
+	if sub.state == StateTrialing && sub.trialEnd.Valid {
+		base = sub.trialEnd.Int64
+	}
+	planID, period, price := sub.planID, sub.period, sub.price
+	changed := sub.pendingPlan.Valid || sub.pendingPeriod.Valid
+	if sub.pendingPlan.Valid {
+		planID = sub.pendingPlan.Int64
+	}
+	if sub.pendingPeriod.Valid {
+		period = sub.pendingPeriod.String
+	}
+	if sub.pendingPrice.Valid {
+		price = sub.pendingPrice.Int64
+	}
+	newEnd := periodEnd(base, period)
+	flag := ""
+	cancelAt := sub.cancelAt
+	if cancelAt.Valid {
+		flag, cancelAt = "charged_after_cancel", sql.NullInt64{Int64: newEnd, Valid: true}
+	}
+	if _, err := tx.Exec(`UPDATE subscriptions SET state = 'active', plan_id = ?, period = ?, price = ?, current_period_end = ?,
+			cancel_at = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, renewals = renewals + 1, updated_at = ?
+		WHERE id = ?`, planID, period, price, newEnd, cancelAt, now, sub.id); err != nil {
+		return "", 0, err
+	}
+	kind := "renewed"
+	if sub.state == StateTrialing {
+		kind = "converted"
+	}
+	if err := s.subscriptionEvent(tx, sub.id, sub.userID, kind, 0, map[string]any{"invoice": pi.inv.ID, "until": newEnd,
+		"plan_id": planID, "period": period, "price": price, "changed": changed}); err != nil {
+		return "", 0, err
+	}
+	if payID != 0 {
+		if _, err := tx.Exec(`UPDATE payments SET status = 'paid', amount = ?, method = ?, provider_document_id = ?, invoice_no = ?,
+				flag = ?, paid_at = ?, updated_at = ? WHERE id = ?`, pi.amount(), pi.method(), nullID(pi.docID), pi.docNo, flag, now, now, payID); err != nil {
+			return "", 0, err
+		}
+	} else if _, err := s.insertPayment(tx, sub.userID, subID, sql.NullInt64{}, "renewal", planID, period, pi, flag); err != nil {
+		return "", 0, err
+	}
+	name, err := planName(tx, planID)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "subscription.renewed", TargetKind: "user",
+		TargetID: sub.userID, TargetLabel: email, Detail: fmt.Sprintf("%s · %s · until %s", name, kc(pi.amount()), czDate(newEnd))}); err != nil {
+		return "", 0, err
+	}
+	return "applied", sub.userID, s.mailPaid(tx, sub.userID, email, name, pi)
+}

@@ -1,8 +1,10 @@
 package accounts
 
 import (
+	"database/sql"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/surebetter/api-gateway/internal/fapi"
 )
@@ -148,5 +150,134 @@ func TestFirstPayment_ReplacesFreeTime(t *testing.T) {
 	e.s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND state = 'cancelled' AND ended_at IS NOT NULL`, p.UserID).Scan(&ended)
 	if sub, _ := e.s.Subscription(p.UserID); ended != 1 || sub.State != StateActive || sub.PlanName != "Pro" {
 		t.Fatalf("free time not replaced: ended %d sub %+v", ended, sub)
+	}
+}
+
+// subscribed gives p a paid live monthly subscription with provider_ref periodic (through applyFirstPayment).
+func (e *billingEnv) subscribed(t *testing.T, p Principal, plan string, periodic, invoice int64, trial bool) *SubscriptionView {
+	t.Helper()
+	st, err := e.s.CreateCheckout(p, CheckoutInput{Plan: plan, Period: PeriodMonthly, Trial: trial, Consent: true, Billing: testBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	co, _ := checkoutByToken(e.s.db, st.Token)
+	e.applyFirst(t, st.Token, paidInv(invoice, periodic, 90, float64(co.amountDue)))
+	sub, _ := e.s.Subscription(p.UserID)
+	return sub
+}
+
+func (e *billingEnv) applyRenew(t *testing.T, pi paidInvoice) string {
+	t.Helper()
+	tx, _ := e.s.db.Begin()
+	defer tx.Rollback()
+	sub, err := subByProviderRef(tx, pi.periodic())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := e.s.applyRenewal(tx, pi, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	return out
+}
+
+func TestRenewal_ExtendsFromThePeriodEnd(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "renew@example.com")
+	sub := e.subscribed(t, p, "live", 910, 1001, false)
+	end := *sub.CurrentPeriodEnd
+	e.clk.advance(31 * 24 * time.Hour) // paid a little after the end
+	if out := e.applyRenew(t, paidInv(1002, 910, 90, 1990)); out != "applied" {
+		t.Fatalf("outcome %q", out)
+	}
+	sub, _ = e.s.Subscription(p.UserID)
+	if *sub.CurrentPeriodEnd != periodEnd(end, PeriodMonthly) || sub.State != StateActive {
+		t.Fatalf("end %v, want end + 1 month from the old end (never from now)", time.UnixMilli(*sub.CurrentPeriodEnd))
+	}
+	var kind string
+	var renewals int
+	e.s.db.QueryRow(`SELECT kind FROM payments WHERE provider_invoice_id = 1002`).Scan(&kind)
+	e.s.db.QueryRow(`SELECT renewals FROM subscriptions WHERE id = ?`, sub.ID).Scan(&renewals)
+	if kind != "renewal" || renewals != 1 {
+		t.Fatalf("kind %q renewals %d", kind, renewals)
+	}
+}
+
+func TestRenewal_TrialConverts(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "convert@example.com")
+	sub := e.subscribed(t, p, "pro", 911, 1101, true)
+	trialEndAt := *sub.TrialEnd
+	e.clk.advance(8 * 24 * time.Hour)
+	e.applyRenew(t, paidInv(1102, 911, 90, 3990))
+	sub, _ = e.s.Subscription(p.UserID)
+	if sub.State != StateActive || *sub.CurrentPeriodEnd != periodEnd(trialEndAt, PeriodMonthly) || *sub.TrialEnd != trialEndAt {
+		t.Fatalf("converted = %+v", sub)
+	}
+}
+
+func TestRenewal_AppliesThePendingChange(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "down@example.com")
+	sub := e.subscribed(t, p, "pro", 912, 1201, false)
+	e.s.db.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = 'monthly', pending_price = 1990 WHERE id = ?`,
+		e.planID(t, "live"), sub.ID)
+	e.clk.advance(31 * 24 * time.Hour)
+	e.applyRenew(t, paidInv(1202, 912, 90, 1990))
+	sub, _ = e.s.Subscription(p.UserID)
+	var pending sql.NullInt64
+	e.s.db.QueryRow(`SELECT pending_plan_id FROM subscriptions WHERE id = ?`, sub.ID).Scan(&pending)
+	if sub.PlanName != "Live" || *sub.Price != 1990 || pending.Valid {
+		t.Fatalf("pending change not applied: %+v pending %v", sub, pending)
+	}
+}
+
+func TestRenewal_RecoversAFailedPayment(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "recover@example.com")
+	sub := e.subscribed(t, p, "live", 913, 1301, false)
+	e.s.db.Exec(`UPDATE subscriptions SET state = 'past_due' WHERE id = ?`, sub.ID)
+	e.s.db.Exec(`INSERT INTO payments (user_id, subscription_id, kind, amount, status, provider_invoice_id, retries, created_at, updated_at)
+		VALUES (?, ?, 'renewal', 1990, 'failed', 1302, 2, 1, 1)`, p.UserID, sub.ID)
+	e.clk.advance(33 * 24 * time.Hour)
+	e.applyRenew(t, paidInv(1302, 913, 90, 1990))
+	var status string
+	var n int
+	e.s.db.QueryRow(`SELECT status, (SELECT COUNT(*) FROM payments WHERE provider_invoice_id = 1302) FROM payments WHERE provider_invoice_id = 1302`).Scan(&status, &n)
+	sub, _ = e.s.Subscription(p.UserID)
+	if status != "paid" || n != 1 || sub.State != StateActive {
+		t.Fatalf("recovery: payment %q (%d rows), state %q", status, n, sub.State)
+	}
+}
+
+func TestRenewal_OddMoney(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "late@example.com")
+	sub := e.subscribed(t, p, "live", 914, 1401, false)
+	e.s.db.Exec(`UPDATE subscriptions SET cancel_at = current_period_end WHERE id = ?`, sub.ID)
+	e.clk.advance(31 * 24 * time.Hour)
+	e.applyRenew(t, paidInv(1402, 914, 90, 1990))
+	var flag string
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 1402`).Scan(&flag)
+	sub2, _ := e.s.Subscription(p.UserID)
+	if flag != "charged_after_cancel" || *sub2.CancelAt != *sub2.CurrentPeriodEnd {
+		t.Fatalf("charged after cancel: flag %q, cancel_at must move to the new end", flag)
+	}
+	e.s.db.Exec(`UPDATE subscriptions SET state = 'expired', ended_at = 5 WHERE id = ?`, sub.ID)
+	if out := e.applyRenew(t, paidInv(1403, 914, 90, 1990)); out != "flagged" {
+		t.Fatalf("paid after end: %q", out)
+	}
+	e.s.db.QueryRow(`SELECT flag FROM payments WHERE provider_invoice_id = 1403`).Scan(&flag)
+	if flag != "paid_after_end" {
+		t.Fatalf("flag %q", flag)
+	}
+	if sub3, _ := e.s.Subscription(p.UserID); sub3 != nil {
+		t.Fatal("a payment for an ended subscription must not grant")
 	}
 }
