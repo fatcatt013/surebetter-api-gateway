@@ -62,6 +62,9 @@ func (s *Service) Handler() http.Handler {
 	staff(PermCustomersView, "GET /api/admin/plans", s.handleListPlans)
 	staff(PermPlans, "POST /api/admin/plans", s.handleCreatePlan)
 	staff(PermPlans, "PUT /api/admin/plans/{id}/offers", s.handleSetPlanOffers)
+	staff(PermCustomersView, "GET /api/admin/coupons", s.handleListCoupons)
+	staff(PermPlans, "POST /api/admin/coupons", s.handleCreateCoupon)
+	staff(PermPlans, "PUT /api/admin/coupons/{id}", s.handleUpdateCoupon)
 	staff(PermPlans, "PUT /api/admin/plans/{id}", s.handleUpdatePlan)
 	staff(PermPlans, "PUT /api/admin/plans/order", s.handleReorderPlans) // more specific than plans/{id}
 	staff(PermPlans, "POST /api/admin/plans/{id}/archive", s.handleArchivePlan(true))

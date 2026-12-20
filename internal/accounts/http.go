@@ -311,6 +311,7 @@ func writeServiceError(w http.ResponseWriter, err error) {
 	var wrong *CodeWrongError
 	var soon *TooSoonError
 	var unverified *UnverifiedError
+	var coupon *CouponError
 	switch {
 	case errors.As(err, &locked):
 		secs := int(math.Ceil(locked.RetryAfter.Seconds()))
@@ -318,6 +319,8 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "locked", "retry_after": secs})
 	case errors.As(err, &inv):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invite_invalid", "reason": inv.Status})
+	case errors.As(err, &coupon):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "coupon_invalid", "reason": coupon.Reason})
 	case errors.As(err, &field):
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_value", "field": field.Field})
 	case errors.As(err, &wrong):
