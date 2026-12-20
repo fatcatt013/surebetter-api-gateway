@@ -756,7 +756,9 @@ var migrations = []string{
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
 	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one). billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
-	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon and a renewal count;
+	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon, a renewal count
+	// and what the issued next invoice charges as far as we know (open_inv_*: what update_open_invoice last wrote to FAPI, open_inv_id =
+	// that invoice; or, open_inv_id NULL, what an invoice issued before a change of ours charged; cleared at each renewal);
 	// provider_ref (FAPI periodic invoice id) becomes unique when set. Users gain billing details (JSON) and the FAPI
 	// client id. Settings: issuer, series and card gateway are placeholders until the owner's company exists (P0-4).
 	`CREATE TABLE coupons (
@@ -922,6 +924,10 @@ var migrations = []string{
 	ALTER TABLE subscriptions ADD COLUMN first_paid_at INTEGER;
 	ALTER TABLE subscriptions ADD COLUMN coupon_id INTEGER REFERENCES coupons (id);
 	ALTER TABLE subscriptions ADD COLUMN renewals INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE subscriptions ADD COLUMN open_inv_plan_id INTEGER REFERENCES plans (id);
+	ALTER TABLE subscriptions ADD COLUMN open_inv_period TEXT CHECK (open_inv_period IS NULL OR open_inv_period IN ('monthly', 'quarterly'));
+	ALTER TABLE subscriptions ADD COLUMN open_inv_price INTEGER;
+	ALTER TABLE subscriptions ADD COLUMN open_inv_id INTEGER;
 	CREATE UNIQUE INDEX subscriptions_provider ON subscriptions (provider_ref) WHERE provider_ref <> '';
 	ALTER TABLE users ADD COLUMN billing_json TEXT NOT NULL DEFAULT '';
 	ALTER TABLE users ADD COLUMN provider_client_id INTEGER;

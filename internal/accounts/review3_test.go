@@ -249,3 +249,209 @@ func TestReview3N3_UpgradeEditsTheIssuedInvoice(t *testing.T) {
 		t.Fatalf("renewal: plan %d price %d flag %q", got.planID, got.price, e.payFlag(t, inv))
 	}
 }
+
+// proSub pays a Pro monthly checkout (3 990) and returns it with its periodic id and period end.
+func (e *billingEnv) proSub(t *testing.T, email string) (Principal, int64, int64) {
+	t.Helper()
+	p := e.customer(t, email)
+	st, err := e.s.CreateCheckout(p, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.payCheckout(t, st)
+	sub := e.subRowOf(t, p.UserID)
+	e.s.RunTasksOnce()
+	return p, sub.periodicID(), sub.end.Int64
+}
+
+// dropTasks deletes the queued tasks of kind (FAPI never got them in time).
+func (e *billingEnv) dropTasks(kind string) {
+	e.s.db.Exec(`DELETE FROM provider_tasks WHERE kind = ? AND status = 'queued'`, kind)
+}
+
+// N4 (a), the reviewer's V3: the issued invoice was edited to the change and its charge day has come: Keep plan and
+// another change answer renewal_pending; the renewal grants the change it charged.
+func TestReview3N4_KeepPlanOnChargeDayAfterAnEdit(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.mapLiveQuarterly(t)
+	p, pid, end := e.proSub(t, "n4a@example.com")
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if total, _ := e.fake.InvoiceTotal(open); total != 1990 {
+		t.Fatalf("issued invoice %d, want Live's 1 990", total)
+	}
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - time.Minute) // the charge day
+	if err := e.s.CancelPendingChange(p); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("Keep plan on the charge day: %v, want renewal_pending", err)
+	}
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodQuarterly}); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("another change on the charge day: %v, want renewal_pending", err)
+	}
+	if _, err := e.s.ChangeQuote(p, ChangeInput{Plan: "live", Period: PeriodQuarterly}); !errors.Is(err, ErrRenewalPending) {
+		t.Fatalf("its quote: %v, want renewal_pending", err)
+	}
+	e.clk.advance(time.Minute)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || got.price != 1990 || got.pendingPlan.Valid || e.payFlag(t, inv) != "" {
+		t.Fatalf("renewal: plan %d price %d pending %v flag %q: 1 990 Kč buys Live", got.planID, got.price, got.pendingPlan, e.payFlag(t, inv))
+	}
+	if got.openPrice.Valid {
+		t.Fatal("the open invoice record outlives its renewal")
+	}
+}
+
+// N4 (b)+(c): Keep plan while the edited invoice can still be edited queues the revert; when the revert does not reach
+// FAPI, the renewal grants what the invoice charged (the recorded edit) and keeps the customer's choice for the next
+// renewal, flagged change_not_charged. That next renewal charges and grants it.
+func TestReview3N4_KeepPlanRevertTooLateGrantsWhatWasCharged(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, pid, end := e.proSub(t, "n4b@example.com")
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if rec := e.subRowOf(t, p.UserID); !rec.openID.Valid || rec.openID.Int64 != open || rec.openPrice.Int64 != 1990 {
+		t.Fatalf("record %+v after the edit", rec)
+	}
+	e.clk.advance(2 * 24 * time.Hour)
+	if err := e.s.CancelPendingChange(p); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE kind = 'update_open_invoice' AND status = 'queued'`).Scan(&n)
+	if n != 1 {
+		t.Fatalf("%d open-invoice edits queued by Keep plan, want 1", n)
+	}
+	e.dropTasks("update_open_invoice")
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs()) * time.Millisecond)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || got.price != 1990 || e.payFlag(t, inv) != "change_not_charged" {
+		t.Fatalf("renewal: plan %d price %d flag %q: 1 990 Kč was charged for Live", got.planID, got.price, e.payFlag(t, inv))
+	}
+	if !got.pendingPlan.Valid || got.pendingPlan.Int64 != e.planID(t, "pro") || got.pendingPrice.Int64 != 3990 {
+		t.Fatalf("pending %+v: Pro (the kept plan) waits for the next renewal", got)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(got.end.Int64-e.s.nowMs()) * time.Millisecond)
+	inv2, _ := e.fake.Renew(pid)
+	got = e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "pro") || got.price != 3990 || got.pendingPlan.Valid || e.payFlag(t, inv2) != "" {
+		t.Fatalf("2nd renewal: plan %d price %d flag %q", got.planID, got.price, e.payFlag(t, inv2))
+	}
+}
+
+// N4 (c), the reviewer's V4: a first change edits the issued invoice; a second one, deferred (1 day left, the charge
+// tomorrow), reverts it so the invoice charges the current plan; the renewal grants that, the second change follows.
+func TestReview3N4_SecondChangeRevertsTheEditedInvoice(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.mapLiveQuarterly(t)
+	p, pid, end := e.proSub(t, "n4c@example.com")
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 30*time.Hour)
+	q, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodQuarterly})
+	if err != nil || !q.Deferred {
+		t.Fatalf("second change %+v %v: deferred", q.ChangeQuote, err)
+	}
+	e.s.RunTasksOnce()
+	if total, _ := e.fake.InvoiceTotal(open); total != 3990 {
+		t.Fatalf("issued invoice %d after the deferred change, want the current Pro 3 990", total)
+	}
+	e.clk.advance(time.Duration(end-e.s.nowMs()) * time.Millisecond)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "pro") || got.price != 3990 || e.payFlag(t, inv) != "" ||
+		!got.pendingPeriod.Valid || got.pendingPeriod.String != PeriodQuarterly {
+		t.Fatalf("renewal: plan %d price %d flag %q pending %v", got.planID, got.price, e.payFlag(t, inv), got.pendingPeriod)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(got.end.Int64-e.s.nowMs()) * time.Millisecond)
+	inv2, _ := e.fake.Renew(pid)
+	got = e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || got.period != PeriodQuarterly || got.price != 5070 || e.payFlag(t, inv2) != "" {
+		t.Fatalf("2nd renewal: plan %d %s price %d flag %q", got.planID, got.period, got.price, e.payFlag(t, inv2))
+	}
+}
+
+// N4 (b), V4 when the revert never reaches FAPI: the invoice still charges the first change, so that is granted; the
+// deferred change stays pending; flagged.
+func TestReview3N4_SecondChangeRevertLostGrantsTheFirst(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.mapLiveQuarterly(t)
+	p, pid, end := e.proSub(t, "n4d@example.com")
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	e.fake.IssueNext(pid, pragueDay(end))
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 30*time.Hour)
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodQuarterly}); err != nil {
+		t.Fatal(err)
+	}
+	e.dropTasks("update_open_invoice")
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs()) * time.Millisecond)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || got.period != PeriodMonthly || got.price != 1990 || e.payFlag(t, inv) != "change_not_charged" ||
+		!got.pendingPeriod.Valid || got.pendingPeriod.String != PeriodQuarterly {
+		t.Fatalf("renewal: plan %d %s price %d flag %q pending %v", got.planID, got.period, got.price, e.payFlag(t, inv), got.pendingPeriod)
+	}
+}
+
+// N3 + N4 (b): an upgrade paid on the charge day reaches the issued invoice too late: the renewal charged Live, so it
+// grants Live for the new period and keeps Pro for the next renewal (flagged), never Pro for 1 990 Kč.
+func TestReview3N4_UpgradePaidTooLateGrantsWhatWasCharged(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "n4e@example.com") // live 1 990
+	end := *sv.CurrentPeriodEnd
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 25*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	res, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly})
+	if err != nil || res.Checkout == nil {
+		t.Fatalf("change %+v %v", res, err)
+	}
+	e.clk.advance(24 * time.Hour) // paid on the charge day
+	if _, err := e.fake.PayPath(res.Checkout.PayURL[strings.LastIndex(res.Checkout.PayURL, "/")+1:]); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if total, _ := e.fake.InvoiceTotal(open); total != 1990 {
+		t.Fatalf("issued invoice %d: an edit on the charge day does not count", total)
+	}
+	e.clk.advance(time.Hour)
+	inv, _ := e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || got.price != 1990 || e.payFlag(t, inv) != "change_not_charged" {
+		t.Fatalf("renewal: plan %d price %d flag %q: 1 990 Kč buys Live", got.planID, got.price, e.payFlag(t, inv))
+	}
+	if !got.pendingPlan.Valid || got.pendingPlan.Int64 != e.planID(t, "pro") || got.pendingPrice.Int64 != 3990 {
+		t.Fatalf("pending %+v: Pro follows at the next renewal", got)
+	}
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(got.end.Int64-e.s.nowMs()) * time.Millisecond)
+	inv2, _ := e.fake.Renew(pid)
+	got = e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "pro") || got.price != 3990 || e.payFlag(t, inv2) != "" {
+		t.Fatalf("2nd renewal: plan %d price %d flag %q", got.planID, got.price, e.payFlag(t, inv2))
+	}
+}

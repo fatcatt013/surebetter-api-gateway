@@ -241,6 +241,9 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	if planID == sub.planID {
 		return nil, ErrSamePlan
 	}
+	if err := noteOpenCharge(tx, sub); err != nil { // review 3, N4: what an invoice issued before charges
+		return nil, err
+	}
 	if when == "now" { // an earlier pending change is dropped: "now" is the newer choice (review 2, minor 15)
 		if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL,
 			pending_from = NULL, updated_at = ? WHERE id = ?`, planID, s.nowMs(), sub.id); err != nil {
@@ -283,7 +286,7 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 			WHERE id = ?`, planID, sub.period, price, from, s.nowMs(), sub.id); err != nil {
 			return nil, err
 		}
-		if err := s.queueTemplateEdit(tx, sub, name, sub.period, price, false, tm.editOpen); err != nil {
+		if err := s.queueTemplateEdit(tx, sub, name, sub.period, price, false, true); err != nil { // review 3, N4 c
 			return nil, err
 		}
 		if err := s.subscriptionEvent(tx, sub.id, userID, "change_scheduled", a.ID, map[string]any{"plan_id": planID, "price": price, "note": note}); err != nil {

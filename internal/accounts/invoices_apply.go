@@ -411,16 +411,23 @@ type subRow struct {
 	firstPaid          sql.NullInt64
 	couponID           sql.NullInt64
 	providerRef        int64 // the FAPI periodic invoice id (0 = none)
+	// What the issued next invoice charges as far as we know (review 3, N4): what update_open_invoice last wrote to
+	// FAPI (openID = that invoice), or, openID NULL, what an invoice issued before a change of ours charged.
+	openPlan   sql.NullInt64
+	openPeriod sql.NullString
+	openPrice  sql.NullInt64
+	openID     sql.NullInt64
 }
 
 const subCols = `id, user_id, plan_id, state, COALESCE(period, ''), COALESCE(price, 0), current_period_end, cancel_at, trial_end,
 	ended_at, pending_plan_id, pending_period, pending_price, pending_from, first_paid_at, coupon_id,
-	CAST(COALESCE(NULLIF(provider_ref, ''), '0') AS INTEGER)`
+	CAST(COALESCE(NULLIF(provider_ref, ''), '0') AS INTEGER), open_inv_plan_id, open_inv_period, open_inv_price, open_inv_id`
 
 func scanSub(sc scanner) (subRow, error) {
 	var r subRow
 	err := sc.Scan(&r.id, &r.userID, &r.planID, &r.state, &r.period, &r.price, &r.end, &r.cancelAt, &r.trialEnd, &r.endedAt,
-		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.pendingFrom, &r.firstPaid, &r.couponID, &r.providerRef)
+		&r.pendingPlan, &r.pendingPeriod, &r.pendingPrice, &r.pendingFrom, &r.firstPaid, &r.couponID, &r.providerRef,
+		&r.openPlan, &r.openPeriod, &r.openPrice, &r.openID)
 	return r, err
 }
 
@@ -476,57 +483,93 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 		return "flagged", sub.userID, err
 	}
 	base := renewalBase(sub)
-	planID, period, price := sub.planID, sub.period, sub.price
+	// What the renewal grants is what this invoice charged (review 2 C1, review 3 N4):
+	//  1. what our row wants for this renewal (the pending change due now, else the current plan), when the invoice
+	//     proves it (invoiceCharges; the current plan by the amount alone);
+	//  2. else what update_open_invoice last wrote to this invoice, or what an invoice issued before our last change
+	//     charged (open_inv_*, the invoice id NULL), when the invoice proves that;
+	//  3. else the current plan, as before: flagged change_not_charged when a due change was not charged, else
+	//     amount_mismatch when the amount differs.
+	// When 2 or 3 grants something else than what the row wants, what it wants stays pending for the next renewal (the
+	// template carries it) and the payment is flagged change_not_charged.
+	cur := charge{sub.planID, sub.period, sub.price}
+	want := renewalWant(sub)
 	hasPending := sub.pendingPlan.Valid || sub.pendingPeriod.Valid
-	changed, flag := false, ""
-	if hasPending {
-		// The pending change is applied only when this invoice charged it (review 2, C1): FAPI issues the next invoice
-		// 7 days ahead, so a template edited later does not reach it.
-		pPlan, pPeriod, pPrice := planID, period, price
-		if sub.pendingPlan.Valid {
-			pPlan = sub.pendingPlan.Int64
+	got, proven := cur, false
+	if want == cur {
+		proven = absDiff(pi.amount(), cur.price) <= 1
+	} else {
+		var err error
+		if proven, err = s.invoiceCharges(tx, pi, want.planID, want.period, want.price, cur.price); err != nil {
+			return "", 0, err
 		}
-		if sub.pendingPeriod.Valid {
-			pPeriod = sub.pendingPeriod.String
-		}
-		if sub.pendingPrice.Valid {
-			pPrice = sub.pendingPrice.Int64
-		}
-		proven, err := s.invoiceCharges(tx, pi, pPlan, pPeriod, pPrice, price)
+	}
+	if proven {
+		got = want
+	} else if sub.openPrice.Valid && sub.openPlan.Valid && sub.openPeriod.Valid && (!sub.openID.Valid || sub.openID.Int64 == pi.inv.ID) {
+		rec := charge{sub.openPlan.Int64, sub.openPeriod.String, sub.openPrice.Int64}
+		ok, err := s.invoiceCharges(tx, pi, rec.planID, rec.period, rec.price, want.price)
 		if err != nil {
 			return "", 0, err
 		}
-		switch {
-		case proven:
-			planID, period, price, changed = pPlan, pPeriod, pPrice, true
-		case !pendingDeferred(sub):
-			flag = "change_not_charged" // renewed as it was charged; the change waits for the next invoice
+		if ok {
+			got, proven = rec, true
 		}
 	}
-	if !changed && flag == "" && absDiff(pi.amount(), price) > 1 {
+	flag := ""
+	switch {
+	case got != want:
+		flag = "change_not_charged" // granted as charged; what the row wants waits for the next invoice
+	case !proven:
 		flag = "amount_mismatch" // granted (FAPI charged what its template says), staff check (review 2, I4)
 	}
+	planID, period, price := got.planID, got.period, got.price
 	newEnd := renewEnd(renewalAnchor(sub), base, period)
 	cancelAt := sub.cancelAt
 	if cancelAt.Valid {
 		flag, cancelAt = "charged_after_cancel", sql.NullInt64{Int64: newEnd, Valid: true}
 	}
-	pendingSQL := `pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,`
-	if !changed {
-		pendingSQL = ``
+	// pending afterwards: cleared when the due change was granted; set to what the row wanted when that was the current
+	// plan but the invoice charged something else; else kept (a deferred change, or a due one not charged).
+	pendingSQL, pendingArgs := ``, []any{}
+	stillPending := hasPending
+	switch {
+	case got == want && hasPending && want != cur:
+		pendingSQL, stillPending = `pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,`, false
+	case got != want && !hasPending:
+		pendingSQL, pendingArgs, stillPending = `pending_plan_id = ?, pending_period = ?, pending_price = ?, pending_from = ?,`,
+			[]any{want.planID, want.period, want.price, newEnd}, true
 	}
+	args := append([]any{planID, period, price, newEnd, cancelAt}, pendingArgs...)
+	args = append(args, now, sub.id)
 	if _, err := tx.Exec(`UPDATE subscriptions SET state = 'active', plan_id = ?, period = ?, price = ?, current_period_end = ?,
-			cancel_at = ?, `+pendingSQL+` renewals = renewals + 1, updated_at = ?
-		WHERE id = ?`, planID, period, price, newEnd, cancelAt, now, sub.id); err != nil {
+			cancel_at = ?, `+pendingSQL+` open_inv_plan_id = NULL, open_inv_period = NULL, open_inv_price = NULL, open_inv_id = NULL,
+			renewals = renewals + 1, updated_at = ?
+		WHERE id = ?`, args...); err != nil {
 		return "", 0, err
 	}
-	if hasPending && !changed && sub.periodicID() != 0 {
-		// The template should already carry the change; edit it again so the next invoice charges it.
-		pname, err := planName(tx, planID)
+	changed := got != cur
+	if stillPending && sub.periodicID() != 0 {
+		// The template should already carry what is pending; edit it again so the next invoice charges it.
+		after, err := scanSub(tx.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE id = ?`, sub.id))
 		if err != nil {
 			return "", 0, err
 		}
-		if err := s.queueTemplateEdit(tx, sub, pname, period, price, sub.pendingPeriod.Valid && sub.pendingPeriod.String != period, false); err != nil {
+		w := got // the pending change over what was granted (the tasks read the row; this is for the log and set_period)
+		if after.pendingPlan.Valid {
+			w.planID = after.pendingPlan.Int64
+		}
+		if after.pendingPeriod.Valid {
+			w.period = after.pendingPeriod.String
+		}
+		if after.pendingPrice.Valid {
+			w.price = after.pendingPrice.Int64
+		}
+		pname, err := planName(tx, w.planID)
+		if err != nil {
+			return "", 0, err
+		}
+		if err := s.queueTemplateEdit(tx, after, pname, w.period, w.price, w.period != period, false); err != nil {
 			return "", 0, err
 		}
 	}
@@ -550,8 +593,12 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	if err != nil {
 		return "", 0, err
 	}
+	detail := fmt.Sprintf("%s · %s · until %s", name, kc(pi.amount()), czDate(newEnd))
+	if flag != "" {
+		detail += " · " + flag
+	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "subscription.renewed", TargetKind: "user",
-		TargetID: sub.userID, TargetLabel: email, Detail: fmt.Sprintf("%s · %s · until %s", name, kc(pi.amount()), czDate(newEnd))}); err != nil {
+		TargetID: sub.userID, TargetLabel: email, Detail: detail}); err != nil {
 		return "", 0, err
 	}
 	return "applied", sub.userID, s.mailPaid(tx, sub.userID, email, name, pi)

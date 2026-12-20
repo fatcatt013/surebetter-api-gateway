@@ -333,6 +333,8 @@ func (s *Service) wantedCharge(id int64, forOpen bool) (wanted, error) {
 // updateOpenInvoice edits the plan line of periodic pid's issued, unpaid invoices to what subscription subID wants
 // (Decision 14). An invoice charged today or earlier (Prague) is left alone: an edit after about 08:00 on the charge
 // day does not count (H73), and the renewal proves by the paid amount whether a change was charged (review 2, C1).
+// After FAPI's ok the subscription records what was written (open_inv_*, review 3 N4): the renewal of that invoice
+// grants exactly that.
 func (s *Service) updateOpenInvoice(ctx context.Context, subID, pid int64) error {
 	w, err := s.wantedCharge(subID, true)
 	if err != nil || !w.ok {
@@ -353,6 +355,10 @@ func (s *Service) updateOpenInvoice(ctx context.Context, subID, pid int64) error
 				continue
 			}
 			if err := f.UpdateItem(ctx, it.ID, w.name, w.price, w.code); err != nil {
+				return err
+			}
+			if _, err := s.db.Exec(`UPDATE subscriptions SET open_inv_plan_id = ?, open_inv_period = ?, open_inv_price = ?, open_inv_id = ?
+				WHERE id = ?`, w.planID, w.period, w.price, inv.ID, subID); err != nil {
 				return err
 			}
 			break

@@ -172,6 +172,67 @@ func pendingDeferred(sub subRow) bool {
 	return sub.pendingFrom.Valid && sub.pendingFrom.Int64 > renewalBase(sub)+12*3_600_000
 }
 
+// charge is a plan, period and price an invoice charges.
+type charge struct {
+	planID int64
+	period string
+	price  int64
+}
+
+// renewalWant is what sub's next renewal should charge by our row: the pending change when it is due at that renewal,
+// else the current plan (wantedCharge(forOpen) without the database).
+func renewalWant(sub subRow) charge {
+	c := charge{sub.planID, sub.period, sub.price}
+	if (sub.pendingPlan.Valid || sub.pendingPeriod.Valid) && !pendingDeferred(sub) {
+		if sub.pendingPlan.Valid {
+			c.planID = sub.pendingPlan.Int64
+		}
+		if sub.pendingPeriod.Valid {
+			c.period = sub.pendingPeriod.String
+		}
+		if sub.pendingPrice.Valid {
+			c.price = sub.pendingPrice.Int64
+		}
+	}
+	return c
+}
+
+// pendingDue: sub has a pending change due at the next renewal.
+func pendingDue(sub subRow) bool {
+	return (sub.pendingPlan.Valid || sub.pendingPeriod.Valid) && !pendingDeferred(sub)
+}
+
+// noteOpenCharge records, before a change of ours moves what sub's next renewal should charge, what an invoice issued
+// before it charges (open_inv_* with open_inv_id NULL, review 3 N4): the renewal grants that when the invoice was not
+// edited in time. A record already there (an edit FAPI confirmed, or an earlier note) is kept.
+func noteOpenCharge(tx querier, sub subRow) error {
+	if sub.periodicID() == 0 || sub.price == 0 || sub.period == "" || sub.openPrice.Valid {
+		return nil
+	}
+	c := renewalWant(sub)
+	_, err := tx.Exec(`UPDATE subscriptions SET open_inv_plan_id = ?, open_inv_period = ?, open_inv_price = ?, open_inv_id = NULL WHERE id = ?`,
+		c.planID, c.period, c.price, sub.id)
+	return err
+}
+
+// chargeDayLocked (review 3, N4 a): the issued next invoice can no longer be edited (its charge day) and a Keep plan or
+// another change would leave it charging something else than what the renewal should grant: we edited that invoice, or
+// it carries the pending change due at that renewal. Answered with renewal_pending: try again after the renewal.
+func chargeDayLocked(sub subRow, tm changeTiming) bool {
+	if !tm.issued || tm.editable {
+		return false
+	}
+	if pendingDue(sub) {
+		return true
+	}
+	for _, id := range tm.openIDs {
+		if sub.openID.Valid && sub.openID.Int64 == id {
+			return true
+		}
+	}
+	return false
+}
+
 // changeQuote prices in against p's current paid subscription (q: connection or transaction); tm is the FAPI timing
 // of a scheduled change (zero = the next invoice is not issued yet).
 func (s *Service) changeQuote(q querier, p Principal, in ChangeInput, tm changeTiming) (ChangeQuote, error) {
@@ -218,6 +279,9 @@ func (s *Service) changeQuote(q querier, p Principal, in ChangeInput, tm changeT
 	end := sub.end.Int64
 	out.ThenFrom = renewalBase(sub)
 	scheduled := func() (ChangeQuote, error) {
+		if chargeDayLocked(sub, tm) {
+			return out, ErrRenewalPending
+		}
 		if tm.deferred {
 			out.When, out.Deferred = "renewal", true
 			out.ThenFrom = renewEnd(renewalAnchor(sub), renewalBase(sub), sub.period)
@@ -273,8 +337,9 @@ func (s *Service) quoteTiming(p Principal, in ChangeInput) (changeTiming, error)
 
 // queueTemplateEdit edits sub's FAPI template (name, price and item code, the period when it differs) by tasks; the
 // tasks read what to write from the subscription row when they run (review 2, I2), the args are for the log. openToo:
-// the already-issued unpaid next invoice is edited as well (update_open_invoice). A subscription with no periodic
-// invoice has no template.
+// the already-issued unpaid next invoice is edited as well (update_open_invoice: it writes what the row wants for that
+// renewal, so it also reverts an earlier edit; nothing when no invoice is issued or it is charged today). A
+// subscription with no periodic invoice has no template.
 func (s *Service) queueTemplateEdit(tx querier, sub subRow, plan, period string, price int64, periodChanged, openToo bool) error {
 	pid := sub.periodicID()
 	if pid == 0 {
@@ -384,6 +449,9 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		res.Checkout = &v
 		return res, err
 	case q.When == "now": // below the gateway minimum: switch without a charge
+		if err := noteOpenCharge(tx, q.sub); err != nil {
+			return res, err
+		}
 		if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, price = ?, updated_at = ? WHERE id = ?`, q.toPlanID, q.Then, now, q.sub.id); err != nil {
 			return res, err
 		}
@@ -403,6 +471,9 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		s.conns.AccessChanged(p.UserID)
 		return res, nil
 	}
+	if err := noteOpenCharge(tx, q.sub); err != nil {
+		return res, err
+	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, pending_from = ?, updated_at = ?
 		WHERE id = ?`, q.toPlanID, q.Period, q.Then, q.ThenFrom, now, q.sub.id); err != nil {
 		return res, err
@@ -411,7 +482,9 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		"period": q.Period, "price": q.Then, "from": q.ThenFrom, "deferred": q.Deferred}); err != nil {
 		return res, err
 	}
-	if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, q.Period != q.sub.period, tm.editOpen); err != nil {
+	// The issued invoice is always edited to what the row wants for its renewal (review 3, N4 c): the change when it is
+	// due then, else the current plan (a deferred change reverts an earlier edit). Its charge day is refused above.
+	if err := s.queueTemplateEdit(tx, q.sub, q.ToPlan, q.Period, q.Then, q.Period != q.sub.period, true); err != nil {
 		return res, err
 	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorSystem, ActorEmail: p.Email, Action: "subscription.change_scheduled", TargetKind: "user",
@@ -434,6 +507,12 @@ func (s *Service) CancelPendingChange(p Principal) error {
 	if err := s.requirePayments(false); err != nil {
 		return err
 	}
+	var tm changeTiming // FAPI is asked before the transaction: may the issued invoice still be edited (review 3, N4)?
+	if pre, err := currentPaid(s.db, p.UserID); err == nil {
+		if tm, err = s.timingOf(pre); err != nil {
+			return err
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -447,6 +526,12 @@ func (s *Service) CancelPendingChange(p Principal) error {
 	}
 	if !sub.pendingPlan.Valid && !sub.pendingPeriod.Valid {
 		return ErrNothingPending
+	}
+	if chargeDayLocked(sub, tm) {
+		return ErrRenewalPending
+	}
+	if err := noteOpenCharge(tx, sub); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,
 		updated_at = ? WHERE id = ?`, s.nowMs(), sub.id); err != nil {
@@ -510,6 +595,9 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 		return "flagged", 0, nil
 	}
 	if _, err := tx.Exec(`UPDATE checkouts SET status = 'paid', updated_at = ? WHERE id = ?`, now, co.id); err != nil {
+		return "", 0, err
+	}
+	if err := noteOpenCharge(tx, sub); err != nil { // an issued invoice not edited in time still charges the old plan
 		return "", 0, err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, price = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL,
