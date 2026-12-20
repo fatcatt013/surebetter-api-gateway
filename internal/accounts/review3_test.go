@@ -536,3 +536,19 @@ func TestReview3M1_ResolveAFlaggedPayment(t *testing.T) {
 		t.Fatalf("resolved by %d (want %d), audit rows %d", by, a.ID, n)
 	}
 }
+
+// Minor 3: an item code is unique across every plan's offers (it tells what was bought); the plan's own codes may be
+// mapped again.
+func TestReview3M3_ItemCodeUniqueAcrossPlans(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	a := Actor{Email: "owner@example.com", Role: StaffOwner}
+	_, err := e.s.SetPlanOffers(a, e.planID(t, "live"), []OfferInput{{Kind: "monthly", FormID: 201, FormPath: "live-monthly", ItemCode: "PRO-M"}})
+	var fe *FieldError
+	if !errors.As(err, &fe) || fe.Field != "item_code" {
+		t.Fatalf("Pro's code on Live: %v, want invalid_value item_code", err)
+	}
+	if _, err := e.s.SetPlanOffers(a, e.planID(t, "pro"), []OfferInput{{Kind: "monthly", FormID: 101, FormPath: "pro-monthly", ItemCode: "PRO-M"}}); err != nil {
+		t.Fatalf("Pro mapped again with its own code: %v", err)
+	}
+}

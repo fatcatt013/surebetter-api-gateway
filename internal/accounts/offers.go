@@ -60,7 +60,8 @@ func planOffers(q rowsQuerier, planID int64) ([]PlanOffer, error) {
 	return out, rows.Err()
 }
 
-// SetPlanOffers replaces planID's offer mappings. Each needs an item code, unique among the plan's offers (review 2, I10).
+// SetPlanOffers replaces planID's offer mappings. Each needs an item code, unique among all plans' offers (review 2 I10,
+// review 3 minor 3).
 func (s *Service) SetPlanOffers(a Actor, planID int64, in []OfferInput) ([]PlanOffer, error) {
 	defer s.clearPublicPlans()
 	seen, codes := map[string]bool{}, map[string]bool{}
@@ -89,6 +90,14 @@ func (s *Service) SetPlanOffers(a Actor, planID int64, in []OfferInput) ([]PlanO
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
+	}
+	for _, o := range in { // unique across every plan's offers too (review 3, minor 3): the code tells what was bought
+		var taken bool
+		if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM plan_offers WHERE plan_id <> ? AND item_code = ?)`, planID, o.ItemCode).Scan(&taken); err != nil {
+			return nil, err
+		} else if taken {
+			return nil, &FieldError{Field: "item_code"}
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM plan_offers WHERE plan_id = ?`, planID); err != nil {
 		return nil, err
