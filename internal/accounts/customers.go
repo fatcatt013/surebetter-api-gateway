@@ -26,12 +26,14 @@ type CustomerRow struct {
 	Price            *int64  `json:"price"`
 	CurrentPeriodEnd *int64  `json:"current_period_end"`
 	CancelAt         *int64  `json:"cancel_at"`
-	MRR              int64   `json:"mrr"` // the monthly amount the row contributes (planCounts' rule)
+	MRR              int64   `json:"mrr"`           // the monthly amount the row contributes (planCounts' rule)
+	LifetimePaid     int64   `json:"lifetime_paid"` // paid − refunded over every payment of the account
 }
 
 const customerSelect = `SELECT u.id, u.email, u.staff_role, u.created_at, u.last_seen_at, u.disabled_at, u.email_verified_at IS NOT NULL,
 	s.plan_id, p.name, s.state, s.source, s.period, s.price, s.current_period_end, s.cancel_at,
-	(SELECT l.state FROM subscriptions l WHERE l.user_id = u.id ORDER BY l.id DESC LIMIT 1)
+	(SELECT l.state FROM subscriptions l WHERE l.user_id = u.id ORDER BY l.id DESC LIMIT 1),
+	(SELECT COALESCE(SUM(amount - refunded), 0) FROM payments WHERE user_id = u.id AND status IN ('paid', 'partially_refunded', 'refunded'))
 	FROM users u
 	LEFT JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL
 	LEFT JOIN plans p ON p.id = s.plan_id
@@ -55,7 +57,7 @@ func (s *Service) customers(where string, args ...any) ([]CustomerRow, error) {
 		var staff, plan, state, source, period, last sql.NullString
 		var seen, disabled, planID, price, end, cancelAt sql.NullInt64
 		if err := rows.Scan(&c.ID, &c.Email, &staff, &c.CreatedAt, &seen, &disabled, &c.EmailVerified, &planID, &plan, &state, &source,
-			&period, &price, &end, &cancelAt, &last); err != nil {
+			&period, &price, &end, &cancelAt, &last, &c.LifetimePaid); err != nil {
 			return nil, err
 		}
 		c.StaffRole, c.PlanName, c.Source = staff.String, plan.String, source.String
@@ -241,6 +243,7 @@ type CustomerDetail struct {
 	Notes            []NoteView        `json:"notes"`
 	Activity         []AuditRow        `json:"activity"`
 	Terms            []TermsAcceptance `json:"terms"`
+	Money            *CustomerMoney    `json:"money"`
 }
 
 // TimelineEvent is one subscription_events row, newest first.
@@ -318,7 +321,10 @@ func (s *Service) Customer(userID int64) (CustomerDetail, error) {
 	if d.Activity, err = s.QueryAudit(AuditQuery{Target: userID, Limit: 50}); err != nil {
 		return d, err
 	}
-	d.Terms, err = s.termsAccepted(userID)
+	if d.Terms, err = s.termsAccepted(userID); err != nil {
+		return d, err
+	}
+	d.Money, err = s.customerMoney(userID)
 	return d, err
 }
 
