@@ -104,8 +104,8 @@ func TestMigrate_28CutOverEveryAccount(t *testing.T) {
 		t.Fatalf("migrate: %v", err)
 	}
 	defer db.Close()
-	if got := billingCounts(t, db); got != "3/6/16/3/3/4/3/1" {
-		t.Fatalf("counts = %s, want 3/6/16/3/3/4/3/1", got)
+	if got := billingCounts(t, db); got != "3/6/16/3/3/4/8/1" {
+		t.Fatalf("counts = %s, want 3/6/16/3/3/4/8/1", got)
 	}
 	var plans string
 	if err := db.QueryRow(`SELECT group_concat(row, ' | ') FROM (SELECT p.slug || ':' || p.name || ':' || p.sort_order || ':' ||
@@ -158,7 +158,7 @@ func TestMigrate_28CutOverEveryAccount(t *testing.T) {
 	if err := db.QueryRow(`SELECT group_concat(key || '=' || value, ' ') FROM (SELECT * FROM settings ORDER BY key)`).Scan(&settings); err != nil {
 		t.Fatal(err)
 	}
-	if settings != `grace_days=5 require_2fa=[] signup_mode="invite_only"` {
+	if settings != `card_gateway="Comgate" credit_note_series="SB-D-RRRR-" grace_days=5 invoice_series="SB-RRRR-" issuer={"name":"SureBetter s.r.o. (doplnit)","ico":"00000000","dic":"CZ00000000","vat_payer":false,"address":"Adresa (doplnit)"} payments_paused=false require_2fa=[] signup_mode="invite_only"` {
 		t.Fatalf("settings: %s", settings)
 	}
 
@@ -166,7 +166,7 @@ func TestMigrate_28CutOverEveryAccount(t *testing.T) {
 	if _, err := db.Exec(migrations[27]); err != nil {
 		t.Fatalf("re-run: %v", err)
 	}
-	if got := billingCounts(t, db); got != "3/6/16/3/3/4/3/1" {
+	if got := billingCounts(t, db); got != "3/6/16/3/3/4/8/1" {
 		t.Fatalf("counts after a re-run = %s", got)
 	}
 	var proID int64
@@ -206,7 +206,61 @@ func TestMigrate_28FreshDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if got := billingCounts(t, db); got != "3/6/16/0/0/0/3/0" {
-		t.Fatalf("fresh counts = %s, want 3/6/16/0/0/0/3/0", got)
+	if got := billingCounts(t, db); got != "3/6/16/0/0/0/8/0" {
+		t.Fatalf("fresh counts = %s, want 3/6/16/0/0/0/8/0", got)
+	}
+}
+func TestMigration33_BillingTables(t *testing.T) {
+	s, _, _ := newTestService(t)
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != len(migrations) {
+		t.Fatalf("user_version %d (err %v), want %d", v, err, len(migrations))
+	}
+	for _, tbl := range []string{"plan_offers", "coupons", "coupon_redemptions", "checkouts", "payments", "refunds",
+		"provider_events", "provider_tasks", "billing_mails", "mrr_snapshots"} {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, tbl).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("table %s missing (err %v)", tbl, err)
+		}
+	}
+	for _, col := range []string{"pending_plan_id", "pending_period", "pending_price", "cancel_reason", "first_paid_at",
+		"coupon_id", "renewals"} {
+		var n int
+		s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('subscriptions') WHERE name = ?`, col).Scan(&n)
+		if n != 1 {
+			t.Fatalf("subscriptions.%s missing", col)
+		}
+	}
+	for _, col := range []string{"billing_json", "provider_client_id"} {
+		var n int
+		s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = ?`, col).Scan(&n)
+		if n != 1 {
+			t.Fatalf("users.%s missing", col)
+		}
+	}
+	var issuer string
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'issuer'`).Scan(&issuer); err != nil ||
+		!strings.Contains(issuer, `"SureBetter s.r.o. (doplnit)"`) || !strings.Contains(issuer, `"vat_payer":false`) {
+		t.Fatalf("issuer placeholder %q (err %v)", issuer, err)
+	}
+	for key, want := range map[string]string{"invoice_series": `"SB-RRRR-"`, "credit_note_series": `"SB-D-RRRR-"`,
+		"card_gateway": `"Comgate"`, "payments_paused": `false`} {
+		var got string
+		if err := s.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&got); err != nil || got != want {
+			t.Fatalf("setting %s = %q (err %v), want %q", key, got, err, want)
+		}
+	}
+	// One payment per FAPI invoice: the idempotency key.
+	u, _ := mustUser(t, s, "pay@example.com", RoleUser)
+	ins := `INSERT INTO payments (user_id, kind, amount, status, provider_invoice_id, created_at, updated_at) VALUES (?, 'first', 990, 'paid', 77, 1, 1)`
+	if _, err := s.db.Exec(ins, u.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(ins, u.UserID); !isUnique(err) {
+		t.Fatalf("second payment for invoice 77: %v, want a UNIQUE violation", err)
+	}
+	// A percent coupon above 100 is refused.
+	if _, err := s.db.Exec(`INSERT INTO coupons (code, kind, value, duration, created_at, updated_at) VALUES ('X', 'percent', 101, 'first', 1, 1)`); err == nil {
+		t.Fatal("percent coupon 101 accepted")
 	}
 }

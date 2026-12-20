@@ -746,6 +746,172 @@ var migrations = []string{
 	// email change while EMAIL_PROVIDER=off). NULL = the address was proven, or is a classic unverified sign-up. Any
 	// mailbox proof (a verified code, a redeemed reset link) clears it.
 	`ALTER TABLE users ADD COLUMN email_unproven_at INTEGER;`,
+	// 33: payments, Phase 4a (plan 2026-12-20-phase4-gateway-4a.md). plan_offers maps a plan's offer (monthly,
+	// quarterly, trial) to its FAPI sales form (numeric id for discount-code assignment, path for the form script, item
+	// code for matching). coupons are ours and mirrored to FAPI discount codes (provider_id); one redemption per account.
+	// checkouts are a customer's purchase attempts: new (FAPI form) or upgrade (an invoice we create); token = the FAPI
+	// custom field value. payments: one row per FAPI invoice (provider_invoice_id UNIQUE: the idempotency key of every
+	// webhook and reconcile), provider_document_id = the tax document (PDF, credit-note parent), flag = odd money for
+	// Needs attention. refunds are written before the FAPI call and never retried blindly (status unknown = staff
+	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
+	// FAPI writes queued by a committed state change, run by RunBilling with backoff. billing_mails dedupes reminders;
+	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
+	// renewal (pending_*), the cancel reason, the first payment (withdrawal window), the coupon and a renewal count;
+	// provider_ref (FAPI periodic invoice id) becomes unique when set. Users gain billing details (JSON) and the FAPI
+	// client id. Settings: issuer, series and card gateway are placeholders until the owner's company exists (P0-4).
+	`CREATE TABLE coupons (
+		id          INTEGER PRIMARY KEY,
+		code        TEXT    NOT NULL UNIQUE,
+		kind        TEXT    NOT NULL CHECK (kind IN ('percent', 'amount')),
+		value       INTEGER NOT NULL CHECK (value > 0),
+		duration    TEXT    NOT NULL CHECK (duration IN ('first', 'every')),
+		plan_ids    TEXT    NOT NULL DEFAULT '[]',
+		max_uses    INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+		expires_at  INTEGER,
+		active      INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+		provider_id INTEGER,
+		created_at  INTEGER NOT NULL,
+		updated_at  INTEGER NOT NULL,
+		CHECK (kind <> 'percent' OR value <= 100)
+	);
+	CREATE TABLE coupon_redemptions (
+		coupon_id   INTEGER NOT NULL REFERENCES coupons (id),
+		user_id     INTEGER NOT NULL REFERENCES users (id),
+		checkout_id INTEGER NOT NULL,
+		at          INTEGER NOT NULL,
+		PRIMARY KEY (coupon_id, user_id)
+	);
+	CREATE TABLE plan_offers (
+		plan_id   INTEGER NOT NULL REFERENCES plans (id),
+		kind      TEXT    NOT NULL CHECK (kind IN ('monthly', 'quarterly', 'trial')),
+		form_id   INTEGER NOT NULL CHECK (form_id > 0),
+		form_path TEXT    NOT NULL,
+		item_code TEXT    NOT NULL DEFAULT '',
+		PRIMARY KEY (plan_id, kind)
+	);
+	CREATE TABLE checkouts (
+		id                  INTEGER PRIMARY KEY,
+		token               TEXT    NOT NULL UNIQUE,
+		user_id             INTEGER NOT NULL REFERENCES users (id),
+		kind                TEXT    NOT NULL CHECK (kind IN ('new', 'upgrade')),
+		plan_id             INTEGER NOT NULL REFERENCES plans (id),
+		period              TEXT    NOT NULL CHECK (period IN ('monthly', 'quarterly')),
+		trial               INTEGER NOT NULL DEFAULT 0 CHECK (trial IN (0, 1)),
+		coupon_id           INTEGER REFERENCES coupons (id),
+		amount_due          INTEGER NOT NULL,
+		then_amount         INTEGER NOT NULL,
+		subscription_id     INTEGER REFERENCES subscriptions (id),
+		status              TEXT    NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'expired')),
+		provider_invoice_id INTEGER,
+		provider_path       TEXT    NOT NULL DEFAULT '',
+		pay_url             TEXT    NOT NULL DEFAULT '',
+		failure             TEXT    NOT NULL DEFAULT '',
+		created_at          INTEGER NOT NULL,
+		updated_at          INTEGER NOT NULL
+	);
+	CREATE INDEX checkouts_user ON checkouts (user_id, id);
+	CREATE INDEX checkouts_pending ON checkouts (created_at) WHERE status = 'pending';
+	CREATE UNIQUE INDEX checkouts_invoice ON checkouts (provider_invoice_id) WHERE provider_invoice_id IS NOT NULL;
+	CREATE TABLE payments (
+		id                   INTEGER PRIMARY KEY,
+		user_id              INTEGER NOT NULL REFERENCES users (id),
+		subscription_id      INTEGER REFERENCES subscriptions (id),
+		checkout_id          INTEGER REFERENCES checkouts (id),
+		kind                 TEXT    NOT NULL CHECK (kind IN ('trial', 'first', 'renewal', 'upgrade')),
+		plan_id              INTEGER REFERENCES plans (id),
+		period               TEXT,
+		amount               INTEGER NOT NULL,
+		status               TEXT    NOT NULL CHECK (status IN ('pending', 'paid', 'failed', 'refunded', 'partially_refunded')),
+		method               TEXT    NOT NULL DEFAULT '',
+		provider_invoice_id  INTEGER NOT NULL UNIQUE,
+		provider_document_id INTEGER,
+		provider_payment_id  INTEGER,
+		invoice_no           TEXT    NOT NULL DEFAULT '',
+		failure              TEXT    NOT NULL DEFAULT '',
+		retries              INTEGER NOT NULL DEFAULT 0,
+		last_failed_at       INTEGER,
+		refunded             INTEGER NOT NULL DEFAULT 0,
+		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched')),
+		created_at           INTEGER NOT NULL,
+		paid_at              INTEGER,
+		updated_at           INTEGER NOT NULL
+	);
+	CREATE INDEX payments_user ON payments (user_id, created_at);
+	CREATE INDEX payments_created ON payments (created_at);
+	CREATE INDEX payments_subscription ON payments (subscription_id, created_at);
+	CREATE TABLE refunds (
+		id                      INTEGER PRIMARY KEY,
+		payment_id              INTEGER NOT NULL REFERENCES payments (id),
+		user_id                 INTEGER NOT NULL REFERENCES users (id),
+		kind                    TEXT    NOT NULL CHECK (kind IN ('staff', 'withdrawal', 'cancel', 'fapi')),
+		amount                  INTEGER NOT NULL CHECK (amount > 0),
+		reason                  TEXT    NOT NULL DEFAULT '',
+		status                  TEXT    NOT NULL CHECK (status IN ('requesting', 'done', 'failed', 'unknown')),
+		credit_note_no          TEXT    NOT NULL DEFAULT '',
+		provider_credit_note_id INTEGER UNIQUE,
+		error                   TEXT    NOT NULL DEFAULT '',
+		actor_id                INTEGER REFERENCES users (id),
+		created_at              INTEGER NOT NULL,
+		updated_at              INTEGER NOT NULL
+	);
+	CREATE INDEX refunds_payment ON refunds (payment_id);
+	CREATE INDEX refunds_created ON refunds (created_at);
+	CREATE TABLE provider_events (
+		id      INTEGER PRIMARY KEY,
+		channel TEXT    NOT NULL CHECK (channel IN ('paid', 'cancelled', 'alert', 'form', 'return', 'reconcile', 'test')),
+		ext_id  TEXT    NOT NULL DEFAULT '',
+		status  INTEGER NOT NULL,
+		outcome TEXT    NOT NULL DEFAULT '',
+		error   TEXT    NOT NULL DEFAULT '',
+		at      INTEGER NOT NULL
+	);
+	CREATE INDEX provider_events_at ON provider_events (at);
+	CREATE INDEX provider_events_ext ON provider_events (channel, ext_id);
+	CREATE TABLE provider_tasks (
+		id              INTEGER PRIMARY KEY,
+		kind            TEXT    NOT NULL,
+		subscription_id INTEGER REFERENCES subscriptions (id),
+		args_json       TEXT    NOT NULL DEFAULT '{}',
+		status          TEXT    NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed')),
+		attempts        INTEGER NOT NULL DEFAULT 0,
+		next_attempt_at INTEGER NOT NULL,
+		last_error      TEXT    NOT NULL DEFAULT '',
+		created_at      INTEGER NOT NULL,
+		updated_at      INTEGER NOT NULL
+	);
+	CREATE INDEX provider_tasks_due ON provider_tasks (next_attempt_at) WHERE status = 'queued';
+	CREATE TABLE billing_mails (
+		subscription_id INTEGER NOT NULL REFERENCES subscriptions (id),
+		kind            TEXT    NOT NULL,
+		ref             INTEGER NOT NULL,
+		at              INTEGER NOT NULL,
+		PRIMARY KEY (subscription_id, kind, ref)
+	);
+	CREATE TABLE mrr_snapshots (
+		day      TEXT    PRIMARY KEY,
+		mrr      INTEGER NOT NULL,
+		paying   INTEGER NOT NULL,
+		trialing INTEGER NOT NULL,
+		at       INTEGER NOT NULL
+	);
+	ALTER TABLE subscriptions ADD COLUMN pending_plan_id INTEGER REFERENCES plans (id);
+	ALTER TABLE subscriptions ADD COLUMN pending_period TEXT CHECK (pending_period IS NULL OR pending_period IN ('monthly', 'quarterly'));
+	ALTER TABLE subscriptions ADD COLUMN pending_price INTEGER;
+	ALTER TABLE subscriptions ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT '';
+	ALTER TABLE subscriptions ADD COLUMN first_paid_at INTEGER;
+	ALTER TABLE subscriptions ADD COLUMN coupon_id INTEGER REFERENCES coupons (id);
+	ALTER TABLE subscriptions ADD COLUMN renewals INTEGER NOT NULL DEFAULT 0;
+	CREATE UNIQUE INDEX subscriptions_provider ON subscriptions (provider_ref) WHERE provider_ref <> '';
+	ALTER TABLE users ADD COLUMN billing_json TEXT NOT NULL DEFAULT '';
+	ALTER TABLE users ADD COLUMN provider_client_id INTEGER;
+	INSERT INTO settings (key, value, updated_at)
+		SELECT v.key, v.value, CAST(strftime('%s', 'now') AS INTEGER) * 1000 FROM (
+			SELECT 'issuer' AS key, '{"name":"SureBetter s.r.o. (doplnit)","ico":"00000000","dic":"CZ00000000","vat_payer":false,"address":"Adresa (doplnit)"}' AS value UNION ALL
+			SELECT 'invoice_series', '"SB-RRRR-"' UNION ALL
+			SELECT 'credit_note_series', '"SB-D-RRRR-"' UNION ALL
+			SELECT 'card_gateway', '"Comgate"' UNION ALL
+			SELECT 'payments_paused', 'false') v
+		WHERE NOT EXISTS (SELECT 1 FROM settings x WHERE x.key = v.key);`,
 }
 
 // OpenDB opens the accounts database at path (creating the file and its directory if needed)
