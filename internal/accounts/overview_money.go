@@ -15,7 +15,8 @@ const attentionPerKind = 50
 // payFlagLabels name the payment flags in Needs attention details.
 var payFlagLabels = map[string]string{"amount_mismatch": "Paid less than due", "offer_mismatch": "Wrong offer paid",
 	"paid_after_end": "Paid after the plan ended", "charged_after_cancel": "Charged after cancel",
-	"double_purchase": "Second purchase", "unmatched": "Unmatched payment"}
+	"double_purchase": "Second purchase", "unmatched": "Unmatched payment", "change_not_charged": "Plan change not charged",
+	"account_deleted": "Paid after the account was deleted"}
 
 // moneyAttention is the money rows of Needs attention at now, in this order: the webhooks failing, FAPI tasks past
 // their retries, refunds unknown or stuck requesting, payments with an odd-money flag, past due (effective state,

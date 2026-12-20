@@ -372,6 +372,9 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 			return err
 		}
 	}
+	if err := s.closeCheckouts(tx, uid, "Account deleted"); err != nil { // review 2, I6
+		return err
+	}
 	if staffRole.Valid { // staff deletions are audited (actor = self), with the deletion
 		if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorStaff, ActorID: uid, ActorEmail: email, Action: "user.deleted",
 			TargetKind: "user", TargetID: uid, TargetLabel: email, Detail: "Own account deleted", IP: maskIP(ip)}); err != nil {

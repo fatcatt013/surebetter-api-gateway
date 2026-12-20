@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -492,5 +493,83 @@ func TestReview2I5_UnmatchedPaymentsAreRecorded(t *testing.T) {
 		if r.UnmatchedID == theirs.UnmatchedID {
 			t.Fatal("a resolved unmatched payment stays in Needs attention")
 		}
+	}
+}
+
+// I6: money that arrives after the account was deleted grants nothing, is flagged account_deleted and stops FAPI.
+func TestReview2I6_PaymentAfterDeletion(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	// A first payment of a checkout opened before the deletion.
+	p := e.customer(t, "i6@example.com")
+	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	if err := e.s.DeleteAccount(p, "1.1.1.1", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	var cst string
+	e.s.db.QueryRow(`SELECT status FROM checkouts WHERE token = ?`, st.Token).Scan(&cst)
+	if cst != "expired" {
+		t.Fatalf("checkout %q: a deletion expires pending checkouts", cst)
+	}
+	res := e.payCheckout(t, st)
+	var subs int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND ended_at IS NULL`, p.UserID).Scan(&subs)
+	if subs != 0 || e.payFlag(t, res.InvoiceID) != "account_deleted" {
+		t.Fatalf("open subscriptions %d flag %q", subs, e.payFlag(t, res.InvoiceID))
+	}
+	ctx, cancel := fapiCtx()
+	inv, _ := e.s.pay.fapi.Invoice(ctx, res.InvoiceID)
+	cancel()
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, *inv.PeriodicInvoice); st != "suspended" {
+		t.Fatalf("the new FAPI subscription is %q: stop it", st)
+	}
+	// A renewal charged after the deletion (before our suspend reached FAPI).
+	q, _, pid := e.paidSubscription(t, "i6b@example.com")
+	if err := e.s.DeleteAccount(q, "1.1.1.1", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	e.clk.advance(31 * 24 * time.Hour)
+	ren, err := e.fake.Renew(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.payFlag(t, ren) != "account_deleted" {
+		t.Fatalf("renewal flag %q", e.payFlag(t, ren))
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	n := 0
+	for _, r := range rows {
+		if r.Kind == "account_deleted" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("account_deleted rows %d, want 2", n)
+	}
+}
+
+// I6: an upgrade invoice paid after the deletion grants nothing; the deletion queued its cancel.
+func TestReview2I6_UpgradeAfterDeletion(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, _, _ := e.paidSubscription(t, "i6up@example.com")
+	e.clk.advance(6 * 24 * time.Hour)
+	res, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.DeleteAccount(p, "1.1.1.1", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	var queued int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE kind = 'cancel_invoice'`).Scan(&queued)
+	if queued != 1 {
+		t.Fatalf("cancel_invoice tasks %d: the upgrade invoice is cancelled at FAPI", queued)
+	}
+	path := res.Checkout.PayURL[strings.LastIndex(res.Checkout.PayURL, "/")+1:]
+	inv, _ := e.fake.PayPath(path)
+	if e.payFlag(t, inv) != "account_deleted" {
+		t.Fatalf("upgrade flag %q", e.payFlag(t, inv))
 	}
 }

@@ -204,14 +204,68 @@ func invoiceHasDiscount(inv fapi.Invoice) bool {
 	return false
 }
 
+// closeCheckouts expires userID's pending checkouts and queues the FAPI cancel of an unpaid upgrade invoice (account
+// deletion, review 2 I6): nothing opened before can be paid into the account afterwards.
+func (s *Service) closeCheckouts(tx *sql.Tx, userID int64, reason string) error {
+	rows, err := tx.Query(`SELECT id, COALESCE(provider_invoice_id, 0), kind FROM checkouts WHERE user_id = ? AND status = 'pending'`, userID)
+	if err != nil {
+		return err
+	}
+	type open struct {
+		id, inv int64
+		kind    string
+	}
+	var list []open
+	for rows.Next() {
+		var o open
+		if err := rows.Scan(&o.id, &o.inv, &o.kind); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, o)
+	}
+	rows.Close()
+	for _, o := range list {
+		if _, err := tx.Exec(`UPDATE checkouts SET status = 'expired', failure = ?, updated_at = ? WHERE id = ?`, reason, s.nowMs(), o.id); err != nil {
+			return err
+		}
+		if o.kind == "upgrade" && o.inv != 0 {
+			if err := s.queueTask(tx, "cancel_invoice", 0, map[string]any{"invoice": o.inv, "reason": reason}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// userDeleted reads userID's email and whether the account is deleted.
+func userDeleted(tx *sql.Tx, userID int64) (string, bool, error) {
+	var email string
+	var deleted bool
+	err := tx.QueryRow(`SELECT email, deleted_at IS NOT NULL FROM users WHERE id = ?`, userID).Scan(&email, &deleted)
+	return email, deleted, err
+}
+
+// stopPeriodic queues the FAPI stop of periodic invoice pid that no subscription of ours holds (a first payment into a
+// deleted account).
+func (s *Service) stopPeriodic(tx *sql.Tx, pid *int64, reason string) error {
+	if pid == nil || *pid == 0 {
+		return nil
+	}
+	if err := s.queueTask(tx, "suspend", 0, map[string]any{"periodic": *pid}); err != nil {
+		return err
+	}
+	return s.queueTask(tx, "cancel_open_invoice", 0, map[string]any{"periodic": *pid, "reason": reason})
+}
+
 // applyFirstPayment turns paid checkout co into a subscription (Decision 10): trialing or active, the price locked,
 // provider_ref = the FAPI periodic invoice, the FAPI client stored, the coupon redeemed, the checkout paid. A paid
 // plan already entitled → recorded with flag double_purchase, nothing granted ("flagged"). Free time (invite, grant)
 // is replaced. Outcome "applied" or "flagged"; the account id for AccessChanged after the commit.
 func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) (string, int64, error) {
 	now := s.nowMs()
-	var email string
-	if err := tx.QueryRow(`SELECT email FROM users WHERE id = ?`, co.userID).Scan(&email); err != nil {
+	email, deleted, err := userDeleted(tx, co.userID)
+	if err != nil {
 		return "", 0, err
 	}
 	plan, err := s.planByID(tx, co.planID)
@@ -222,6 +276,20 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 	kind := "first"
 	if co.trial {
 		kind = "trial"
+	}
+	if deleted { // paid after the account was deleted (review 2, I6): recorded, FAPI stopped, nothing granted
+		if _, err := s.insertPayment(tx, co.userID, sql.NullInt64{}, coID, kind, co.planID, co.period, pi, "account_deleted"); err != nil {
+			return "", 0, err
+		}
+		if _, err := tx.Exec(`UPDATE checkouts SET status = 'failed', failure = 'Account deleted', provider_invoice_id = ?, updated_at = ? WHERE id = ?`,
+			pi.inv.ID, now, co.id); err != nil {
+			return "", 0, err
+		}
+		if err := s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Account deleted"); err != nil {
+			return "", 0, err
+		}
+		return "flagged", 0, s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "payment.flagged", TargetKind: "user", TargetID: co.userID,
+			TargetLabel: email, Detail: fmt.Sprintf("%s · %s · account_deleted: nothing granted", plan.Name, kc(pi.amount()))})
 	}
 	// Grant only what was bought (review C1): the token and the form come from the customer's URL.
 	if flag, err := s.checkPurchase(tx, pi, co); err != nil {
@@ -366,25 +434,33 @@ func subByProviderRef(q querier, ref string) (subRow, error) {
 func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, int64, error) {
 	now := s.nowMs()
 	subID := sql.NullInt64{Int64: sub.id, Valid: true}
-	var email string
-	if err := tx.QueryRow(`SELECT email FROM users WHERE id = ?`, sub.userID).Scan(&email); err != nil {
+	email, deleted, err := userDeleted(tx, sub.userID)
+	if err != nil {
 		return "", 0, err
 	}
 	var payID int64
 	var payStatus string
-	err := tx.QueryRow(`SELECT id, status FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &payStatus)
+	err = tx.QueryRow(`SELECT id, status FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &payStatus)
 	switch {
-	case err == nil && payStatus != "failed" && payStatus != "pending":
+	case err == nil && payStatus != "failed" && payStatus != "pending" && payStatus != "cancelled":
 		return "duplicate", 0, nil
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		return "", 0, err
 	}
-	if sub.endedAt.Valid {
+	if sub.endedAt.Valid || deleted {
+		flag := "paid_after_end"
+		if deleted { // review 2, I6: and FAPI is stopped again (the deletion's tasks may not have reached it)
+			flag = "account_deleted"
+			if err := s.queueStopTasks(tx, sub, "Account deleted"); err != nil {
+				return "", 0, err
+			}
+		}
 		if payID != 0 {
-			_, err := tx.Exec(`UPDATE payments SET status = 'paid', flag = 'paid_after_end', paid_at = ?, updated_at = ? WHERE id = ?`, now, now, payID)
+			_, err := tx.Exec(`UPDATE payments SET status = 'paid', flag = ?, amount = ?, provider_document_id = ?, invoice_no = ?, paid_at = ?,
+				updated_at = ? WHERE id = ?`, flag, pi.amount(), nullID(pi.docID), pi.docNo, now, now, payID)
 			return "flagged", sub.userID, err
 		}
-		_, err := s.insertPayment(tx, sub.userID, subID, sql.NullInt64{}, "renewal", sub.planID, sub.period, pi, "paid_after_end")
+		_, err := s.insertPayment(tx, sub.userID, subID, sql.NullInt64{}, "renewal", sub.planID, sub.period, pi, flag)
 		return "flagged", sub.userID, err
 	}
 	base := renewalBase(sub)

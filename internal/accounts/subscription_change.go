@@ -463,12 +463,14 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 		return "", 0, err
 	}
 	subID := sql.NullInt64{Int64: sub.id, Valid: true}
-	var email string
-	if err := tx.QueryRow(`SELECT email FROM users WHERE id = ?`, co.userID).Scan(&email); err != nil {
+	email, deleted, err := userDeleted(tx, co.userID)
+	if err != nil {
 		return "", 0, err
 	}
 	flag, why := "", ""
 	switch {
+	case deleted:
+		flag, why = "account_deleted", "Account deleted"
 	case sub.userID != co.userID:
 		flag, why = "offer_mismatch", "Payment does not match the order"
 	case sub.endedAt.Valid:
