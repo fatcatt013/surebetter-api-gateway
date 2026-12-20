@@ -21,7 +21,10 @@ type MePlan struct {
 	CurrentPeriodEnd *int64  `json:"current_period_end"`
 	CancelAt         *int64  `json:"cancel_at"`
 	TrialEnd         *int64  `json:"trial_end"`
-	EndedAt          *int64  `json:"ended_at"` // null while current
+	EndedAt          *int64  `json:"ended_at"`       // null while current
+	PendingChange    bool    `json:"pending_change"` // a change waits for the renewal (Plan & billing shows it)
+	PastDue          bool    `json:"past_due"`       // an unpaid failed charge: the app shows #c-banner-pastdue
+	AccessUntil      *int64  `json:"access_until"`   // while past due: the period end + the effective grace (graceFor)
 }
 
 // MeView is /api/auth/me (and the answer of log in, register, verify and reset): the principal plus account data.
@@ -71,6 +74,20 @@ func (s *Service) Me(p Principal) (MeView, error) {
 		}
 		mp.Period, mp.Price, mp.CurrentPeriodEnd = nullableString(period), nullable(price), nullable(end)
 		mp.CancelAt, mp.TrialEnd, mp.EndedAt = nullable(cancelAt), nullable(trialEnd), nullable(ended)
+		if !ended.Valid {
+			if err := s.db.QueryRow(`SELECT pending_plan_id IS NOT NULL OR pending_period IS NOT NULL FROM subscriptions
+				WHERE user_id = ? AND ended_at IS NULL`, p.UserID).Scan(&mp.PendingChange); err != nil {
+				return v, err
+			}
+			if mp.PastDue = mp.State == StatePastDue; mp.PastDue && end.Valid {
+				g, err := s.grace(s.db)
+				if err != nil {
+					return v, err
+				}
+				until := end.Int64 + g.Milliseconds()
+				mp.AccessUntil = &until
+			}
+		}
 		v.Plan = &mp
 	}
 	if v.TrialEligible, err = s.trialEligible(s.db, p.UserID, p.Email); err != nil {
