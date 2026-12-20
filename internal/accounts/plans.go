@@ -78,7 +78,7 @@ func (s *Service) ListPlans() ([]PlanView, error) {
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	counts, err := planCounts(s.db, s.nowMs())
+	counts, err := s.planCounts(s.db, s.nowMs())
 	if err != nil {
 		return nil, err
 	}
@@ -109,15 +109,15 @@ func (t planTallies) apply(p *PlanView) {
 	p.Subscribers, p.Trialing, p.MRR = c.subscribers, c.trialing, c.mrr
 }
 
-// planCounts tallies every plan's current subscriptions by their EFFECTIVE state (the one definition access uses, grace
-// from the grace_days setting): subscribers = entitled states (trialing, active, past due, cancels, free); trialing
+// planCounts tallies every plan's current subscriptions by their EFFECTIVE state (the one definition access uses, with
+// the grace graceFor gives, not the raw grace_days setting): subscribers = entitled states (trialing, active, past due, cancels, free); trialing
 // apart; MRR = active, past due and cancels at the monthly price (quarterly: ROUND(price / 3)), never trials or Free.
-func planCounts(q rowsQuerier, now int64) (planTallies, error) {
+func (s *Service) planCounts(q rowsQuerier, now int64) (planTallies, error) {
 	var grace sql.NullString
 	if err := q.QueryRow(`SELECT value FROM settings WHERE key = 'grace_days'`).Scan(&grace); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	g := graceOf(grace.String)
+	g := s.graceFor(grace.String) // the effective grace: at least 7 days while payments are on
 	rows, err := q.Query(`SELECT plan_id, state, period, price, current_period_end, cancel_at FROM subscriptions WHERE ended_at IS NULL`)
 	if err != nil {
 		return nil, err
@@ -176,7 +176,7 @@ func (s *Service) planByID(q rowsQuerier, id int64) (PlanView, error) {
 	if err != nil {
 		return p, err
 	}
-	counts, err := planCounts(q, s.nowMs())
+	counts, err := s.planCounts(q, s.nowMs())
 	if err != nil {
 		return p, err
 	}

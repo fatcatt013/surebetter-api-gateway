@@ -305,6 +305,9 @@ func (s *Service) SweepOnce() {
 	} else if len(users) > 0 {
 		log.Debug().Int("users", len(users)).Msg("bot pause re-assert checked (plan without bots)")
 	}
+	if err := s.snapshotIfDue(); err != nil {
+		log.Error().Err(err).Msg("mrr snapshot failed")
+	}
 }
 
 // RepairMissingSubscriptions gives every non-deleted, invite-registered user (an invite names them in used_by; self

@@ -18,13 +18,15 @@ type Overview struct {
 	SignupsPrev int            `json:"signups_prev"`
 	Funnel      Funnel         `json:"funnel"`
 	Attention   []AttentionRow `json:"attention"`
+	Money       *MoneyMetrics  `json:"money"`
 }
 
 // Funnel counts the accounts created in the range: signed up, email verified, onboarded.
 type Funnel struct {
-	SignedUp  int `json:"signed_up"`
-	Verified  int `json:"verified"`
-	Onboarded int `json:"onboarded"`
+	SignedUp    int `json:"signed_up"`
+	Verified    int `json:"verified"`
+	Onboarded   int `json:"onboarded"`
+	PaidOrTrial int `json:"paid_or_trial"` // started a trial or paid
 
 	verifiedOff bool // email is off: no step proves a mailbox, "verified" is null in the JSON
 }
@@ -32,24 +34,30 @@ type Funnel struct {
 // MarshalJSON writes "verified" as null while email is off, so the app hides that step.
 func (f Funnel) MarshalJSON() ([]byte, error) {
 	out := struct {
-		SignedUp  int  `json:"signed_up"`
-		Verified  *int `json:"verified"`
-		Onboarded int  `json:"onboarded"`
-	}{SignedUp: f.SignedUp, Onboarded: f.Onboarded}
+		SignedUp    int  `json:"signed_up"`
+		Verified    *int `json:"verified"`
+		Onboarded   int  `json:"onboarded"`
+		PaidOrTrial int  `json:"paid_or_trial"`
+	}{SignedUp: f.SignedUp, Onboarded: f.Onboarded, PaidOrTrial: f.PaidOrTrial}
 	if !f.verifiedOff {
 		out.Verified = &f.Verified
 	}
 	return json.Marshal(out)
 }
 
-// AttentionRow is one row of Needs attention. Phase 2 has one kind, free_ending: Free time that ends within 48 h
-// (at = its end) on an enabled account.
+// AttentionRow is one row of Needs attention. Kinds: email_bounces, the money rows (provider_webhook_failing,
+// provider_task_failed, refund_unknown, the payment flags amount_mismatch, offer_mismatch, paid_after_end,
+// charged_after_cancel, double_purchase, unmatched, then past_due, trial_ending, disabled_paying) and free_ending
+// (Free time that ends within 48 h on an enabled account; at = its end). PaymentID / RefundID name the payment (and
+// refund) of a money row, so staff can open it (POST /api/admin/refunds/{id}/resolve for refund_unknown).
 type AttentionRow struct {
-	Kind   string `json:"kind"`
-	UserID int64  `json:"user_id"`
-	Email  string `json:"email"`
-	Detail string `json:"detail"`
-	At     int64  `json:"at"`
+	Kind      string `json:"kind"`
+	UserID    int64  `json:"user_id"`
+	Email     string `json:"email"`
+	Detail    string `json:"detail"`
+	At        int64  `json:"at"`
+	PaymentID int64  `json:"payment_id,omitempty"`
+	RefundID  int64  `json:"refund_id,omitempty"`
 }
 
 const attentionWindow = 48 * time.Hour
@@ -85,9 +93,12 @@ func (s *Service) Overview(r string) (Overview, error) {
 		COALESCE(SUM(created_at >= ?), 0),
 		COALESCE(SUM(created_at < ?), 0),
 		COALESCE(SUM(created_at >= ? AND email_verified_at IS NOT NULL), 0),
-		COALESCE(SUM(created_at >= ? AND onboarded_at IS NOT NULL), 0)
+		COALESCE(SUM(created_at >= ? AND onboarded_at IS NOT NULL), 0),
+		COALESCE(SUM(created_at >= ? AND EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = users.id
+			AND (s.trial_end IS NOT NULL OR s.first_paid_at IS NOT NULL))), 0)
 		FROM users WHERE deleted_at IS NULL AND created_at >= ? AND created_at <= ?`,
-		from, from, from, from, prev, now).Scan(&o.Signups, &o.SignupsPrev, &o.Funnel.Verified, &o.Funnel.Onboarded); err != nil {
+		from, from, from, from, from, prev, now).Scan(&o.Signups, &o.SignupsPrev, &o.Funnel.Verified, &o.Funnel.Onboarded,
+		&o.Funnel.PaidOrTrial); err != nil {
 		return Overview{}, err
 	}
 	o.Funnel.SignedUp = o.Signups
@@ -95,6 +106,11 @@ func (s *Service) Overview(r string) (Overview, error) {
 	if o.Attention, err = s.attention(now); err != nil {
 		return Overview{}, err
 	}
+	m, err := s.Metrics(r)
+	if err != nil {
+		return Overview{}, err
+	}
+	o.Money = &m
 	return o, nil
 }
 
@@ -116,6 +132,11 @@ func (s *Service) attention(now int64) ([]AttentionRow, error) {
 		out = append(out, AttentionRow{Kind: "email_bounces", At: now,
 			Detail: fmt.Sprintf("Email bounces %.1f%% · 7 days · limit %.0f%%", st.BounceRatePct, st.BounceLimitPct)})
 	}
+	money, err := s.moneyAttention(now)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, money...)
 	rows, err := s.db.Query(`SELECT u.id, u.email, p.name, s.state, s.current_period_end, s.cancel_at FROM users u
 		JOIN subscriptions s ON s.user_id = u.id AND s.ended_at IS NULL JOIN plans p ON p.id = s.plan_id
 		WHERE u.deleted_at IS NULL AND u.disabled_at IS NULL AND s.state = 'free' AND s.current_period_end IS NOT NULL
