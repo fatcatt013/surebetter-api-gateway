@@ -328,3 +328,18 @@ func TestReview4M1_EqualPriceCodeDecides(t *testing.T) {
 		t.Fatalf("renewal: plan %d %s price %d flag %q: PRO-Q was charged", got.planID, got.period, got.price, e.payFlag(t, open))
 	}
 }
+
+// M2 (the reviewer's probe D): the stop tasks of a periodic invoice no subscription held (subID 0) do nothing when a
+// subscription that holds it by the time they run wants it running.
+func TestReview4M2_SubscriptionlessStopRechecksTheHolder(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	pid := e.fakeSubscription(t, "r4m2-nobody@example.com", "live-monthly") // queues its stop (subID 0)
+	_, sv, _ := e.paidSubscription(t, "r4m2@example.com")
+	e.s.db.Exec(`DELETE FROM provider_tasks WHERE subscription_id IS NOT NULL`)
+	e.s.db.Exec(`UPDATE subscriptions SET provider_ref = ? WHERE id = ?`, pid, sv.ID) // a subscription holds pid now
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "active" {
+		t.Fatalf("periodic %q: an old stop suspended a subscription's running periodic invoice", st)
+	}
+}

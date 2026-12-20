@@ -200,6 +200,14 @@ func (s *Service) runTask(t providerTask) error {
 			if w.periodicID != 0 && w.stopped != wantStopped {
 				return nil
 			}
+		} else if t.kind == "suspend" || t.kind == "cancel_open_invoice" {
+			// a periodic invoice no subscription held when queued (review 4, M2): one that holds it now and wants it
+			// running wins
+			if want, err := s.stopWanted(0, pid); err != nil {
+				return err
+			} else if !want {
+				return nil
+			}
 		}
 	}
 	switch t.kind {
