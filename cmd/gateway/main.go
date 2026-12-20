@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +76,18 @@ type Config struct {
 	EmailFrom          string
 	EmailFromName      string
 	BrevoWebhookSecret string
+
+	// Payments (internal/accounts billing.go, internal/fapi). PAYMENTS_PROVIDER: off (default), fake (dev fake FAPI), fapi.
+	PaymentsProvider    string
+	FAPIAPIURL          string
+	FAPIPublicURL       string
+	FAPIFormURL         string
+	FAPIUsername        string
+	FAPIAPIKey          string
+	FAPIWebhookSecret   string
+	FAPICheckoutFieldID int64
+	FAPITestMode        bool
+	FAPIRetryByDate     bool
 }
 
 // authRequired fails closed: only the exact value "false" disables authentication.
@@ -118,6 +131,16 @@ func configFromEnv() Config {
 		EmailFrom:            strings.TrimSpace(getenv("EMAIL_FROM", "")),
 		EmailFromName:        strings.TrimSpace(getenv("EMAIL_FROM_NAME", "SureBetter")),
 		BrevoWebhookSecret:   strings.TrimSpace(getenv("BREVO_WEBHOOK_SECRET", "")),
+		PaymentsProvider:     strings.ToLower(strings.TrimSpace(getenv("PAYMENTS_PROVIDER", "off"))),
+		FAPIAPIURL:           strings.TrimRight(strings.TrimSpace(getenv("FAPI_API_URL", "https://api.fapi.cz")), "/"),
+		FAPIPublicURL:        strings.TrimRight(strings.TrimSpace(getenv("FAPI_PUBLIC_URL", "https://web.fapi.cz")), "/"),
+		FAPIFormURL:          strings.TrimRight(strings.TrimSpace(getenv("FAPI_FORM_URL", "https://form.fapi.cz")), "/"),
+		FAPIUsername:         strings.TrimSpace(getenv("FAPI_USERNAME", "")),
+		FAPIAPIKey:           strings.TrimSpace(getenv("FAPI_API_KEY", "")),
+		FAPIWebhookSecret:    strings.TrimSpace(getenv("FAPI_WEBHOOK_SECRET", "")),
+		FAPICheckoutFieldID:  parseInt64(getenv("FAPI_CHECKOUT_FIELD_ID", "0")),
+		FAPITestMode:         strings.TrimSpace(getenv("FAPI_TEST_MODE", "")) == "1",
+		FAPIRetryByDate:      strings.TrimSpace(getenv("FAPI_RETRY_BY_DATE", "")) == "1",
 	}
 }
 
@@ -1011,6 +1034,11 @@ func main() {
 	acc.SetMailSender(cfg.EmailFromName, cfg.EmailFrom)
 	acc.SetAppURL(cfg.AppPublicURL)
 	acc.SetBrevoWebhookSecret(cfg.BrevoWebhookSecret)
+	payCfg, payClient := paymentsFrom(cfg)
+	if payClient != nil {
+		acc.SetPayments(payCfg, payClient)
+	}
+	log.Info().Str("provider", payCfg.Provider).Bool("test_mode", payCfg.TestMode).Msg("payments provider")
 	log.Info().Str("provider", mailer.Name()).Msg("email provider")
 	if inv, created, err := acc.EnsureBootstrapInvite(); err != nil {
 		log.Fatal().Err(err).Msg("Failed to create the bootstrap admin invite")
@@ -1166,6 +1194,12 @@ func getenv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// parseInt64 is v as an int64, 0 when it is not a number.
+func parseInt64(v string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	return n
 }
 
 func getenvInt(key string, fallback int) int {

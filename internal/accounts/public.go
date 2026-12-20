@@ -35,8 +35,10 @@ type PublicLegal struct {
 
 // PublicPlans is GET /api/public/plans.
 type PublicPlans struct {
-	SignupMode   string       `json:"signup_mode"`   // open, invite_only
-	EmailEnabled bool         `json:"email_enabled"` // false only with EMAIL_PROVIDER=off: sign-up needs no code
+	SignupMode   string       `json:"signup_mode"`        // open, invite_only
+	EmailEnabled bool         `json:"email_enabled"`      // false only with EMAIL_PROVIDER=off: sign-up needs no code
+	Payments     string       `json:"payments"`           // off (no provider), paused (Settings › Disconnect) or on
+	FormURL      string       `json:"form_url,omitempty"` // FAPI's form host while payments are not off: the app loads the form script only from here
 	Plans        []PublicPlan `json:"plans"`
 	Legal        PublicLegal  `json:"legal"`
 }
@@ -93,6 +95,12 @@ func (s *Service) readPublicPlans() (PublicPlans, error) {
 		return PublicPlans{}, err
 	}
 	out := PublicPlans{SignupMode: set.SignupMode, EmailEnabled: s.EmailEnabled(), Plans: []PublicPlan{}, Legal: legalOf(set)}
+	if out.Payments, err = s.paymentsMode(s.db); err != nil {
+		return out, err
+	}
+	if out.Payments != "off" {
+		out.FormURL = s.pay.cfg.FormURL
+	}
 	rows, err := s.db.Query(planSelect + ` WHERE p.visibility = 'public' AND p.archived_at IS NULL ORDER BY p.sort_order, p.id`)
 	if err != nil {
 		return out, err

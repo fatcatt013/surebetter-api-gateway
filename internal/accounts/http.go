@@ -364,6 +364,16 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		errors.Is(err, ErrBadRole), errors.Is(err, ErrSelf), errors.Is(err, ErrBadKind), errors.Is(err, ErrInviteEmail),
 		errors.Is(err, ErrCurrentSession):
 		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrPaymentsOff), errors.Is(err, ErrPaymentsPaused):
+		writeErr(w, http.StatusServiceUnavailable, errCode(err))
+	case errors.Is(err, ErrProvider):
+		writeErr(w, http.StatusBadGateway, "provider_error")
+	case errors.Is(err, ErrNotSellable), errors.Is(err, ErrTrialNotAvailable), errors.Is(err, ErrAlreadySubscribed),
+		errors.Is(err, ErrCheckoutClosed), errors.Is(err, ErrNoTaxDocument), errors.Is(err, ErrPayLinkUnavailable),
+		errors.Is(err, ErrNotWithdrawable), errors.Is(err, ErrNothingPending), errors.Is(err, ErrNotPaid):
+		writeErr(w, http.StatusConflict, errCode(err))
+	case errors.Is(err, ErrRefundTooLarge), errors.Is(err, ErrConsentRequired):
+		writeErr(w, http.StatusBadRequest, errCode(err))
 	default:
 		internalError(w, err)
 	}
@@ -382,4 +392,10 @@ func authError(w http.ResponseWriter, err error) {
 		return
 	}
 	internalError(w, err)
+}
+
+// errCode is the API code of a (possibly wrapped) sentinel error: the text before the first ':'.
+func errCode(err error) string {
+	code, _, _ := strings.Cut(err.Error(), ":")
+	return code
 }

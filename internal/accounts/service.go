@@ -93,6 +93,20 @@ var (
 	ErrBotOrdersOpen      = errors.New("bot_orders_open")
 	ErrAlreadyStaff       = errors.New("already_staff")
 	ErrVersionExists      = errors.New("version_exists")
+	ErrPaymentsOff        = errors.New("payments_off")         // PAYMENTS_PROVIDER=off
+	ErrPaymentsPaused     = errors.New("payments_paused")      // Settings › Disconnect: no new sales
+	ErrProvider           = errors.New("provider_error")       // a FAPI call failed (502)
+	ErrNotSellable        = errors.New("not_sellable")         // the offer has no FAPI form mapped
+	ErrTrialNotAvailable  = errors.New("trial_not_available")  // trial asked for while trialEligible is false
+	ErrAlreadySubscribed  = errors.New("already_subscribed")   // a paid plan is current: change it instead
+	ErrCheckoutClosed     = errors.New("checkout_closed")      // the checkout is paid, failed or expired
+	ErrNoTaxDocument      = errors.New("no_tax_document")      // refund before FAPI issued the tax document
+	ErrPayLinkUnavailable = errors.New("pay_link_unavailable") // the unpaid invoice has no public order page
+	ErrNotWithdrawable    = errors.New("not_withdrawable")
+	ErrRefundTooLarge     = errors.New("refund_too_large")
+	ErrNothingPending     = errors.New("nothing_pending")  // no scheduled change to cancel
+	ErrNotPaid            = errors.New("not_paid")         // the subscription has no payment (free, invite)
+	ErrConsentRequired    = errors.New("consent_required") // the start-now consent box (#c-payment)
 )
 
 // LockedError: too many failures from this IP or for this email; try again after RetryAfter.
@@ -139,6 +153,7 @@ type Service struct {
 	bg                  sync.WaitGroup                 // background work started by requests (Forgot's link)
 	bgHook              func()                         // tests: runs first in each background job
 	public              publicCache                    // GET /api/public/plans, 30 s (public.go)
+	pay                 *payments                      // SetPayments; nil = payments off (billing.go)
 }
 
 // background runs f in its own goroutine (the request has already been answered); waitBackground waits for every job.
