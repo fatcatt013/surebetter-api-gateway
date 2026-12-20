@@ -71,6 +71,9 @@ func (s *Service) processInvoice(id int64) (string, error) {
 		return "", providerErr("tax document", err)
 	}
 	pi := paidInvoice{inv: inv, docID: docID, docNo: docNo}
+	if pi.upTiming, err = s.upgradeTiming(inv); err != nil {
+		return "", err
+	}
 	out, userID, err := s.applyPaid(pi)
 	if err != nil {
 		return "", err
@@ -80,6 +83,27 @@ func (s *Service) processInvoice(id int64) (string, error) {
 		s.wakeMailer()
 	}
 	return out, nil
+}
+
+// upgradeTiming is the FAPI timing of the subscription whose upgrade checkout invoice inv may pay (by our invoice id or
+// the checkout token), asked before the transaction (review 4, I1); zero when it pays no upgrade.
+func (s *Service) upgradeTiming(inv fapi.Invoice) (changeTiming, error) {
+	tok := strings.TrimSpace(inv.CustomField(s.pay.cfg.CheckoutFieldID))
+	var subID int64
+	err := s.db.QueryRow(`SELECT COALESCE(subscription_id, 0) FROM checkouts WHERE kind = 'upgrade' AND status IN ('pending', 'expired')
+		AND (provider_invoice_id = ? OR (? <> '' AND token = ?)) ORDER BY id DESC LIMIT 1`, inv.ID, tok, tok).Scan(&subID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && subID == 0) {
+		return changeTiming{}, nil
+	} else if err != nil {
+		return changeTiming{}, err
+	}
+	sub, err := scanSub(s.db.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE id = ?`, subID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return changeTiming{}, nil
+	} else if err != nil {
+		return changeTiming{}, err
+	}
+	return s.timingOf(sub)
 }
 
 // applyPaid matches paid invoice pi and applies it in one transaction (Decision 8).

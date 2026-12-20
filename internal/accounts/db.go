@@ -758,7 +758,7 @@ var migrations = []string{
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
 	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon, a renewal count
 	// and what the issued next invoice charges as far as we know (open_inv_*: what update_open_invoice last wrote to FAPI, open_inv_id =
-	// that invoice; or, open_inv_id NULL, what an invoice issued before a change of ours charged; cleared at each renewal);
+	// that invoice; or what the invoice FAPI had issued before a change of ours charges; cleared at each renewal);
 	// provider_ref (FAPI periodic invoice id) becomes unique when set. Users gain billing details (JSON) and the FAPI
 	// client id. Settings: issuer, series and card gateway are placeholders until the owner's company exists (P0-4).
 	`CREATE TABLE coupons (

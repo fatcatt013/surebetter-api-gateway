@@ -213,12 +213,12 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	if err := checkText(&note, 500, "note"); err != nil {
 		return nil, err
 	}
+	// FAPI is asked before the transaction: is the next invoice already issued (review 2 C1; review 4 I1: both timings
+	// record what an issued invoice charges)?
 	var tm changeTiming
-	if when == "renewal" { // FAPI is asked before the transaction: is the next invoice already issued (review 2, C1)?
-		if cur, err := currentPaid(s.db, userID); err == nil {
-			if tm, err = s.timingOf(cur); err != nil {
-				return nil, err
-			}
+	if cur, err := currentPaid(s.db, userID); err == nil {
+		if tm, err = s.timingOf(cur); err != nil {
+			return nil, err
 		}
 	}
 	tx, err := s.db.Begin()
@@ -241,7 +241,7 @@ func (s *Service) ChangePlanPaid(a Actor, userID, planID int64, when, note strin
 	if planID == sub.planID {
 		return nil, ErrSamePlan
 	}
-	if err := noteOpenCharge(tx, sub); err != nil { // review 3, N4: what an invoice issued before charges
+	if err := noteOpenCharge(tx, sub, tm); err != nil { // review 3 N4, review 4 I1: what the issued invoice charges
 		return nil, err
 	}
 	if when == "now" { // an earlier pending change is dropped: "now" is the newer choice (review 2, minor 15)

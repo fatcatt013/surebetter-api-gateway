@@ -16,6 +16,9 @@ type paidInvoice struct {
 	inv   fapi.Invoice // the paid invoice (or proforma)
 	docID int64        // its tax document (the invoice itself, or a proforma's child); 0 = not issued yet
 	docNo string       // the tax document's number ("" = not issued yet)
+	// upTiming is the FAPI timing of the subscription an upgrade invoice belongs to, asked before the transaction
+	// (review 4, I1): the upgrade records what an issued renewal invoice charges.
+	upTiming changeTiming
 }
 
 func (pi paidInvoice) amount() int64 { return pi.inv.Total.Kc() }
@@ -156,6 +159,26 @@ func (s *Service) invoiceCharges(tx *sql.Tx, pi paidInvoice, planID int64, perio
 		}
 	}
 	return false, nil
+}
+
+// offerOfInvoice is the plan and period of the paid offer (monthly or quarterly) whose item code a plan line of inv
+// carries; ok false when no line carries a known code.
+func offerOfInvoice(q querier, inv fapi.Invoice) (int64, string, bool, error) {
+	for _, it := range inv.Items {
+		if it.Code == nil || *it.Code == "" || it.Type == "discount" || it.Price < 0 {
+			continue
+		}
+		var planID int64
+		var kind string
+		err := q.QueryRow(`SELECT plan_id, kind FROM plan_offers WHERE item_code = ? AND kind IN ('monthly', 'quarterly')`, *it.Code).Scan(&planID, &kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		} else if err != nil {
+			return 0, "", false, err
+		}
+		return planID, kind, true, nil
+	}
+	return 0, "", false, nil
 }
 
 // checkPurchase is "" when paid invoice pi is what checkout co offered, else the payment flag (nothing is granted):
@@ -411,8 +434,8 @@ type subRow struct {
 	firstPaid          sql.NullInt64
 	couponID           sql.NullInt64
 	providerRef        int64 // the FAPI periodic invoice id (0 = none)
-	// What the issued next invoice charges as far as we know (review 3, N4): what update_open_invoice last wrote to
-	// FAPI (openID = that invoice), or, openID NULL, what an invoice issued before a change of ours charged.
+	// What the issued next invoice openID charges as far as we know (review 3 N4, review 4 I1): what
+	// update_open_invoice last wrote to FAPI, or what that invoice, issued before a change of ours, charges.
 	openPlan   sql.NullInt64
 	openPeriod sql.NullString
 	openPrice  sql.NullInt64
@@ -486,11 +509,12 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	// What the renewal grants is what this invoice charged (review 2 C1, review 3 N4):
 	//  1. what our row wants for this renewal (the pending change due now, else the current plan), when the invoice
 	//     proves it (invoiceCharges; the current plan by the amount alone);
-	//  2. else what update_open_invoice last wrote to this invoice, or what an invoice issued before our last change
-	//     charged (open_inv_*, the invoice id NULL), when the invoice proves that;
-	//  3. else the current plan, as before: flagged change_not_charged when a due change was not charged, else
+	//  2. else what update_open_invoice last wrote to this invoice, or what it charged when issued before our last
+	//     change (open_inv_*), when the invoice proves that;
+	//  3. else the offer the invoice's plan line names by its item code (review 4, I1), at the amount charged;
+	//  4. else the current plan, as before: flagged change_not_charged when a due change was not charged, else
 	//     amount_mismatch when the amount differs.
-	// When 2 or 3 grants something else than what the row wants, what it wants stays pending for the next renewal (the
+	// When 2, 3 or 4 grants something else than what the row wants, what it wants stays pending for the next renewal (the
 	// template carries it) and the payment is flagged change_not_charged.
 	cur := charge{sub.planID, sub.period, sub.price}
 	want := renewalWant(sub)
@@ -506,7 +530,7 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	}
 	if proven {
 		got = want
-	} else if sub.openPrice.Valid && sub.openPlan.Valid && sub.openPeriod.Valid && (!sub.openID.Valid || sub.openID.Int64 == pi.inv.ID) {
+	} else if sub.openPrice.Valid && sub.openPlan.Valid && sub.openPeriod.Valid && sub.openID.Valid && sub.openID.Int64 == pi.inv.ID {
 		rec := charge{sub.openPlan.Int64, sub.openPeriod.String, sub.openPrice.Int64}
 		ok, err := s.invoiceCharges(tx, pi, rec.planID, rec.period, rec.price, want.price)
 		if err != nil {
@@ -514,6 +538,21 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 		}
 		if ok {
 			got, proven = rec, true
+		}
+	}
+	if !proven { // 3. the offer the invoice's item code names (codes are unique across plans and periods, review 4 I1)
+		planID, period, ok, err := offerOfInvoice(tx, pi.inv)
+		if err != nil {
+			return "", 0, err
+		}
+		switch {
+		case !ok:
+		case planID == want.planID && period == want.period:
+			got = want // what the row wants, at another amount: amount_mismatch
+		case planID == cur.planID && period == cur.period && absDiff(pi.amount(), cur.price) <= 1:
+			got, proven = cur, true
+		default:
+			got, proven = charge{planID, period, pi.amount()}, true
 		}
 	}
 	flag := ""

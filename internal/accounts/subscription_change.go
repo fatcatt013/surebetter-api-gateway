@@ -202,16 +202,34 @@ func pendingDue(sub subRow) bool {
 	return (sub.pendingPlan.Valid || sub.pendingPeriod.Valid) && !pendingDeferred(sub)
 }
 
-// noteOpenCharge records, before a change of ours moves what sub's next renewal should charge, what an invoice issued
-// before it charges (open_inv_* with open_inv_id NULL, review 3 N4): the renewal grants that when the invoice was not
-// edited in time. A record already there (an edit FAPI confirmed, or an earlier note) is kept.
-func noteOpenCharge(tx querier, sub subRow) error {
-	if sub.periodicID() == 0 || sub.price == 0 || sub.period == "" || sub.openPrice.Valid {
+// noteOpenCharge records, before a change of ours moves what sub's next renewal should charge, what the invoice FAPI
+// already issued charges (open_inv_*, review 3 N4): the renewal of that invoice grants that when it was not edited in
+// time. tm is the FAPI timing asked before the transaction (review 4, I1): the record is written only when an invoice is
+// issued, tied to its id; a record of an issued invoice already there (an edit FAPI confirmed, or an earlier note) is
+// kept. Nothing issued: no record (FAPI issues the next invoice from the edited template), and a record without an
+// invoice id is cleared (it describes no invoice).
+func noteOpenCharge(tx querier, sub subRow, tm changeTiming) error {
+	if sub.periodicID() == 0 || sub.price == 0 || sub.period == "" {
 		return nil
 	}
+	if !tm.issued || len(tm.openIDs) == 0 {
+		if sub.openPrice.Valid && !sub.openID.Valid {
+			_, err := tx.Exec(`UPDATE subscriptions SET open_inv_plan_id = NULL, open_inv_period = NULL, open_inv_price = NULL, open_inv_id = NULL
+				WHERE id = ?`, sub.id)
+			return err
+		}
+		return nil
+	}
+	if sub.openPrice.Valid && sub.openID.Valid {
+		for _, id := range tm.openIDs {
+			if id == sub.openID.Int64 {
+				return nil
+			}
+		}
+	}
 	c := renewalWant(sub)
-	_, err := tx.Exec(`UPDATE subscriptions SET open_inv_plan_id = ?, open_inv_period = ?, open_inv_price = ?, open_inv_id = NULL WHERE id = ?`,
-		c.planID, c.period, c.price, sub.id)
+	_, err := tx.Exec(`UPDATE subscriptions SET open_inv_plan_id = ?, open_inv_period = ?, open_inv_price = ?, open_inv_id = ? WHERE id = ?`,
+		c.planID, c.period, c.price, tm.openIDs[0], sub.id)
 	return err
 }
 
@@ -449,7 +467,7 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		res.Checkout = &v
 		return res, err
 	case q.When == "now": // below the gateway minimum: switch without a charge
-		if err := noteOpenCharge(tx, q.sub); err != nil {
+		if err := noteOpenCharge(tx, q.sub, tm); err != nil {
 			return res, err
 		}
 		if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, price = ?, updated_at = ? WHERE id = ?`, q.toPlanID, q.Then, now, q.sub.id); err != nil {
@@ -471,7 +489,7 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 		s.conns.AccessChanged(p.UserID)
 		return res, nil
 	}
-	if err := noteOpenCharge(tx, q.sub); err != nil {
+	if err := noteOpenCharge(tx, q.sub, tm); err != nil {
 		return res, err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = ?, pending_period = ?, pending_price = ?, pending_from = ?, updated_at = ?
@@ -530,7 +548,7 @@ func (s *Service) CancelPendingChange(p Principal) error {
 	if chargeDayLocked(sub, tm) {
 		return ErrRenewalPending
 	}
-	if err := noteOpenCharge(tx, sub); err != nil {
+	if err := noteOpenCharge(tx, sub, tm); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET pending_plan_id = NULL, pending_period = NULL, pending_price = NULL, pending_from = NULL,
@@ -597,7 +615,7 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 	if _, err := tx.Exec(`UPDATE checkouts SET status = 'paid', updated_at = ? WHERE id = ?`, now, co.id); err != nil {
 		return "", 0, err
 	}
-	if err := noteOpenCharge(tx, sub); err != nil { // an issued invoice not edited in time still charges the old plan
+	if err := noteOpenCharge(tx, sub, pi.upTiming); err != nil { // an issued invoice not edited in time still charges the old plan
 		return "", 0, err
 	}
 	if _, err := tx.Exec(`UPDATE subscriptions SET plan_id = ?, price = ?, pending_plan_id = NULL, pending_period = NULL, pending_price = NULL,
