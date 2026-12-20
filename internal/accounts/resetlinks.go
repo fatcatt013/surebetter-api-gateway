@@ -204,12 +204,12 @@ func (s *Service) ResetWithLink(c ClientInfo, token, password string) (Principal
 			return Principal{}, "", err
 		}
 	}
-	// An unproven account may be held by whoever signed up with the address: everything but the bot logins and proxies
-	// goes (codes, Telegram link, ws tickets); the sessions went above.
+	// An unproven account may be held by whoever signed up with the address: everything the old holder set up goes
+	// (codes, Telegram link, ws tickets, bot logins, proxies, recordings); the sessions went above.
 	var pu purged
 	if unproven.Valid {
 		var err error
-		if pu, err = s.purgeAccess(tx, uid, now, purgeOpts{}); err != nil {
+		if pu, err = s.purgeAccess(tx, uid, now, purgeOpts{secrets: true}); err != nil {
 			return Principal{}, "", err
 		}
 	}

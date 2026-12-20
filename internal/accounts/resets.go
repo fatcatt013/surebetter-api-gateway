@@ -129,9 +129,9 @@ func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Princi
 		return Principal{}, "", ErrResetInvalid
 	}
 	var p Principal
-	var onboarded, disabled sql.NullInt64
-	if err := tx.QueryRow(`SELECT id, email, role, onboarded_at, disabled_at FROM users WHERE id = ?`, uid).
-		Scan(&p.UserID, &p.Email, &p.Role, &onboarded, &disabled); err != nil {
+	var onboarded, disabled, verified sql.NullInt64
+	if err := tx.QueryRow(`SELECT id, email, role, onboarded_at, disabled_at, email_verified_at FROM users WHERE id = ?`, uid).
+		Scan(&p.UserID, &p.Email, &p.Role, &onboarded, &disabled, &verified); err != nil {
 		return Principal{}, "", err
 	}
 	if disabled.Valid {
@@ -151,12 +151,24 @@ func (s *Service) ResetPasswordFrom(c ClientInfo, code, password string) (Princi
 			return Principal{}, "", err
 		}
 	}
+	// An unverified account (a squatted address rescued by staff while email is off) may hold the old holder's codes,
+	// Telegram link, bot logins and proxies: they all go. A verified account keeps them.
+	var pu purged
+	if !verified.Valid {
+		var err error
+		if pu, err = s.purgeAccess(tx, uid, now, purgeOpts{secrets: true}); err != nil {
+			return Principal{}, "", err
+		}
+	}
 	token, sid, err := s.createSession(tx, uid, c)
 	if err != nil {
 		return Principal{}, "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return Principal{}, "", err
+	}
+	if !verified.Valid {
+		s.closePurged(pu, true)
 	}
 	s.conns.CloseUser(uid) // the new session has no sockets yet; extension sockets reconnect with a ticket
 	p.SessionID = sid

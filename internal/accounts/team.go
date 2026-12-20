@@ -53,9 +53,9 @@ func (s *Service) AddTeamMember(a Actor, email, role string) (TeamMember, error)
 	defer tx.Rollback()
 	var m TeamMember
 	var staff sql.NullString
-	var seen, disabled sql.NullInt64
-	err = tx.QueryRow(`SELECT id, email, staff_role, last_seen_at, disabled_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
-		Scan(&m.ID, &m.Email, &staff, &seen, &disabled)
+	var seen, disabled, verified sql.NullInt64
+	err = tx.QueryRow(`SELECT id, email, staff_role, last_seen_at, disabled_at, email_verified_at FROM users WHERE email = ? AND deleted_at IS NULL`, email).
+		Scan(&m.ID, &m.Email, &staff, &seen, &disabled, &verified)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TeamMember{}, ErrNotFound
 	}
@@ -67,6 +67,10 @@ func (s *Service) AddTeamMember(a Actor, email, role string) (TeamMember, error)
 	}
 	if disabled.Valid {
 		return TeamMember{}, ErrUserDisabled
+	}
+	// An address never proven may belong to whoever signed up with it (email off): its live session must not turn staff.
+	if !verified.Valid {
+		return TeamMember{}, ErrUserUnverified
 	}
 	if _, err := tx.Exec(`UPDATE users SET staff_role = ?, role = ? WHERE id = ?`, role, legacyRole(role), m.ID); err != nil {
 		return TeamMember{}, err

@@ -132,9 +132,9 @@ func TestC2_ForgotResetsUnprovenAndRevokesAccess(t *testing.T) {
 			t.Errorf("%s left %d", name, n)
 		}
 	}
-	// bot logins and proxies are kept
-	if countRows(t, s, `SELECT COUNT(*) FROM bot_logins WHERE user_id = ?`, uid) != 1 || countRows(t, s, `SELECT COUNT(*) FROM bot_proxies WHERE user_id = ?`, uid) != 1 {
-		t.Error("bot logins or proxies deleted")
+	// the old holder's bot logins and proxies go too (review I-2)
+	if countRows(t, s, `SELECT COUNT(*) FROM bot_logins WHERE user_id = ?`, uid) != 0 || countRows(t, s, `SELECT COUNT(*) FROM bot_proxies WHERE user_id = ?`, uid) != 0 {
+		t.Error("bot logins or proxies kept")
 	}
 	s.tickets.mu.Lock()
 	for _, tk := range s.tickets.m {
