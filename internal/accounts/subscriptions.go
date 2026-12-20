@@ -213,6 +213,12 @@ func (s *Service) expireOne(id, userID int64, email, reason string, seenUpdatedA
 		TargetID: userID, TargetLabel: email, Detail: reason}); err != nil {
 		return false, err
 	}
+	// Nothing is charged after access ended (Decision 24).
+	if sub, err := scanSub(tx.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE id = ?`, id)); err == nil && sub.periodicID() != 0 {
+		if err := s.queueStopTasks(tx, sub, "Subscription expired"); err != nil {
+			return false, err
+		}
+	}
 	return true, tx.Commit()
 }
 

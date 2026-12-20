@@ -87,6 +87,7 @@ func (s *Service) Handler() http.Handler {
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/grant", s.handleGrant)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/remove-free", s.handleRemoveFree)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/change-plan", s.handleChangePlan)
+	staff(PermSubscriptions, "POST /api/admin/customers/{id}/cancel", s.handleAdminCancel)
 	staff(PermResets, "POST /api/admin/customers/{id}/reset", s.handleCreateReset)
 	staff(PermResets, "POST /api/admin/customers/{id}/signout", s.handleSignOut)
 	staff(PermDisable, "POST /api/admin/customers/{id}/disable", s.handleSetDisabled(true))

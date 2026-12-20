@@ -361,13 +361,12 @@ func (s *Service) DeleteAccount(p Principal, ip, password string) error {
 	}
 	now := s.nowMs()
 	if ok {
-		grace, err := s.grace(tx)
-		if err != nil {
-			return err
-		}
-		switch effectiveState(cur.state, cur.end, cur.cancelAt, now, grace) { // what the account has now, not as stored
-		case StateTrialing, StateActive, StateCancels, StatePastDue:
-			return ErrPaidSubscription
+		// A paid plan no longer blocks (Decision 25): access ends now, no refund (withdraw first), the FAPI template
+		// is suspended and its open invoice cancelled by tasks.
+		if sub, perr := currentPaid(tx, uid); perr == nil {
+			if err := s.queueStopTasks(tx, sub, "Account deleted"); err != nil {
+				return err
+			}
 		}
 		if err := s.endSubscription(tx, cur.id, uid, StateCancelled, 0, "Account deleted"); err != nil {
 			return err

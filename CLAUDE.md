@@ -118,7 +118,7 @@ Patches are **batched** in a `BROADCAST_BATCH_MS` (default 50ms) window before b
   then `srv.Shutdown`, then `acc.WaitBackground(10 s)` (background jobs of requests, e.g. forgot-password); the deferred
   `accountsDB.Close()` runs last, so a send in flight and a background job settle before the DB closes.
 - Account deletion (`DeleteAccount`): refused `409 bot_orders_open` while a bot order is waiting or running (also
-  `last_owner`, `paid_subscription`); the row's email becomes `deleted-<id>-<12 hex>@deleted.invalid` (normalizeEmail refuses the `.invalid` TLD) and the old address is kept
+  `last_owner`; a paid plan no longer blocks: it ends at once and FAPI is stopped by tasks); the row's email becomes `deleted-<id>-<12 hex>@deleted.invalid` (normalizeEmail refuses the `.invalid` TLD) and the old address is kept
   in `users.deleted_email`, which feeds `trial_eligible` (a deleted account's trial still counts). It revokes bot codes
   but never pauses bots. `AuthenticateCode` and `validity` (`StillValid`, tickets) require `u.deleted_at IS NULL`.
 - Extension codes: an extension code whose account lacks `extension` is not "invalid": `AuthenticateCode` answers

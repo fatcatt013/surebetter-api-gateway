@@ -105,8 +105,8 @@ func TestDeleteAccount_PaidGuardUsesTheEffectiveState(t *testing.T) {
 	p, _ := mustUser(t, s, "cancels@example.com", RoleUser)
 	s.db.Exec(`UPDATE subscriptions SET state = 'active', price = 990, period = 'monthly', current_period_end = ?, cancel_at = ?
 		WHERE user_id = ? AND ended_at IS NULL`, now+(10*24*time.Hour).Milliseconds(), now+(10*24*time.Hour).Milliseconds(), p.UserID)
-	if err := s.DeleteAccount(p, "1.1.1.1", testPassword); err != ErrPaidSubscription {
-		t.Fatalf("a paid plan that cancels later: %v", err)
+	if err := s.DeleteAccount(p, "1.1.1.1", testPassword); err != nil {
+		t.Fatalf("a paid plan that cancels later no longer blocks (Decision 25): %v", err)
 	}
 	q, _ := mustUser(t, s, "lapsed@example.com", RoleUser)
 	s.db.Exec(`UPDATE subscriptions SET state = 'active', price = 990, period = 'monthly', current_period_end = ?

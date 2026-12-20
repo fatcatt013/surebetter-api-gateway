@@ -118,11 +118,18 @@ func (s *Service) handleChangePlan(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		PlanID int64  `json:"plan_id"`
 		Note   string `json:"note"`
+		When   string `json:"when"` // paid subscriptions only: now (no charge) or renewal
 	}
 	if !decodeJSON(w, r, &in, smallBody) {
 		return
 	}
-	sub, err := s.ChangePlan(ActorOf(r), id, in.PlanID, in.Note)
+	var sub *SubscriptionView
+	var err error
+	if _, perr := currentPaid(s.db, id); perr == nil {
+		sub, err = s.ChangePlanPaid(ActorOf(r), id, in.PlanID, in.When, in.Note)
+	} else {
+		sub, err = s.ChangePlan(ActorOf(r), id, in.PlanID, in.Note)
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return

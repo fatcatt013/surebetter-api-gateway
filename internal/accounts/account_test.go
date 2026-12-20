@@ -147,7 +147,7 @@ func TestDeleteAccount(t *testing.T) {
 	mustUser(t, s, "d@example.com", RoleUser) // the address is free again
 }
 
-func TestDeleteAccount_LastOwnerAndPaidAreRefused(t *testing.T) {
+func TestDeleteAccount_LastOwnerIsRefusedAndAPaidPlanIsNot(t *testing.T) {
 	s, _, _ := newTestService(t)
 	ownerID, _ := staffUser(t, s, "owner@example.com", StaffOwner)
 	if err := s.DeleteAccount(Principal{UserID: ownerID}, "1.1.1.1", testPassword); err != ErrLastOwner {
@@ -157,7 +157,7 @@ func TestDeleteAccount_LastOwnerAndPaidAreRefused(t *testing.T) {
 	// a period end ahead: a paid row without one is expired by its effective state (review 2, M6)
 	s.db.Exec(`UPDATE subscriptions SET state = 'active', price = 990, period = 'monthly', current_period_end = ? WHERE user_id = ? AND ended_at IS NULL`,
 		s.nowMs()+86_400_000, p.UserID)
-	if err := s.DeleteAccount(p, "1.1.1.1", testPassword); err != ErrPaidSubscription {
-		t.Fatalf("a paid subscription: %v", err)
+	if err := s.DeleteAccount(p, "1.1.1.1", testPassword); err != nil {
+		t.Fatalf("a paid subscription no longer blocks the deletion (Decision 25): %v", err)
 	}
 }
