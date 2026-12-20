@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/surebetter/api-gateway/internal/fapi"
+	"github.com/surebetter/api-gateway/internal/fapi/fake"
 )
 
 // I1 (the reviewer's probe E): a change made before FAPI issued the next invoice writes no record (FAPI issues that
@@ -185,5 +186,37 @@ func TestReview4I2_PaidAfterEndQueuesTheStopAgain(t *testing.T) {
 	e.s.RunTasksOnce()
 	if st := e.periodicStatus(t, pid); st != "suspended" {
 		t.Fatalf("periodic %q after a renewal paid into an ended subscription", st)
+	}
+}
+
+// I3 (a): a paid invoice of a FAPI periodic invoice that matches nothing and carries none of our offers' item codes is
+// not ours to stop (the reconcile lists any paid invoice of a customer email): recorded for staff, the periodic left
+// running, no "FAPI stopped" in Needs attention.
+func TestReview4I3a_ForeignPeriodicIsNotStopped(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.fake.SetForm(fake.Form{ID: 901, Path: "ebook-monthly", ItemCode: "EBOOK-M", ItemName: "E-book club", Price: 290, Period: "1 months"})
+	pid := e.fakeSubscription(t, "r4i3a@example.com", "ebook-monthly")
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "active" {
+		t.Fatalf("periodic %q: another product's subscription was stopped", st)
+	}
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE kind IN ('suspend', 'cancel_open_invoice')`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d stop tasks queued for a periodic invoice that is not ours", n)
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	found := false
+	for _, r := range rows {
+		if r.Kind == "unmatched" && r.Email == "r4i3a@example.com" {
+			found = true
+			if r.Recurring {
+				t.Fatalf("row %+v says FAPI stopped", r)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no unmatched row: %+v", rows)
 	}
 }

@@ -180,8 +180,10 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 // recordUnmatched records a paid invoice that matches nothing (review 2, I5): on the account FAPI's client id names
 // (else the customer email's live account) as a payment flagged unmatched, else in unmatched_payments. Both show in
 // Needs attention; a repeat changes nothing. An invoice of a FAPI periodic invoice (no subscription of ours holds it)
-// also stops that periodic invoice, like stopPeriodic after a deletion (review 3, N5): nothing grants it, so FAPI must
-// not charge it again; the row keeps the periodic id (recurring in Needs attention).
+// that carries one of our offers' item codes also stops that periodic invoice, like stopPeriodic after a deletion
+// (review 3, N5): nothing grants it, so FAPI must not charge it again; the row keeps the periodic id (recurring in Needs
+// attention). Without our item code it may be another product of the same FAPI account (the reconcile lists any paid
+// invoice of a customer email): only recorded, never stopped (review 4, I3 a).
 func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
 	email := strings.ToLower(strings.TrimSpace(pi.inv.Customer.Email))
 	var userID int64
@@ -190,9 +192,13 @@ func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	var periodic sql.NullInt64
+	var periodic sql.NullInt64 // set only for a periodic invoice of ours, which is stopped (review 4, I3 a)
 	if pi.inv.PeriodicInvoice != nil && *pi.inv.PeriodicInvoice != 0 {
-		periodic = sql.NullInt64{Int64: *pi.inv.PeriodicInvoice, Valid: true}
+		if ours, err := carriesOurCode(tx, pi.inv); err != nil {
+			return err
+		} else if ours {
+			periodic = sql.NullInt64{Int64: *pi.inv.PeriodicInvoice, Valid: true}
+		}
 	}
 	now := s.nowMs()
 	var res sql.Result
@@ -216,6 +222,22 @@ func (s *Service) recordUnmatched(tx *sql.Tx, pi paidInvoice) error {
 		return nil
 	}
 	return s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Payment matches no subscription")
+}
+
+// carriesOurCode: a line of inv carries one of our offers' item codes (any plan, any kind).
+func carriesOurCode(q querier, inv fapi.Invoice) (bool, error) {
+	for _, it := range inv.Items {
+		if it.Code == nil || *it.Code == "" {
+			continue
+		}
+		var ok bool
+		if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM plan_offers WHERE item_code = ?)`, *it.Code).Scan(&ok); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ResolveUnmatched is POST /api/admin/unmatched-payments/{id}/resolve: staff settled an unmatched payment outside the
