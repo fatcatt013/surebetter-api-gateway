@@ -71,10 +71,11 @@ func (s *Service) moneyAttention(now int64) ([]AttentionRow, error) {
 			FROM refunds r JOIN users u ON u.id = r.user_id
 			WHERE r.status = 'unknown' OR (r.status = 'requesting' AND r.created_at <= ?) ORDER BY r.id DESC LIMIT ?`,
 			[]any{now - refundStuckAfter, attentionPerKind}, plain},
-		// a payment flagged as odd money leaves the list when a refund that moved money is done on it
+		// a payment flagged as odd money leaves the list when a refund that moved money is done on it, or staff resolve
+		// the flag (review 3, minor 1)
 		{"flagged", `SELECT u.id, u.email, p.flag, p.amount, p.invoice_no, COALESCE(p.paid_at, p.created_at), p.id, p.provider_invoice_id,
 				p.flag = 'unmatched' AND p.provider_periodic_id IS NOT NULL
-			FROM payments p JOIN users u ON u.id = p.user_id WHERE p.flag <> ''
+			FROM payments p JOIN users u ON u.id = p.user_id WHERE p.flag <> '' AND p.flag_resolved_at IS NULL
 			AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.status = 'done' AND r.kind <> 'fapi')
 			ORDER BY p.id DESC LIMIT ?`, []any{attentionPerKind}, func(rows *sql.Rows, r *AttentionRow) error {
 			var amount int64

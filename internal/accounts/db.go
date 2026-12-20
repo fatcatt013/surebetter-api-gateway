@@ -752,7 +752,7 @@ var migrations = []string{
 	// checkouts are a customer's purchase attempts: new (FAPI form) or upgrade (an invoice we create); token = the FAPI
 	// custom field value. payments: one row per FAPI invoice (provider_invoice_id UNIQUE: the idempotency key of every
 	// webhook and reconcile), provider_document_id = the tax document (PDF, credit-note parent), flag = odd money for
-	// Needs attention, provider_periodic_id = the FAPI periodic invoice of an unmatched payment (stopped, "recurring"). refunds are written before the FAPI call and never retried blindly (status unknown = staff
+	// Needs attention (flag_resolved_* = staff settled it; the flag stays for the history), provider_periodic_id = the FAPI periodic invoice of an unmatched payment (stopped, "recurring"). refunds are written before the FAPI call and never retried blindly (status unknown = staff
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
 	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one). billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
@@ -835,6 +835,9 @@ var migrations = []string{
 		retries              INTEGER NOT NULL DEFAULT 0,
 		last_failed_at       INTEGER,
 		refunded             INTEGER NOT NULL DEFAULT 0,
+		flag_resolved_at     INTEGER,
+		flag_resolved_by     INTEGER REFERENCES users (id),
+		flag_note            TEXT    NOT NULL DEFAULT '',
 		flag                 TEXT    NOT NULL DEFAULT '' CHECK (flag IN ('', 'amount_mismatch', 'offer_mismatch', 'paid_after_end', 'charged_after_cancel', 'double_purchase', 'unmatched', 'change_not_charged', 'account_deleted', 'upgrade_stale', 'coupon_overused')),
 		created_at           INTEGER NOT NULL,
 		paid_at              INTEGER,

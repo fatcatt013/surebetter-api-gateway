@@ -481,3 +481,58 @@ func TestReview3M2_ChargedAfterCancelKeepsTheMismatch(t *testing.T) {
 		t.Fatalf("audit detail %q", detail)
 	}
 }
+
+// Minor 1: staff resolve a flagged payment with a note: who and when are recorded (columns and audit), it leaves Needs
+// attention, and the flag stays visible in the payments list.
+func TestReview3M1_ResolveAFlaggedPayment(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "m1@example.com")
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs())*time.Millisecond - 24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, "")
+	ctx, cancel := fapiCtx()
+	inv, _ := e.s.pay.fapi.Invoice(ctx, open)
+	e.s.pay.fapi.UpdateItem(ctx, inv.Items[0].ID, inv.Items[0].Name, 990, "")
+	cancel()
+	e.clk.advance(24 * time.Hour)
+	e.fake.Renew(pid)
+	var payID, firstID int64
+	e.s.db.QueryRow(`SELECT id FROM payments WHERE provider_invoice_id = ?`, open).Scan(&payID)
+	e.s.db.QueryRow(`SELECT id FROM payments WHERE user_id = ? AND flag = '' ORDER BY id LIMIT 1`, p.UserID).Scan(&firstID)
+	a := testActor(t, e.s)
+	if err := e.s.ResolvePaymentFlag(a, firstID, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resolve an unflagged payment: %v", err)
+	}
+	if err := e.s.ResolvePaymentFlag(a, payID, "customer agreed, FAPI price fixed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.ResolvePaymentFlag(a, payID, "again"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second resolve: %v", err)
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	for _, r := range rows {
+		if r.PaymentID == payID {
+			t.Fatalf("still in Needs attention: %+v", r)
+		}
+	}
+	page, err := e.s.ListPayments(PaymentFilter{Range: "all", Status: "flagged"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row *PaymentRow
+	for i := range page.Rows {
+		if page.Rows[i].ID == payID {
+			row = &page.Rows[i]
+		}
+	}
+	if row == nil || row.Flag != "amount_mismatch" || row.FlagResolvedAt == nil || row.FlagNote != "customer agreed, FAPI price fixed" {
+		t.Fatalf("history row %+v: the flag stays, with who resolved it", row)
+	}
+	var by int64
+	e.s.db.QueryRow(`SELECT COALESCE(flag_resolved_by, 0) FROM payments WHERE id = ?`, payID).Scan(&by)
+	var n int
+	e.s.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action = 'payment.flag_resolved'`).Scan(&n)
+	if by != a.ID || n != 1 {
+		t.Fatalf("resolved by %d (want %d), audit rows %d", by, a.ID, n)
+	}
+}

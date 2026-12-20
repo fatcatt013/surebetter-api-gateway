@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -212,6 +213,57 @@ func (s *Service) ResolveUnmatched(a Actor, id int64, note string) error {
 	}
 	s.logAudit(a.entry("payment.unmatched_resolved", "payment", id, strconv.FormatInt(inv, 10), kc(amount)+" · "+note))
 	return nil
+}
+
+// ResolvePaymentFlag is POST /api/admin/payments/{id}/flag/resolve {note}: staff settled a flagged payment (refunded,
+// granted, or checked it is fine). Who, when and the note are stored on the payment and in the audit log; it leaves
+// Needs attention, and the flag stays in the payments history (review 3, minor 1). ErrNotFound: no payment with that id
+// and an open flag.
+func (s *Service) ResolvePaymentFlag(a Actor, id int64, note string) error {
+	if err := checkText(&note, 500, "note"); err != nil {
+		return err
+	}
+	var flag, email string
+	var amount int64
+	if err := s.db.QueryRow(`SELECT p.flag, p.amount, u.email FROM payments p JOIN users u ON u.id = p.user_id
+		WHERE p.id = ? AND p.flag <> '' AND p.flag_resolved_at IS NULL`, id).Scan(&flag, &amount, &email); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if res, err := tx.Exec(`UPDATE payments SET flag_resolved_at = ?, flag_resolved_by = ?, flag_note = ?, updated_at = ?
+		WHERE id = ? AND flag <> '' AND flag_resolved_at IS NULL`, s.nowMs(), nullID(a.ID), note, s.nowMs(), id); err != nil {
+		return err
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if err := s.writeAudit(tx, a.entry("payment.flag_resolved", "payment", id, email, fmt.Sprintf("%s · %s · %s", flag, kc(amount), note))); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Service) handleResolvePaymentFlag(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Note string `json:"note"`
+	}
+	if !decodeJSON(w, r, &in, 2<<10) {
+		return
+	}
+	if err := s.ResolvePaymentFlag(ActorOf(r), id, in.Note); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Service) handleResolveUnmatched(w http.ResponseWriter, r *http.Request) {

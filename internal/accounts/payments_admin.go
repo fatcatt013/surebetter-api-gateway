@@ -34,6 +34,9 @@ type PaymentRow struct {
 	Failure    string `json:"failure"`
 	At         int64  `json:"at"`
 	Refundable int64  `json:"refundable"` // amount − refunded − refunds in flight (requesting or unknown)
+	// FlagResolvedAt / FlagNote: staff resolved the flag (it stays shown; review 3, minor 1). null = open.
+	FlagResolvedAt *int64 `json:"flag_resolved_at"`
+	FlagNote       string `json:"flag_note"`
 }
 
 // PaymentTiles are the tiles of #a-payments.
@@ -122,7 +125,8 @@ func (s *Service) ListPayments(f PaymentFilter) (PaymentPage, error) {
 	}
 	rows, err := s.db.Query(`SELECT p.id, p.user_id, u.email, COALESCE(pl.name, ''), COALESCE(p.period, ''), p.kind, p.amount, p.refunded,
 			p.status, p.flag, p.invoice_no, p.retries, p.failure, COALESCE(p.paid_at, p.created_at),
-			p.amount - p.refunded - (SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.payment_id = p.id AND r.status IN ('requesting', 'unknown'))
+			p.amount - p.refunded - (SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.payment_id = p.id AND r.status IN ('requesting', 'unknown')),
+			p.flag_resolved_at, p.flag_note
 		FROM payments p JOIN users u ON u.id = p.user_id LEFT JOIN plans pl ON pl.id = p.plan_id
 		WHERE `+strings.Join(where, " AND ")+` ORDER BY p.id DESC LIMIT `+strconv.Itoa(f.Limit), args...)
 	if err != nil {
@@ -133,7 +137,7 @@ func (s *Service) ListPayments(f PaymentFilter) (PaymentPage, error) {
 	for rows.Next() {
 		var r PaymentRow
 		if err := rows.Scan(&r.ID, &r.UserID, &r.Email, &r.Plan, &r.Period, &r.Kind, &r.Amount, &r.Refunded, &r.Status, &r.Flag,
-			&r.InvoiceNo, &r.Attempts, &r.Failure, &r.At, &r.Refundable); err != nil {
+			&r.InvoiceNo, &r.Attempts, &r.Failure, &r.At, &r.Refundable, &r.FlagResolvedAt, &r.FlagNote); err != nil {
 			return page, err
 		}
 		if r.Status != "paid" && r.Status != "partially_refunded" || r.Refundable < 0 {
