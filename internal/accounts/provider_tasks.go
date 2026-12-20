@@ -69,9 +69,16 @@ func (s *Service) requeueStale() {
 	}
 }
 
-// RunTasksOnce runs the due tasks (at most 20) and answers how many ran. Payments off: nothing runs (tasks wait). A
-// task of a subscription waits while an earlier task of the same subscription is queued, running or failed (review 2,
-// I2): a failed one holds the rest until staff retry it.
+// waitsSQL is true for task t (the outer alias) while an earlier task of its subscription that it must wait for is
+// not settled. It is part of the SELECT (review 3, N1): LIMIT counts only runnable tasks, so blocked ones never fill
+// a batch, and part of the claim.
+const waitsSQL = `EXISTS (SELECT 1 FROM provider_tasks e WHERE t.subscription_id IS NOT NULL AND e.subscription_id = t.subscription_id
+	AND e.id < t.id AND e.status IN ('queued', 'running', 'failed'))`
+
+// RunTasksOnce runs the due tasks (batches of at most 20, again while a batch ran something and fewer than 100 ran, so
+// a task that waited for one of the batch runs in the same pass) and answers how many ran. Payments off: nothing runs (tasks wait). A task of
+// a subscription waits while an earlier task of the same subscription is queued, running or failed (review 2, I2): a
+// failed one holds the rest until staff retry it.
 func (s *Service) RunTasksOnce() int {
 	if s.pay == nil {
 		return 0
@@ -79,11 +86,24 @@ func (s *Service) RunTasksOnce() int {
 	s.taskMu.Lock()
 	defer s.taskMu.Unlock()
 	s.requeueStale()
-	rows, err := s.db.Query(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks WHERE status = 'queued'
-		AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
+	ran := 0
+	for ran < 100 { // a pass is bounded; the rest runs in the next one
+		n, ok := s.runTaskBatch()
+		ran += n
+		if !ok || n == 0 {
+			break
+		}
+	}
+	return ran
+}
+
+// runTaskBatch runs up to 20 runnable due tasks; ok false = the database failed.
+func (s *Service) runTaskBatch() (int, bool) {
+	rows, err := s.db.Query(`SELECT id, kind, COALESCE(subscription_id, 0), args_json, attempts FROM provider_tasks t WHERE status = 'queued'
+		AND next_attempt_at <= ? AND NOT `+waitsSQL+` ORDER BY next_attempt_at, id LIMIT 20`, s.nowMs())
 	if err != nil {
 		log.Error().Err(err).Msg("billing: read tasks")
-		return 0
+		return 0, false
 	}
 	var due []providerTask
 	for rows.Next() {
@@ -92,7 +112,7 @@ func (s *Service) RunTasksOnce() int {
 		if err := rows.Scan(&t.id, &t.kind, &t.subID, &args, &t.attempts); err != nil {
 			rows.Close()
 			log.Error().Err(err).Msg("billing: scan task")
-			return 0
+			return 0, false
 		}
 		json.Unmarshal([]byte(args), &t.args)
 		due = append(due, t)
@@ -100,10 +120,8 @@ func (s *Service) RunTasksOnce() int {
 	rows.Close()
 	ran := 0
 	for _, t := range due {
-		if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'
-			AND NOT EXISTS (SELECT 1 FROM provider_tasks e WHERE ? <> 0 AND e.subscription_id = ? AND e.id < ?
-				AND e.status IN ('queued', 'running', 'failed'))`,
-			s.nowMs(), t.id, t.subID, t.subID, t.id); err != nil {
+		if res, err := s.db.Exec(`UPDATE provider_tasks AS t SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'
+			AND NOT `+waitsSQL, s.nowMs(), t.id); err != nil {
 			log.Error().Err(err).Int64("task", t.id).Msg("billing: claim task")
 			continue
 		} else if n, _ := res.RowsAffected(); n == 0 {
@@ -113,7 +131,7 @@ func (s *Service) RunTasksOnce() int {
 		runErr := s.runTask(t)
 		s.settleTask(t, runErr)
 	}
-	return ran
+	return ran, true
 }
 
 // nudgeTasks asks RunBilling for a pass now (non-blocking; a pass already asked for is enough).
