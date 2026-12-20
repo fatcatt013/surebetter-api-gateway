@@ -154,7 +154,7 @@ func (s *Service) CreateCoupon(a Actor, in CouponInput) (CouponView, error) {
 		return CouponView{}, &FieldError{Field: "code"}
 	case in.Kind != "percent" && in.Kind != "amount":
 		return CouponView{}, &FieldError{Field: "kind"}
-	case in.Value <= 0 || (in.Kind == "percent" && in.Value > 100) || in.Value > 1_000_000:
+	case in.Value <= 0 || (in.Kind == "percent" && in.Value > 99) || in.Value > 1_000_000:
 		return CouponView{}, &FieldError{Field: "value"}
 	case in.Duration != "first" && in.Duration != "every":
 		return CouponView{}, &FieldError{Field: "duration"}

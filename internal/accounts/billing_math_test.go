@@ -64,6 +64,9 @@ func TestWithdrawalRefund(t *testing.T) {
 
 // #c-payment-coupon: VANOCE26 −20 % on 1 990 = −398, due 1 592. Amount coupons never go below the gateway minimum.
 func TestCouponDiscount(t *testing.T) {
+	if d := couponDiscount("percent", 99, 20); d != 20-minCharge {
+		t.Fatalf("a percent coupon must leave minCharge to pay: %d", d)
+	}
 	if d := couponDiscount("percent", 20, 1990); d != 398 {
 		t.Fatalf("20 %% of 1990 = %d", d)
 	}

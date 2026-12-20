@@ -80,14 +80,15 @@ func withdrawalRefund(paid, used, total int64) int64 {
 	return paid - roundDiv(paid*used, total)
 }
 
-// couponDiscount is what coupon (kind percent|amount, value) takes off price. An amount coupon leaves at least
-// minCharge to pay.
+// couponDiscount is what coupon (kind percent|amount, value) takes off price, in whole Kč. Either kind leaves at
+// least minCharge to pay (no 0 Kč card orders). The fake FAPI rounds a code's discount the same way.
 func couponDiscount(kind string, value, price int64) int64 {
+	d := value
 	if kind == "percent" {
-		return roundDiv(price*value, 100)
+		d = roundDiv(price*value, 100)
 	}
-	if price-value < minCharge {
+	if price-d < minCharge {
 		return max(price-minCharge, 0)
 	}
-	return value
+	return d
 }

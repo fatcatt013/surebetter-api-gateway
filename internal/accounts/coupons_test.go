@@ -32,6 +32,7 @@ func TestCoupons_CreateMirrorsToFAPI(t *testing.T) {
 	for _, bad := range []CouponInput{
 		{Code: "A", Kind: "percent", Value: 10, Duration: "first"},
 		{Code: "OK10", Kind: "percent", Value: 101, Duration: "first"},
+		{Code: "OK10", Kind: "percent", Value: 100, Duration: "first"}, // never a free order
 		{Code: "OK10", Kind: "free", Value: 10, Duration: "first"},
 		{Code: "OK10", Kind: "amount", Value: 0, Duration: "first"},
 		{Code: "OK10", Kind: "amount", Value: 100, Duration: "forever"},
