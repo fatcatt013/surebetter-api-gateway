@@ -754,7 +754,7 @@ var migrations = []string{
 	// webhook and reconcile), provider_document_id = the tax document (PDF, credit-note parent), flag = odd money for
 	// Needs attention. refunds are written before the FAPI call and never retried blindly (status unknown = staff
 	// check). provider_events = every webhook delivery and our answer (Settings card, webhook health). provider_tasks =
-	// FAPI writes queued by a committed state change, run by RunBilling with backoff. billing_mails dedupes reminders;
+	// FAPI writes queued by a committed state change, run by RunBilling with backoff (skipped = staff settled a failed one). billing_mails dedupes reminders;
 	// mrr_snapshots = one row a day for the MRR chart and churn. Subscriptions gain the change scheduled for the next
 	// renewal (pending_*; pending_from = the period end from which the renewal invoice must charge it), the cancel reason, the first payment (withdrawal window), the coupon and a renewal count;
 	// provider_ref (FAPI periodic invoice id) becomes unique when set. Users gain billing details (JSON) and the FAPI
@@ -890,7 +890,7 @@ var migrations = []string{
 		kind            TEXT    NOT NULL,
 		subscription_id INTEGER REFERENCES subscriptions (id),
 		args_json       TEXT    NOT NULL DEFAULT '{}',
-		status          TEXT    NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed')),
+		status          TEXT    NOT NULL CHECK (status IN ('queued', 'running', 'done', 'failed', 'skipped')),
 		attempts        INTEGER NOT NULL DEFAULT 0,
 		next_attempt_at INTEGER NOT NULL,
 		last_error      TEXT    NOT NULL DEFAULT '',

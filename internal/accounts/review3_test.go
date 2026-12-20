@@ -1,6 +1,9 @@
 package accounts
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,5 +36,120 @@ func TestReview3N1_BlockedTasksNeverStarveTheQueue(t *testing.T) {
 	e.s.db.QueryRow(`SELECT COUNT(*) FROM provider_tasks WHERE status <> 'done'`).Scan(&left)
 	if left != 0 {
 		t.Fatalf("%d tasks left after the head's backoff: the queue never drained", left)
+	}
+}
+
+// failItems makes every UpdateItem fail (FAPI refusing the edit).
+type failItems struct {
+	billingProvider
+	fail bool
+}
+
+func (f *failItems) UpdateItem(ctx context.Context, id int64, name string, price int64, code string) error {
+	if f.fail {
+		return errors.New("fapi: HTTP 400 refused")
+	}
+	return f.billingProvider.UpdateItem(ctx, id, name, price, code)
+}
+
+func (e *billingEnv) taskStatus(t *testing.T, kind string, subID int64) string {
+	t.Helper()
+	var st string
+	e.s.db.QueryRow(`SELECT status FROM provider_tasks WHERE kind = ? AND subscription_id = ? ORDER BY id DESC LIMIT 1`, kind, subID).Scan(&st)
+	return st
+}
+
+// N2 (the reviewer's V5): FAPI refuses the plan edit for good; the customer's later cancel still suspends the template
+// and cancels the issued invoice (stop and start tasks never wait behind a failed edit). The failed edit shows in
+// Needs attention with the tasks waiting behind it, and staff can skip it: then the waiting edit runs.
+func TestReview3N2_RefusedEditNeverBlocksTheCancel(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p := e.customer(t, "n2@example.com")
+	st, _ := e.s.CreateCheckout(p, CheckoutInput{Plan: "pro", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	e.payCheckout(t, st)
+	sub := e.subRowOf(t, p.UserID)
+	pid := sub.periodicID()
+	end := sub.end.Int64
+	e.s.RunTasksOnce()
+	e.clk.advance(time.Duration(end-e.s.nowMs())*time.Millisecond - 5*24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, pragueDay(end))
+	f := &failItems{billingProvider: e.s.pay.fapi, fail: true}
+	e.s.pay.fapi = f
+	if _, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "live", Period: PeriodMonthly}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CancelSubscription(p, CancelInput{Reason: "taking_break"}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, pid); st != "suspended" {
+		t.Fatalf("template %q right after the cancel: the suspend waited behind the refused edit", st)
+	}
+	if _, cancelled := e.fake.InvoiceTotal(open); !cancelled {
+		t.Fatal("the issued invoice is still open: FAPI would charge it after the cancel")
+	}
+	for i := 0; i < 60; i++ {
+		e.clk.advance(time.Hour)
+		e.s.RunTasksOnce()
+	}
+	if e.taskStatus(t, "update_template", sub.id) != "failed" {
+		t.Fatalf("update_template %q, want failed", e.taskStatus(t, "update_template", sub.id))
+	}
+	if e.taskStatus(t, "update_open_invoice", sub.id) != "queued" {
+		t.Fatalf("update_open_invoice %q: a template edit waits behind the failed one", e.taskStatus(t, "update_open_invoice", sub.id))
+	}
+	rows, _ := e.s.moneyAttention(e.s.nowMs())
+	var failed *AttentionRow
+	for i := range rows {
+		if rows[i].Kind == "provider_task_failed" {
+			failed = &rows[i]
+		}
+	}
+	if failed == nil || failed.Waiting != 1 || !strings.Contains(failed.Detail, "1 waiting") {
+		t.Fatalf("attention row %+v: says one task waits behind it", failed)
+	}
+	staff := Actor{Email: "owner@example.com", Role: StaffOwner}
+	f.fail = false
+	if err := e.s.SkipProviderTask(staff, failed.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SkipProviderTask(staff, failed.TaskID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second skip: %v, want not found", err)
+	}
+	if e.taskStatus(t, "update_template", sub.id) != "skipped" {
+		t.Fatal("the skipped task is not marked skipped")
+	}
+	e.s.RunTasksOnce()
+	if e.taskStatus(t, "update_open_invoice", sub.id) != "done" {
+		t.Fatalf("update_open_invoice %q after the skip", e.taskStatus(t, "update_open_invoice", sub.id))
+	}
+	rows, _ = e.s.moneyAttention(e.s.nowMs())
+	for _, r := range rows {
+		if r.Kind == "provider_task_failed" {
+			t.Fatalf("still in Needs attention after the skip: %+v", r)
+		}
+	}
+}
+
+// N2: the order kept where it matters: create_next_invoice waits behind an earlier activate (a resume issues the new
+// invoice only once the template is active again); a stop task never waits.
+func TestReview3N2_OrderKeptWhereItMatters(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	_, sv, pid := e.paidSubscription(t, "n2order@example.com")
+	e.s.RunTasksOnce()
+	e.s.db.Exec(`DELETE FROM provider_tasks`)
+	e.s.queueTask(e.s.db, "activate", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "create_next_invoice", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "update_template", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "update_open_invoice", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "suspend", sv.ID, map[string]any{"periodic": pid})
+	e.s.db.Exec(`UPDATE provider_tasks SET status = 'failed' WHERE kind IN ('activate', 'update_template')`)
+	e.s.RunTasksOnce()
+	for kind, want := range map[string]string{"create_next_invoice": "queued", "update_open_invoice": "queued", "suspend": "done"} {
+		if got := e.taskStatus(t, kind, sv.ID); got != want {
+			t.Errorf("%s %q, want %q", kind, got, want)
+		}
 	}
 }

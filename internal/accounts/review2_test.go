@@ -326,19 +326,22 @@ func TestReview2I2_OldSuspendNeverUndoesAResume(t *testing.T) {
 	}
 }
 
-// I2: a later task of a subscription waits while an earlier one is queued, running or failed.
+// I2: a later template edit of a subscription waits while an earlier one is queued, running or failed (the order
+// rule of review 3, N2: stop and start tasks never wait).
 func TestReview2I2_TasksOfASubscriptionRunInOrder(t *testing.T) {
 	e := newBillingEnv(t)
 	e.mapOffers(t)
 	_, sv, pid := e.paidSubscription(t, "i2order@example.com")
-	e.s.queueTask(e.s.db, "suspend", sv.ID, map[string]any{"periodic": pid})
-	e.s.queueTask(e.s.db, "activate", sv.ID, map[string]any{"periodic": pid})
-	e.s.db.Exec(`UPDATE provider_tasks SET status = 'failed' WHERE kind = 'suspend'`)
+	e.s.RunTasksOnce()
+	e.s.db.Exec(`DELETE FROM provider_tasks`)
+	e.s.queueTask(e.s.db, "update_template", sv.ID, map[string]any{"periodic": pid})
+	e.s.queueTask(e.s.db, "set_period", sv.ID, map[string]any{"periodic": pid})
+	e.s.db.Exec(`UPDATE provider_tasks SET status = 'failed' WHERE kind = 'update_template'`)
 	if n := e.s.RunTasksOnce(); n != 0 {
-		t.Fatalf("ran %d: the activate waits behind the failed suspend", n)
+		t.Fatalf("ran %d: set_period waits behind the failed template edit", n)
 	}
 	var taskID int64
-	e.s.db.QueryRow(`SELECT id FROM provider_tasks WHERE kind = 'suspend'`).Scan(&taskID)
+	e.s.db.QueryRow(`SELECT id FROM provider_tasks WHERE kind = 'update_template'`).Scan(&taskID)
 	if err := e.s.RetryProviderTask(Actor{Email: "owner@example.com", Role: StaffOwner}, taskID); err != nil {
 		t.Fatal(err)
 	}

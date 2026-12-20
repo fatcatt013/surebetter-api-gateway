@@ -69,16 +69,36 @@ func (s *Service) requeueStale() {
 	}
 }
 
-// waitsSQL is true for task t (the outer alias) while an earlier task of its subscription that it must wait for is
-// not settled. It is part of the SELECT (review 3, N1): LIMIT counts only runnable tasks, so blocked ones never fill
-// a batch, and part of the claim.
-const waitsSQL = `EXISTS (SELECT 1 FROM provider_tasks e WHERE t.subscription_id IS NOT NULL AND e.subscription_id = t.subscription_id
-	AND e.id < t.id AND e.status IN ('queued', 'running', 'failed'))`
+// templateKinds are the tasks that edit what FAPI will charge: the template's line and period, the issued invoice's
+// line, the first-payment discount line.
+const templateKinds = `'update_template', 'set_period', 'update_open_invoice', 'delete_discount_item'`
+
+// waitsOn is the SQL condition "task later must wait for task earlier" (two aliases of provider_tasks). The ordering
+// rule (review 3, N2): only tasks of the same subscription are ordered, and only
+//   - a template edit (templateKinds) waits for an earlier template edit: they write the same lines, so they land in
+//     the order they were queued;
+//   - create_next_invoice waits for an earlier activate, update_template and set_period: the invoice a resume asks for
+//     is issued from an active template that already carries the wanted plan.
+//
+// suspend, activate and cancel_open_invoice never wait: they read the wanted state from our row when they run
+// (wantedCharge), so their order does not matter, and a refused edit must never keep FAPI charging after a cancel.
+// Tasks without a subscription (cancel_invoice, credit_note, delete_discount_code) never wait either. "Earlier" =
+// a lower id that is not settled: queued, running or failed (done and skipped no longer hold anything).
+func waitsOn(later, earlier string) string {
+	return `(` + later + `.subscription_id IS NOT NULL AND ` + earlier + `.subscription_id = ` + later + `.subscription_id
+	AND ` + earlier + `.id < ` + later + `.id AND ` + earlier + `.status IN ('queued', 'running', 'failed') AND (
+		(` + later + `.kind IN (` + templateKinds + `) AND ` + earlier + `.kind IN (` + templateKinds + `))
+		OR (` + later + `.kind = 'create_next_invoice' AND ` + earlier + `.kind IN ('activate', 'update_template', 'set_period'))))`
+}
+
+// waitsSQL is true for task t while an earlier task it must wait for is not settled. It is part of the SELECT (review
+// 3, N1): LIMIT counts only runnable tasks, so blocked ones never fill a batch; and part of the claim.
+var waitsSQL = `EXISTS (SELECT 1 FROM provider_tasks e WHERE ` + waitsOn("t", "e") + `)`
 
 // RunTasksOnce runs the due tasks (batches of at most 20, again while a batch ran something and fewer than 100 ran, so
-// a task that waited for one of the batch runs in the same pass) and answers how many ran. Payments off: nothing runs (tasks wait). A task of
-// a subscription waits while an earlier task of the same subscription is queued, running or failed (review 2, I2): a
-// failed one holds the rest until staff retry it.
+// a task that waited for one of the batch runs in the same pass) and answers how many ran. Payments off: nothing runs
+// (tasks wait). The order of a subscription's tasks is waitsOn's (review 2 I2, review 3 N2): a failed task holds the
+// tasks that wait for it until staff retry or skip it.
 func (s *Service) RunTasksOnce() int {
 	if s.pay == nil {
 		return 0
@@ -430,6 +450,41 @@ func (s *Service) handleRetryProviderTask(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.RetryProviderTask(ActorOf(r), id); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// SkipProviderTask is POST /api/admin/provider-tasks/{id}/skip: staff settle a failed task by hand (or decide it is not
+// needed); it becomes skipped (final), no longer holds the tasks waiting for it and leaves Needs attention
+// (ErrNotFound: no failed task with that id).
+func (s *Service) SkipProviderTask(a Actor, id int64) error {
+	if err := s.requirePayments(false); err != nil {
+		return err
+	}
+	var kind string
+	if err := s.db.QueryRow(`SELECT kind FROM provider_tasks WHERE id = ? AND status = 'failed'`, id).Scan(&kind); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if res, err := s.db.Exec(`UPDATE provider_tasks SET status = 'skipped', updated_at = ? WHERE id = ? AND status = 'failed'`, s.nowMs(), id); err != nil {
+		return err
+	} else if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	s.logAudit(a.entry("payments.task_skipped", "provider_task", id, kind, ""))
+	s.nudgeTasks()
+	return nil
+}
+
+func (s *Service) handleSkipProviderTask(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.SkipProviderTask(ActorOf(r), id); err != nil {
 		writeServiceError(w, err)
 		return
 	}

@@ -59,6 +59,8 @@ type AttentionRow struct {
 	PaymentID int64  `json:"payment_id,omitempty"`
 	RefundID  int64  `json:"refund_id,omitempty"`
 	TaskID    int64  `json:"task_id,omitempty"`
+	// Waiting is how many tasks of the subscription wait behind a failed task (provider_task_failed, review 3 N2).
+	Waiting int `json:"waiting,omitempty"`
 	// ProviderInvoiceID is FAPI's invoice id of an unmatched payment; UnmatchedID its unmatched_payments row (no account).
 	ProviderInvoiceID int64 `json:"provider_invoice_id,omitempty"`
 	UnmatchedID       int64 `json:"unmatched_id,omitempty"`

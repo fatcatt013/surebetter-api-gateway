@@ -91,6 +91,7 @@ func (s *Service) Handler() http.Handler {
 	staff(PermPayments, "POST /api/admin/payments/{id}/refund", s.handleRefund)
 	staff(PermPayments, "POST /api/admin/refunds/{id}/resolve", s.handleResolveRefund)
 	staff(PermPayments, "POST /api/admin/provider-tasks/{id}/retry", s.handleRetryProviderTask)
+	staff(PermPayments, "POST /api/admin/provider-tasks/{id}/skip", s.handleSkipProviderTask)
 	staff(PermPayments, "POST /api/admin/unmatched-payments/{id}/resolve", s.handleResolveUnmatched)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/grant", s.handleGrant)
 	staff(PermSubscriptions, "POST /api/admin/customers/{id}/remove-free", s.handleRemoveFree)

@@ -51,13 +51,20 @@ func (s *Service) moneyAttention(now int64) ([]AttentionRow, error) {
 	}
 	specs := []spec{
 		// failed for good, or left running by a crash (review 2, I1; the next pass puts it back)
+		// with the number of tasks waiting for it (waitsOn, review 3 N2); staff retry or skip it
 		{"provider_task_failed", `SELECT COALESCE(s.user_id, 0), COALESCE(u.email, ''),
 				t.kind || ' · ' || CASE t.status WHEN 'running' THEN 'interrupted, running since ' || datetime(t.updated_at / 1000, 'unixepoch') ELSE t.last_error END,
-				t.updated_at, t.id
+				t.updated_at, t.id, (SELECT COUNT(*) FROM provider_tasks l WHERE l.status = 'queued' AND ` + waitsOn("l", "t") + `)
 			FROM provider_tasks t LEFT JOIN subscriptions s ON s.id = t.subscription_id LEFT JOIN users u ON u.id = s.user_id
 			WHERE t.status = 'failed' OR (t.status = 'running' AND t.updated_at <= ?) ORDER BY t.id DESC LIMIT ?`,
 			[]any{now - staleRunning, attentionPerKind}, func(rows *sql.Rows, r *AttentionRow) error {
-				return rows.Scan(&r.UserID, &r.Email, &r.Detail, &r.At, &r.TaskID)
+				if err := rows.Scan(&r.UserID, &r.Email, &r.Detail, &r.At, &r.TaskID, &r.Waiting); err != nil {
+					return err
+				}
+				if r.Waiting > 0 {
+					r.Detail += fmt.Sprintf(" · %d waiting", r.Waiting)
+				}
+				return nil
 			}},
 		{"refund_unknown", `SELECT u.id, u.email, 'Refund ' || r.amount || ' Kč · ' ||
 				CASE r.status WHEN 'unknown' THEN 'outcome unknown' ELSE 'stuck requesting' END || ' · check FAPI', r.created_at, r.payment_id, r.id
