@@ -2,10 +2,13 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -145,5 +148,51 @@ func TestFake_RejectsWrongAuth(t *testing.T) {
 	var he *fapi.HTTPError
 	if _, err := c.Invoice(context.Background(), 1); !errors.As(err, &he) || he.Status != 401 {
 		t.Fatalf("wrong key: %v", err)
+	}
+}
+
+func TestFake_ControlEndpoints(t *testing.T) {
+	_, c, hooks, base := newFake(t)
+	resp, err := http.Get(base + "/script.php?id=pro-monthly")
+	if err != nil || resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "javascript") {
+		t.Fatalf("form script: %v %v", resp, err)
+	}
+	body := strings.NewReader(`{"email":"e@example.com","name":"Eva","custom_fields":{"20":"tokE"}}`)
+	resp, err = http.Post(base+"/create-order?id=pro-monthly", "application/json", body)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("create-order: %v %v", resp, err)
+	}
+	var res OrderResult
+	json.NewDecoder(resp.Body).Decode(&res)
+	inv, _ := c.Invoice(context.Background(), res.InvoiceID)
+	if inv.CustomField(20) != "tokE" {
+		t.Fatalf("custom field lost: %+v", inv)
+	}
+	pid := itoa(*inv.PeriodicInvoice)
+	for _, path := range []string{"/_fake/renew/" + pid, "/_fake/fail/" + pid, "/_fake/stop/" + pid} {
+		resp, err := http.Post(base+path, "", nil)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("%s: %v %v", path, resp, err)
+		}
+	}
+	want := []string{"paid", "paid", "alert", "form:stopped"}
+	if len(hooks.got) != len(want) {
+		t.Fatalf("hooks = %v", hooks.got)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(hooks.got[i], w+" ") {
+			t.Fatalf("hook %d = %q, want %s", i, hooks.got[i], w)
+		}
+	}
+	resp, _ = http.Get(base + "/_fake/state")
+	var st map[string]any
+	if json.NewDecoder(resp.Body).Decode(&st) != nil || st["periodic_invoices"] == nil {
+		t.Fatalf("state = %v", st)
+	}
+	if resp, _ := http.Post(base+"/_fake/reset", "", nil); resp.StatusCode != 200 {
+		t.Fatalf("reset: %d", resp.StatusCode)
+	}
+	if _, err := c.Invoice(context.Background(), res.InvoiceID); err == nil {
+		t.Fatal("invoice survived the reset")
 	}
 }

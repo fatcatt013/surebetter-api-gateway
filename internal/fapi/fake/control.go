@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -223,5 +224,183 @@ func (s *Server) formAction(event string, id int64) {
 	s.send("form:"+event, target, url.Values{"id": {i64s(id)}})
 }
 
-// controlRoutes serves the hosted form, the order page and /_fake/* (Task 5 fills it in).
-func (s *Server) controlRoutes(mux *http.ServeMux) {}
+// controlRoutes serves FAPI's hosted parts (form script, create-order, order page) and the rehearsal controls.
+func (s *Server) controlRoutes(mux *http.ServeMux) {
+	cors := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if r.Method == http.MethodOptions || h == nil {
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("GET /script.php", s.formScript)
+	mux.HandleFunc("OPTIONS /create-order", cors(nil))
+	mux.HandleFunc("POST /create-order", cors(func(w http.ResponseWriter, r *http.Request) {
+		var raw struct {
+			OrderInput
+			Fields map[string]string `json:"custom_fields"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": "bad json"})
+			return
+		}
+		in := raw.OrderInput
+		in.CustomFields = map[int64]string{}
+		for k, v := range raw.Fields {
+			if id, err := strconv.ParseInt(k, 10, 64); err == nil {
+				in.CustomFields[id] = v
+			}
+		}
+		res, err := s.CreateOrder(r.URL.Query().Get("id"), in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("GET /order-status-page/{path}", s.orderPage)
+	mux.HandleFunc("POST /_fake/pay/{path}", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := s.PayPath(r.PathValue("path")); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		http.Redirect(w, r, "/order-status-page/"+r.PathValue("path"), http.StatusSeeOther)
+	})
+	ctl := func(pattern string, f func(id int64, r *http.Request) (any, error)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			out, err := f(idOf(r), r)
+			if err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+		})
+	}
+	ok := map[string]bool{"ok": true}
+	ctl("POST /_fake/renew/{id}", func(id int64, _ *http.Request) (any, error) {
+		inv, err := s.Renew(id)
+		return map[string]int64{"invoice_id": inv}, err
+	})
+	ctl("POST /_fake/fail/{id}", func(id int64, r *http.Request) (any, error) {
+		inv, err := s.Fail(id, r.URL.Query().Get("final") == "1")
+		return map[string]int64{"invoice_id": inv}, err
+	})
+	ctl("POST /_fake/stop/{id}", func(id int64, _ *http.Request) (any, error) { return ok, s.CustomerStop(id) })
+	ctl("POST /_fake/card-removed/{id}", func(id int64, _ *http.Request) (any, error) { s.CardRemoved(id); return ok, nil })
+	ctl("POST /_fake/credit-note/{id}", func(id int64, r *http.Request) (any, error) {
+		amount, _ := strconv.ParseInt(r.URL.Query().Get("amount"), 10, 64)
+		cn, err := s.StaffCreditNote(id, amount)
+		return map[string]int64{"credit_note_id": cn}, err
+	})
+	ctl("POST /_fake/fail-next-refund", func(_ int64, r *http.Request) (any, error) {
+		s.FailNextRefund(r.URL.Query().Get("info"))
+		return ok, nil
+	})
+	ctl("POST /_fake/reset", func(int64, *http.Request) (any, error) {
+		s.mu.Lock()
+		s.reset()
+		s.mu.Unlock()
+		return ok, nil
+	})
+	mux.HandleFunc("POST /_fake/forms", func(w http.ResponseWriter, r *http.Request) {
+		var f Form
+		if json.NewDecoder(r.Body).Decode(&f) != nil || f.Path == "" || f.ID == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id and path required"})
+			return
+		}
+		s.SetForm(f)
+		writeJSON(w, http.StatusOK, f)
+	})
+	mux.HandleFunc("GET /_fake/state", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"forms": s.forms, "invoices": s.invoices, "periodic_invoices": s.periodics,
+			"payments": s.payments, "discount_codes": s.discounts, "webhooks_sent": s.sent})
+	})
+	mux.HandleFunc("GET /_fake/", s.adminPage)
+}
+
+// formScript is FAPI's embed script: it renders a minimal form where the script tag sits, prefilled from the page's
+// fapi-form-* parameters (FAPI help 46), and posts to /create-order. Decline shows the message the bank would.
+func (s *Server) formScript(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	f, ok := s.forms[r.URL.Query().Get("id")]
+	base := s.base
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	if !ok {
+		w.Write([]byte(`document.currentScript.insertAdjacentHTML('afterend','<p>Fake FAPI: unknown form</p>');`))
+		return
+	}
+	cfg, _ := json.Marshal(map[string]any{"base": base, "form": f, "field": s.cfg.CheckoutFieldID})
+	w.Write([]byte(`(function(){var c=` + string(cfg) + `;var q=new URLSearchParams(location.search);
+var el=document.createElement('div');el.className='fake-fapi-form';el.style.cssText='border:2px dashed #888;padding:16px;font:14px sans-serif';
+el.innerHTML='<strong>Fake FAPI</strong><p>'+c.form.item_name+' · '+c.form.price+' Kč</p><p>'+(q.get('fapi-form-email')||'')+'</p>'
++'<button type="button" data-a="pay">Pay</button> <button type="button" data-a="decline">Decline</button><p class="msg"></p>';
+document.currentScript.after(el);
+el.querySelector('[data-a=decline]').onclick=function(){el.querySelector('.msg').textContent='Card declined by the bank'};
+el.querySelector('[data-a=pay]').onclick=function(){var cf={};cf[c.field]=q.get('fapi-form-customField-'+c.field)||'';
+fetch(c.base+'/create-order?id='+encodeURIComponent(c.form.path),{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({email:q.get('fapi-form-email'),name:((q.get('fapi-form-name')||'')+' '+(q.get('fapi-form-surname')||'')).trim(),
+company:q.get('fapi-form-company')||'',ic:q.get('fapi-form-ic')||'',dic:q.get('fapi-form-dic')||'',
+discount_code:q.get('fapi-form-discountCode')||'',custom_fields:cf})}).then(function(r){return r.json()})
+.then(function(j){if(j.redirect){location.href=j.redirect}else{el.querySelector('.msg').textContent='Paid · '+j.path}})};})();`))
+}
+
+// orderPage is FAPI's order status page: the invoice and, while unpaid, a Pay button.
+func (s *Server) orderPage(w http.ResponseWriter, r *http.Request) {
+	path := r.PathValue("path")
+	s.mu.Lock()
+	var number, state string
+	var total float64
+	found := false
+	for _, x := range s.invoices {
+		if x.Path != nil && *x.Path == path {
+			found, number, total = true, x.Number, x.Total
+			switch {
+			case x.Paid:
+				state = "Paid"
+			case x.Cancelled:
+				state = "Cancelled"
+			default:
+				state = "Unpaid"
+			}
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		http.Error(w, "unknown order", http.StatusNotFound)
+		return
+	}
+	btn := ""
+	if state == "Unpaid" {
+		btn = `<form method="post" action="/_fake/pay/` + url.PathEscape(path) + `"><button>Pay</button></form>`
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(`<!doctype html><title>Fake FAPI order</title><body style="font:14px sans-serif;padding:24px"><h1>Order ` +
+		number + `</h1><p>` + strconv.FormatFloat(total, 'f', 0, 64) + ` Kč · ` + state + `</p>` + btn + `</body>`))
+}
+
+// adminPage lists periodic invoices with renew / fail / stop buttons (local CP-4 rehearsal). Each button answers
+// JSON; press Back to return.
+func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	var rows strings.Builder
+	for _, p := range s.periodics {
+		id := i64s(p.ID)
+		rows.WriteString(`<tr><td>` + id + `</td><td>` + s.emails[s.invoices[p.Invoice].Client] + `</td><td>` + p.Status +
+			`</td><td>` + p.Period + `</td><td>`)
+		for _, a := range []string{"renew", "fail", "stop", "card-removed"} {
+			rows.WriteString(`<form method="post" action="/_fake/` + a + `/` + id + `" style="display:inline"><button>` + a + `</button></form> `)
+		}
+		rows.WriteString(`<form method="post" action="/_fake/fail/` + id + `?final=1" style="display:inline"><button>fail final</button></form></td></tr>`)
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(`<!doctype html><title>Fake FAPI</title><body style="font:14px sans-serif;padding:24px"><h1>Fake FAPI</h1>
+<table border="1" cellpadding="6"><tr><th>Periodic</th><th>Customer</th><th>Status</th><th>Period</th><th></th></tr>` +
+		rows.String() + `</table><p><a href="/_fake/state">state (JSON)</a></p></body>`))
+}
