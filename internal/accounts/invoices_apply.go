@@ -527,7 +527,12 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	newEnd := renewEnd(renewalAnchor(sub), base, period)
 	cancelAt := sub.cancelAt
 	if cancelAt.Valid {
-		flag, cancelAt = "charged_after_cancel", sql.NullInt64{Int64: newEnd, Valid: true}
+		// a mismatch (change_not_charged, amount_mismatch) is the more serious flag and stays; the cancel then shows in
+		// the audit detail (review 3, minor 2)
+		if flag == "" {
+			flag = "charged_after_cancel"
+		}
+		cancelAt = sql.NullInt64{Int64: newEnd, Valid: true}
 	}
 	// pending afterwards: cleared when the due change was granted; set to what the row wanted when that was the current
 	// plan but the invoice charged something else; else kept (a deferred change, or a due one not charged).
@@ -596,6 +601,9 @@ func (s *Service) applyRenewal(tx *sql.Tx, pi paidInvoice, sub subRow) (string, 
 	detail := fmt.Sprintf("%s · %s · until %s", name, kc(pi.amount()), czDate(newEnd))
 	if flag != "" {
 		detail += " · " + flag
+	}
+	if sub.cancelAt.Valid && flag != "charged_after_cancel" {
+		detail += " · charged after cancel"
 	}
 	if err := s.writeAudit(tx, AuditEntry{ActorKind: ActorWebhook, Action: "subscription.renewed", TargetKind: "user",
 		TargetID: sub.userID, TargetLabel: email, Detail: detail}); err != nil {

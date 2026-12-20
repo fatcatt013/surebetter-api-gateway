@@ -455,3 +455,29 @@ func TestReview3N4_UpgradePaidTooLateGrantsWhatWasCharged(t *testing.T) {
 		t.Fatalf("2nd renewal: plan %d price %d flag %q", got.planID, got.price, e.payFlag(t, inv2))
 	}
 }
+
+// Minor 2: a renewal charged after a cancel that also charged the wrong amount keeps amount_mismatch (the more
+// serious flag); the cancel shows in the audit detail.
+func TestReview3M2_ChargedAfterCancelKeepsTheMismatch(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "m2@example.com")
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs())*time.Millisecond - 24*time.Hour)
+	open, _ := e.fake.IssueNext(pid, "")
+	ctx, cancel := fapiCtx()
+	inv, _ := e.s.pay.fapi.Invoice(ctx, open)
+	e.s.pay.fapi.UpdateItem(ctx, inv.Items[0].ID, inv.Items[0].Name, 990, "")
+	cancel()
+	e.s.db.Exec(`UPDATE subscriptions SET cancel_at = current_period_end WHERE id = ?`, sv.ID) // FAPI never got the stop
+	e.clk.advance(24 * time.Hour)
+	e.fake.Renew(pid)
+	got := e.subRowOf(t, p.UserID)
+	if e.payFlag(t, open) != "amount_mismatch" || got.cancelAt.Int64 != got.end.Int64 {
+		t.Fatalf("flag %q cancel_at %d end %d", e.payFlag(t, open), got.cancelAt.Int64, got.end.Int64)
+	}
+	var detail string
+	e.s.db.QueryRow(`SELECT detail FROM audit_log WHERE action = 'subscription.renewed' ORDER BY id DESC LIMIT 1`).Scan(&detail)
+	if !strings.Contains(detail, "charged after cancel") {
+		t.Fatalf("audit detail %q", detail)
+	}
+}
