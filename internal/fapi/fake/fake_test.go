@@ -101,7 +101,7 @@ func TestFake_RefundAndCreditNote(t *testing.T) {
 	f, c, _, _ := newFake(t)
 	res, _ := f.CreateOrder("pro-monthly", OrderInput{Email: "d@example.com"})
 	inv, _ := c.Invoice(context.Background(), res.InvoiceID)
-	pays, err := c.PaymentsForInvoice(context.Background(), inv.Number)
+	pays, err := c.PaymentsForInvoice(context.Background(), inv.ID, inv.Number)
 	if err != nil || len(pays) != 1 {
 		t.Fatalf("payments = %+v, %v", pays, err)
 	}

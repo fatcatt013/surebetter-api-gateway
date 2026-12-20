@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -23,6 +25,18 @@ func paymentsFrom(cfg Config) (accounts.PaymentsConfig, *fapi.Client) {
 		log.Error().Str("PAYMENTS_PROVIDER", cfg.PaymentsProvider).Msg("payments: unknown provider, payments off")
 		return off, nil
 	}
+	if cfg.PaymentsProvider == "fake" && !localAppURL(cfg.AppPublicURL) {
+		log.Warn().Str("APP_PUBLIC_URL", cfg.AppPublicURL).Msg("payments: the fake FAPI is for local development only (APP_PUBLIC_URL must be http on localhost); payments off")
+		return off, nil
+	}
+	if cfg.PaymentsProvider == "fapi" {
+		for name, u := range map[string]string{"FAPI_API_URL": cfg.FAPIAPIURL, "FAPI_PUBLIC_URL": cfg.FAPIPublicURL, "FAPI_FORM_URL": cfg.FAPIFormURL} {
+			if !fapiHost(u) {
+				log.Warn().Str(name, u).Msg("payments: the real FAPI is only used over https on a *.fapi.cz host; payments off")
+				return off, nil
+			}
+		}
+	}
 	var missing []string
 	for name, ok := range map[string]bool{"FAPI_USERNAME": cfg.FAPIUsername != "", "FAPI_API_KEY": cfg.FAPIAPIKey != "",
 		"FAPI_WEBHOOK_SECRET": cfg.FAPIWebhookSecret != "", "FAPI_CHECKOUT_FIELD_ID": cfg.FAPICheckoutFieldID > 0} {
@@ -39,4 +53,24 @@ func paymentsFrom(cfg Config) (accounts.PaymentsConfig, *fapi.Client) {
 	return accounts.PaymentsConfig{Provider: cfg.PaymentsProvider, FormURL: cfg.FAPIFormURL,
 		CheckoutFieldID: cfg.FAPICheckoutFieldID, TestMode: cfg.FAPITestMode, RetryByDate: cfg.FAPIRetryByDate,
 		WebhookSecret: cfg.FAPIWebhookSecret}, client
+}
+
+// localAppURL is true for an http URL on localhost or 127.0.0.1 (the only place the fake FAPI may sell).
+func localAppURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	h := u.Hostname()
+	return h == "localhost" || h == "127.0.0.1"
+}
+
+// fapiHost is true for an https URL on fapi.cz or one of its subdomains.
+func fapiHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "fapi.cz" || strings.HasSuffix(h, ".fapi.cz")
 }

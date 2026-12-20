@@ -3,6 +3,8 @@ package fake
 import (
 	"encoding/json"
 	"errors"
+	"html"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -52,9 +54,12 @@ func (s *Server) CreateOrder(formPath string, in OrderInput) (OrderResult, error
 			}
 			off := 0.0
 			if pct, ok := d["percent_discount"].(float64); ok {
-				off = float64(f.Price) * pct / 100
+				off = math.Floor(float64(f.Price)*pct/100 + 0.5) // whole Kč, half up: as the gateway's couponDiscount
 			} else if am, ok := d["discount_amounts"].(map[string]any); ok {
 				off, _ = am["CZK"].(float64)
+			}
+			if left := float64(f.Price) - off; left < 15 { // the gateway's minCharge: no 0 Kč card orders
+				off = math.Max(float64(f.Price)-15, 0)
 			}
 			items = append(items, &item{ID: s.nextID(), Name: code, Price: -off, Count: 1, Type: "discount"})
 		}
@@ -341,7 +346,8 @@ func (s *Server) formScript(w http.ResponseWriter, r *http.Request) {
 	cfg, _ := json.Marshal(map[string]any{"base": base, "form": f, "field": s.cfg.CheckoutFieldID})
 	w.Write([]byte(`(function(){var c=` + string(cfg) + `;var q=new URLSearchParams(location.search);
 var el=document.createElement('div');el.className='fake-fapi-form';el.style.cssText='border:2px dashed #888;padding:16px;font:14px sans-serif';
-el.innerHTML='<strong>Fake FAPI</strong><p>'+c.form.item_name+' · '+c.form.price+' Kč</p><p>'+(q.get('fapi-form-email')||'')+'</p>'
+var esc=function(v){return String(v).replace(/[&<>"']/g,function(ch){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]})};
+el.innerHTML='<strong>Fake FAPI</strong><p>'+esc(c.form.item_name)+' · '+esc(c.form.price)+' Kč</p><p>'+esc(q.get('fapi-form-email')||'')+'</p>'
 +'<button type="button" data-a="pay">Pay</button> <button type="button" data-a="decline">Decline</button><p class="msg"></p>';
 document.currentScript.after(el);
 el.querySelector('[data-a=decline]').onclick=function(){el.querySelector('.msg').textContent='Card declined by the bank'};
@@ -380,11 +386,11 @@ func (s *Server) orderPage(w http.ResponseWriter, r *http.Request) {
 	}
 	btn := ""
 	if state == "Unpaid" {
-		btn = `<form method="post" action="/_fake/pay/` + url.PathEscape(path) + `"><button>Pay</button></form>`
+		btn = `<form method="post" action="/_fake/pay/` + html.EscapeString(url.PathEscape(path)) + `"><button>Pay</button></form>`
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(`<!doctype html><title>Fake FAPI order</title><body style="font:14px sans-serif;padding:24px"><h1>Order ` +
-		number + `</h1><p>` + strconv.FormatFloat(total, 'f', 0, 64) + ` Kč · ` + state + `</p>` + btn + `</body>`))
+		html.EscapeString(number) + `</h1><p>` + strconv.FormatFloat(total, 'f', 0, 64) + ` Kč · ` + state + `</p>` + btn + `</body>`))
 }
 
 // adminPage lists periodic invoices with renew / fail / stop buttons (local CP-4 rehearsal). Each button answers
@@ -394,8 +400,8 @@ func (s *Server) adminPage(w http.ResponseWriter, r *http.Request) {
 	var rows strings.Builder
 	for _, p := range s.periodics {
 		id := i64s(p.ID)
-		rows.WriteString(`<tr><td>` + id + `</td><td>` + s.emails[s.invoices[p.Invoice].Client] + `</td><td>` + p.Status +
-			`</td><td>` + p.Period + `</td><td>`)
+		rows.WriteString(`<tr><td>` + id + `</td><td>` + html.EscapeString(s.emails[s.invoices[p.Invoice].Client]) + `</td><td>` + html.EscapeString(p.Status) +
+			`</td><td>` + html.EscapeString(p.Period) + `</td><td>`)
 		for _, a := range []string{"renew", "fail", "stop", "card-removed"} {
 			rows.WriteString(`<form method="post" action="/_fake/` + a + `/` + id + `" style="display:inline"><button>` + a + `</button></form> `)
 		}

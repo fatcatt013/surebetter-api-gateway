@@ -238,6 +238,7 @@ func (s *Server) getInvoice(w http.ResponseWriter, r *http.Request) {
 	var cp invoice
 	if ok {
 		cp = *inv
+		cp.Items = snapshotItems(inv.Items) // marshalled after the lock is released
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -286,7 +287,9 @@ func (s *Server) listInvoices(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		out = append(out, *inv)
+		cp := *inv
+		cp.Items = snapshotItems(inv.Items)
+		out = append(out, cp)
 	}
 	s.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
@@ -574,3 +577,13 @@ func (s *Server) SetHooksOff(off bool) { s.mu.Lock(); s.hooksOff = off; s.mu.Unl
 
 // SetRenewalPaths turns the public path of renewal invoices on or off (FAPI question 6).
 func (s *Server) SetRenewalPaths(on bool) { s.mu.Lock(); s.cfg.RenewalPaths = on; s.mu.Unlock() }
+
+// snapshotItems copies items (same ids) so a handler can marshal them after releasing the lock.
+func snapshotItems(src []*item) []*item {
+	out := make([]*item, 0, len(src))
+	for _, it := range src {
+		c := *it
+		out = append(out, &c)
+	}
+	return out
+}

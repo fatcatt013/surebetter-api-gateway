@@ -183,6 +183,10 @@ func (c *Client) do(ctx context.Context, base, method, path string, body, out an
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = stripQuery(ue.URL) // the query may carry a customer's email: never in an error string
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -198,10 +202,18 @@ func (c *Client) do(ctx context.Context, base, method, path string, body, out an
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return nil, fmt.Errorf("fapi: decode %s %s: %w", method, path, err)
+			return nil, fmt.Errorf("fapi: decode %s %s: %w", method, stripQuery(path), err)
 		}
 	}
 	return raw, nil
+}
+
+// stripQuery drops everything from the first "?" (queries may carry a customer's email).
+func stripQuery(s string) string {
+	if i := strings.IndexByte(s, '?'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 func (c *Client) api(ctx context.Context, method, path string, body, out any) error {
@@ -344,17 +356,32 @@ func (c *Client) DeleteItem(ctx context.Context, id int64) error {
 	return c.api(ctx, http.MethodDelete, "/items/"+strconv.FormatInt(id, 10), nil, nil)
 }
 
-// PaymentsForInvoice lists the payments whose invoice number contains number (GET /payments/?searchInvoice=).
-func (c *Client) PaymentsForInvoice(ctx context.Context, number string) ([]Payment, error) {
+// PaymentsForInvoice lists the payments of invoice id (GET /payments/?searchInvoice=number): only those whose
+// Invoice is exactly id, never a payment that merely matches the number text.
+func (c *Client) PaymentsForInvoice(ctx context.Context, id int64, number string) ([]Payment, error) {
 	var out struct {
 		Payments []Payment `json:"payments"`
 	}
-	err := c.api(ctx, http.MethodGet, "/payments/?searchInvoice="+url.QueryEscape(number)+"&limit=20", nil, &out)
-	return out.Payments, err
+	if err := c.api(ctx, http.MethodGet, "/payments/?searchInvoice="+url.QueryEscape(number)+"&limit=20", nil, &out); err != nil {
+		return nil, err
+	}
+	var mine []Payment
+	for _, p := range out.Payments {
+		if p.Invoice != nil && *p.Invoice == id {
+			mine = append(mine, p)
+		}
+	}
+	return mine, nil
 }
 
+// ErrRefundUnknown: FAPI's answer to a refund had an error_info of a shape we do not know. The refund may have
+// happened: the caller treats the outcome as unknown (never as failed) and checks refunded_amount.
+var ErrRefundUnknown = errors.New("fapi: refund answer not understood")
+
 // Refund refunds amount Kč of payment id (PUT /payments/{id}). Not idempotent: FAPI refunds again on a repeat. A
-// gateway refusal comes back as HTTP 200 with error_info: *RefundError.
+// gateway refusal comes back as HTTP 200 with a non-empty JSON string in error_info: *RefundError. Any other
+// error_info shape is ErrRefundUnknown. The returned Payment carries refunded_amount: compare it with the value
+// read before the call to know what happened.
 func (c *Client) Refund(ctx context.Context, id, amount int64, reason string) (Payment, error) {
 	var p Payment
 	if err := c.api(ctx, http.MethodPut, "/payments/"+strconv.FormatInt(id, 10), map[string]any{
@@ -362,14 +389,15 @@ func (c *Client) Refund(ctx context.Context, id, amount int64, reason string) (P
 	}, &p); err != nil {
 		return p, err
 	}
-	if info := strings.TrimSpace(string(p.ErrorInfo)); info != "" && info != "null" && info != `""` {
-		var s string
-		if json.Unmarshal(p.ErrorInfo, &s) != nil {
-			s = info
-		}
+	info := strings.TrimSpace(string(p.ErrorInfo))
+	if info == "" || info == "null" || info == `""` {
+		return p, nil
+	}
+	var s string
+	if json.Unmarshal(p.ErrorInfo, &s) == nil && strings.TrimSpace(s) != "" {
 		return p, &RefundError{Info: s}
 	}
-	return p, nil
+	return p, ErrRefundUnknown
 }
 
 // NewDiscountCode is a coupon mirrored to FAPI.

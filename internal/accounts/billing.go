@@ -34,7 +34,7 @@ type billingProvider interface {
 	SetPeriodicPeriod(ctx context.Context, id int64, period string) error
 	UpdateItem(ctx context.Context, id int64, name string, price int64) error
 	DeleteItem(ctx context.Context, id int64) error
-	PaymentsForInvoice(ctx context.Context, number string) ([]fapi.Payment, error)
+	PaymentsForInvoice(ctx context.Context, id int64, number string) ([]fapi.Payment, error)
 	Refund(ctx context.Context, id, amount int64, reason string) (fapi.Payment, error)
 	CreateDiscountCode(ctx context.Context, in fapi.NewDiscountCode) (fapi.DiscountCode, error)
 	DeleteDiscountCode(ctx context.Context, id int64) error

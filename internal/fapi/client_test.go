@@ -121,3 +121,48 @@ func TestCreateCreditNote_Body(t *testing.T) {
 		t.Fatalf("credit note = %+v, %v", cn, err)
 	}
 }
+
+func TestRefund_OnlyAStringErrorInfoIsARefusal(t *testing.T) {
+	for body, wantUnknown := range map[string]bool{
+		`{"id":1,"error_info":{"code":5}}`: true, `{"id":1,"error_info":["x"]}`: true, `{"id":1,"error_info":7}`: true,
+		`{"id":1,"error_info":null}`: false, `{"id":1}`: false, `{"id":1,"error_info":""}`: false,
+	} {
+		c := testClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
+		_, err := c.Refund(context.Background(), 1, 10, "x")
+		if wantUnknown != errors.Is(err, ErrRefundUnknown) {
+			t.Fatalf("%s: err %v, unknown want %v", body, err, wantUnknown)
+		}
+		var re *RefundError
+		if errors.As(err, &re) {
+			t.Fatalf("%s: a non-string error_info must never be a refusal", body)
+		}
+	}
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"id":1,"error_info":"declined"}`)) })
+	var re *RefundError
+	if _, err := c.Refund(context.Background(), 1, 10, "x"); !errors.As(err, &re) || re.Info != "declined" {
+		t.Fatalf("string error_info: %v", err)
+	}
+}
+
+func TestPaymentsForInvoice_OnlyThatInvoice(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"payments":[{"id":1,"invoice":7},{"id":2,"invoice":70},{"id":3,"invoice":null}]}`))
+	})
+	got, err := c.PaymentsForInvoice(context.Background(), 7, "2026007")
+	if err != nil || len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("payments = %+v, %v", got, err)
+	}
+}
+
+func TestErrors_NeverCarryTheQuery(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`not json`)) })
+	_, err := c.ListInvoices(context.Background(), InvoiceQuery{ClientEmail: "secret@example.com"})
+	if err == nil || strings.Contains(err.Error(), "secret@example.com") {
+		t.Fatalf("decode error leaks the email: %v", err)
+	}
+	c.APIURL = "http://127.0.0.1:1" // refused connection: a *url.Error with the URL
+	_, err = c.ListInvoices(context.Background(), InvoiceQuery{ClientEmail: "secret@example.com"})
+	if err == nil || strings.Contains(err.Error(), "secret@example.com") {
+		t.Fatalf("transport error leaks the email: %v", err)
+	}
+}
