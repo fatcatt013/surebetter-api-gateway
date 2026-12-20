@@ -220,3 +220,87 @@ func TestReview4I3a_ForeignPeriodicIsNotStopped(t *testing.T) {
 		t.Fatalf("no unmatched row: %+v", rows)
 	}
 }
+
+// periodicOf is the FAPI periodic invoice of paid invoice id.
+func (e *billingEnv) periodicOf(t *testing.T, id int64) int64 {
+	t.Helper()
+	ctx, cancel := fapiCtx()
+	defer cancel()
+	inv, err := e.s.pay.fapi.Invoice(ctx, id)
+	if err != nil || inv.PeriodicInvoice == nil {
+		t.Fatalf("invoice %d: %+v %v", id, inv, err)
+	}
+	return *inv.PeriodicInvoice
+}
+
+// I3 (b), the reviewer's probe B: a first payment flagged (double_purchase, amount_mismatch, offer_mismatch) grants
+// nothing, so FAPI's new periodic invoice is stopped as after a deletion; the subscription's own keeps running.
+func TestReview4I3b_FlaggedFirstPaymentStopsItsPeriodic(t *testing.T) {
+	for _, tc := range []struct{ name, flag string }{{"double", "double_purchase"}, {"amount", "amount_mismatch"}, {"offer", "offer_mismatch"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBillingEnv(t)
+			e.mapOffers(t)
+			email := "r4i3b-" + tc.name + "@example.com"
+			p, _, own := e.paidSubscription(t, email) // live monthly
+			e.s.RunTasksOnce()
+			due, form := int64(3990), "pro-monthly"
+			switch tc.name {
+			case "amount":
+				due = 5000
+			case "offer":
+				due, form = 1990, "live-monthly" // the checkout bought Pro monthly: LIVE-M is not its item code
+			}
+			if tc.name != "double" {
+				e.s.db.Exec(`UPDATE subscriptions SET ended_at = ?, state = 'cancelled' WHERE user_id = ?`, e.s.nowMs(), p.UserID)
+			}
+			tok := newCheckoutToken()
+			e.s.db.Exec(`INSERT INTO checkouts (token, user_id, kind, plan_id, period, amount_due, then_amount, status, created_at, updated_at)
+				VALUES (?, ?, 'new', ?, 'monthly', ?, 3990, 'pending', 1, 1)`, tok, p.UserID, e.planID(t, "pro"), due)
+			res, err := e.fake.CreateOrder(form, fakeOrder(email, tok))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.payFlag(t, res.InvoiceID); got != tc.flag {
+				t.Fatalf("flag %q, want %q", got, tc.flag)
+			}
+			e.s.RunTasksOnce()
+			if st := e.periodicStatus(t, e.periodicOf(t, res.InvoiceID)); st != "suspended" {
+				t.Fatalf("flagged payment's periodic %q: FAPI keeps charging what was not granted", st)
+			}
+			if tc.name == "double" {
+				if st := e.periodicStatus(t, own); st != "active" {
+					t.Fatalf("the subscription's own periodic %q", st)
+				}
+			}
+		})
+	}
+}
+
+// I3 (b): a periodic form order paid into an upgrade checkout and flagged grants nothing: its periodic is stopped.
+func TestReview4I3b_FlaggedUpgradeStopsAPeriodic(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, own := e.paidSubscription(t, "r4i3c@example.com")
+	e.s.RunTasksOnce()
+	tok := newCheckoutToken()
+	e.s.db.Exec(`INSERT INTO checkouts (token, user_id, kind, plan_id, period, amount_due, then_amount, subscription_id, period_end, status, created_at, updated_at)
+		VALUES (?, ?, 'upgrade', ?, 'monthly', 9999, 3990, ?, ?, 'pending', 1, 1)`, tok, p.UserID, e.planID(t, "pro"), sv.ID, *sv.CurrentPeriodEnd)
+	res, err := e.fake.CreateOrder("pro-monthly", fakeOrder("r4i3c@example.com", tok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.payFlag(t, res.InvoiceID); got != "amount_mismatch" {
+		t.Fatalf("flag %q", got)
+	}
+	e.s.RunTasksOnce()
+	if st := e.periodicStatus(t, e.periodicOf(t, res.InvoiceID)); st != "suspended" {
+		t.Fatalf("flagged upgrade's periodic %q", st)
+	}
+	if st := e.periodicStatus(t, own); st != "active" {
+		t.Fatalf("the subscription's own periodic %q", st)
+	}
+}
+
+func fakeOrder(email, token string) fake.OrderInput {
+	return fake.OrderInput{Email: email, Name: "X Y", CustomFields: map[int64]string{testCheckoutField: token}}
+}

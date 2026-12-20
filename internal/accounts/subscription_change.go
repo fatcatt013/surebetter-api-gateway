@@ -610,6 +610,13 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 			TargetLabel: email, Detail: fmt.Sprintf("upgrade · %s · %s: nothing granted", kc(pi.amount()), flag)}); err != nil {
 			return "", 0, err
 		}
+		// Our upgrade invoices are one-off; a periodic form order paid into the checkout grants nothing either, so its
+		// periodic invoice is stopped (review 4, I3 b), never the subscription's own.
+		if pi.inv.PeriodicInvoice != nil && *pi.inv.PeriodicInvoice != sub.periodicID() {
+			if err := s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Payment does not match the order"); err != nil {
+				return "", 0, err
+			}
+		}
 		return "flagged", 0, nil
 	}
 	if _, err := tx.Exec(`UPDATE checkouts SET status = 'paid', updated_at = ? WHERE id = ?`, now, co.id); err != nil {

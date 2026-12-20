@@ -271,7 +271,8 @@ func userDeleted(tx *sql.Tx, userID int64) (string, bool, error) {
 }
 
 // stopPeriodic queues the FAPI stop of periodic invoice pid that no subscription of ours holds (a first payment into a
-// deleted account).
+// deleted account, a flagged first payment or upgrade, an unmatched payment of ours). The tasks have no subscription and
+// do nothing when one that holds pid by then wants it running (review 4, M2).
 func (s *Service) stopPeriodic(tx *sql.Tx, pid *int64, reason string) error {
 	if pid == nil || *pid == 0 {
 		return nil
@@ -330,7 +331,8 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 			TargetLabel: email, Detail: fmt.Sprintf("%s · %s · %s: nothing granted", plan.Name, kc(pi.amount()), flag)}); err != nil {
 			return "", 0, err
 		}
-		return "flagged", 0, nil
+		// nothing granted: FAPI must not charge its periodic invoice again (review 4, I3 b)
+		return "flagged", 0, s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Payment does not match the order")
 	}
 	if cur, ok, err := s.currentSub(tx, co.userID); err != nil {
 		return "", 0, err
@@ -347,8 +349,11 @@ func (s *Service) applyFirstPayment(tx *sql.Tx, pi paidInvoice, co checkoutRow) 
 			if _, err := s.insertPayment(tx, co.userID, sql.NullInt64{Int64: cur.id, Valid: true}, coID, kind, co.planID, co.period, pi, "double_purchase"); err != nil {
 				return "", 0, err
 			}
-			_, err := tx.Exec(`UPDATE checkouts SET status = 'paid', provider_invoice_id = ?, updated_at = ? WHERE id = ?`, pi.inv.ID, now, co.id)
-			return "flagged", co.userID, err
+			if _, err := tx.Exec(`UPDATE checkouts SET status = 'paid', provider_invoice_id = ?, updated_at = ? WHERE id = ?`, pi.inv.ID, now, co.id); err != nil {
+				return "", 0, err
+			}
+			// nothing granted: FAPI must not charge the second periodic invoice again (review 4, I3 b)
+			return "flagged", co.userID, s.stopPeriodic(tx, pi.inv.PeriodicInvoice, "Already on a paid plan")
 		}
 		if err := s.endSubscription(tx, cur.id, co.userID, StateCancelled, 0, "Replaced by a paid plan"); err != nil {
 			return "", 0, err
