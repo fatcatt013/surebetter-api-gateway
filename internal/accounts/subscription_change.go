@@ -340,9 +340,9 @@ func (s *Service) ChangeSubscription(p Principal, in ChangeInput) (ChangeResult,
 			}
 		}
 		token := newCheckoutToken()
-		ins, err := tx.Exec(`INSERT INTO checkouts (token, user_id, kind, plan_id, period, amount_due, then_amount, subscription_id, status,
-				created_at, updated_at) VALUES (?, ?, 'upgrade', ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-			token, p.UserID, q.toPlanID, q.Period, q.DueNow, q.Then, q.sub.id, now, now)
+		ins, err := tx.Exec(`INSERT INTO checkouts (token, user_id, kind, plan_id, period, amount_due, then_amount, subscription_id, period_end,
+				status, created_at, updated_at) VALUES (?, ?, 'upgrade', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+			token, p.UserID, q.toPlanID, q.Period, q.DueNow, q.Then, q.sub.id, q.sub.end, now, now)
 		if err != nil {
 			return res, err
 		}
@@ -475,6 +475,8 @@ func (s *Service) applyUpgradePaid(tx *sql.Tx, pi paidInvoice, co checkoutRow) (
 		flag, why = "offer_mismatch", "Payment does not match the order"
 	case sub.endedAt.Valid:
 		flag, why = "paid_after_end", "Subscription ended"
+	case co.periodEnd.Valid && sub.end.Int64 != co.periodEnd.Int64: // review 2, I9: staff decide
+		flag, why = "upgrade_stale", "Plan renewed before the upgrade was paid"
 	case pi.amount() < co.amountDue-1:
 		flag, why = "amount_mismatch", "Payment does not match the order"
 	case sub.planID == co.planID && sub.period == co.period:

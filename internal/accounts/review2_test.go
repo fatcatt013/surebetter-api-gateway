@@ -674,3 +674,24 @@ func TestReview2M8_CancelWithRefundNeedsPayments(t *testing.T) {
 		t.Fatal("refunded anyway")
 	}
 }
+
+// I9: an upgrade invoice paid after the subscription renewed prices a period that is over: flagged, nothing granted.
+func TestReview2I9_UpgradePaidAfterARenewal(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	p, sv, pid := e.paidSubscription(t, "i9@example.com")
+	e.clk.advance(20 * 24 * time.Hour)
+	res, err := e.s.ChangeSubscription(p, ChangeInput{Plan: "pro", Period: PeriodMonthly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.clk.advance(time.Duration(*sv.CurrentPeriodEnd-e.s.nowMs()) * time.Millisecond)
+	if _, err := e.fake.Renew(pid); err != nil {
+		t.Fatal(err)
+	}
+	inv, _ := e.fake.PayPath(res.Checkout.PayURL[strings.LastIndex(res.Checkout.PayURL, "/")+1:])
+	got := e.subRowOf(t, p.UserID)
+	if got.planID != e.planID(t, "live") || e.payFlag(t, inv) != "upgrade_stale" {
+		t.Fatalf("plan %d flag %q: the upgrade priced the period before the renewal", got.planID, e.payFlag(t, inv))
+	}
+}

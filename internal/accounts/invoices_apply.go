@@ -45,13 +45,14 @@ type checkoutRow struct {
 	amountDue, then    int64
 	status             string
 	subID              sql.NullInt64
+	periodEnd          sql.NullInt64 // an upgrade: the period end it was priced for
 }
 
-const checkoutCols = `id, user_id, plan_id, kind, period, trial, coupon_id, amount_due, then_amount, status, subscription_id`
+const checkoutCols = `id, user_id, plan_id, kind, period, trial, coupon_id, amount_due, then_amount, status, subscription_id, period_end`
 
 func scanCheckout(sc scanner) (checkoutRow, error) {
 	var c checkoutRow
-	err := sc.Scan(&c.id, &c.userID, &c.planID, &c.kind, &c.period, &c.trial, &c.couponID, &c.amountDue, &c.then, &c.status, &c.subID)
+	err := sc.Scan(&c.id, &c.userID, &c.planID, &c.kind, &c.period, &c.trial, &c.couponID, &c.amountDue, &c.then, &c.status, &c.subID, &c.periodEnd)
 	return c, err
 }
 
