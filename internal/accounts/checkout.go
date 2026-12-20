@@ -354,3 +354,18 @@ func (s *Service) handleCheckoutStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, v)
 }
+
+func (s *Service) handleCheckoutReturn(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if !decodeJSON(w, r, &in, 1<<10) {
+		return
+	}
+	v, err := s.ReturnCheckout(principal(r), r.PathValue("token"), in.Path)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}

@@ -115,6 +115,7 @@ type Server struct {
 	discounts  map[int64]map[string]any
 	forms      map[string]Form
 	failRefund string
+	hooksOff   bool
 	sent       []string // "channel id status" of every delivered webhook
 }
 
@@ -537,7 +538,10 @@ func (s *Server) send(channel, target string, body url.Values) {
 	if s.cfg.Notify != nil {
 		s.cfg.Notify(channel, body)
 	}
-	if target == "" {
+	s.mu.Lock()
+	off := s.hooksOff
+	s.mu.Unlock()
+	if target == "" || off {
 		return
 	}
 	deliver := func() {
@@ -563,3 +567,6 @@ func (s *Server) send(channel, target string, body url.Values) {
 	}
 	go func() { time.Sleep(s.cfg.Delay); deliver() }()
 }
+
+// SetHooksOff stops (true) or resumes webhook deliveries; Notify still sees them.
+func (s *Server) SetHooksOff(off bool) { s.mu.Lock(); s.hooksOff = off; s.mu.Unlock() }

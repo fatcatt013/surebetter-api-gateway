@@ -1,0 +1,245 @@
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/surebetter/api-gateway/internal/fapi"
+)
+
+// taxDocument is inv's tax document: inv itself unless it is a proforma, then its paid child (Decision 9). 0, "" when
+// FAPI has not issued it yet (the reconcile fills it in).
+func (s *Service) taxDocument(ctx context.Context, inv fapi.Invoice) (int64, string, error) {
+	if inv.Type != "proforma" {
+		return inv.ID, inv.Number, nil
+	}
+	kids, err := s.pay.fapi.ListInvoices(ctx, fapi.InvoiceQuery{Parent: inv.ID})
+	if err != nil {
+		return 0, "", err
+	}
+	for _, k := range kids {
+		if (k.Type == "invoice" || k.Type == "simplified_invoice") && !k.CreditNote {
+			return k.ID, k.Number, nil
+		}
+	}
+	return 0, "", nil
+}
+
+// processInvoice fetches FAPI invoice id and applies it, idempotently (Decision 6). Every webhook, the return page and
+// the reconcile end here. Outcomes: applied, flagged, duplicate, updated (tax document filled in), not_paid, cancelled,
+// unknown_invoice, unmatched, credit_note. An error = FAPI could not be read or the database failed (the receiver
+// answers 500, FAPI retries).
+func (s *Service) processInvoice(id int64) (string, error) {
+	ctx, cancel := fapiCtx()
+	defer cancel()
+	inv, err := s.pay.fapi.Invoice(ctx, id)
+	if errors.Is(err, fapi.ErrNotFound) {
+		return "unknown_invoice", nil
+	}
+	if err != nil {
+		return "", providerErr("fetch invoice", err)
+	}
+	if inv.CreditNote {
+		return "credit_note", nil // Task 18 replaces this line with s.applyProviderCreditNote(inv)
+	}
+	if inv.Cancelled {
+		return s.applyCancelledInvoice(inv)
+	}
+	if !inv.Paid {
+		return "not_paid", nil
+	}
+	docID, docNo, err := s.taxDocument(ctx, inv)
+	if err != nil {
+		return "", providerErr("tax document", err)
+	}
+	pi := paidInvoice{inv: inv, docID: docID, docNo: docNo}
+	out, userID, err := s.applyPaid(pi)
+	if err != nil {
+		return "", err
+	}
+	if userID != 0 {
+		s.conns.AccessChanged(userID)
+		s.wakeMailer()
+	}
+	return out, nil
+}
+
+// applyPaid matches paid invoice pi and applies it in one transaction (Decision 8).
+func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", 0, err
+	}
+	defer tx.Rollback()
+	var payID int64
+	var status, invNo string
+	err = tx.QueryRow(`SELECT id, status, invoice_no FROM payments WHERE provider_invoice_id = ?`, pi.inv.ID).Scan(&payID, &status, &invNo)
+	switch {
+	case err == nil && status != "failed" && status != "pending":
+		if invNo == "" && pi.docNo != "" {
+			if _, err := tx.Exec(`UPDATE payments SET provider_document_id = ?, invoice_no = ?, updated_at = ? WHERE id = ?`,
+				pi.docID, pi.docNo, s.nowMs(), payID); err != nil {
+				return "", 0, err
+			}
+			return "updated", 0, tx.Commit()
+		}
+		return "duplicate", 0, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return "", 0, err
+	}
+	var out string
+	var userID int64
+	co, found, err := s.matchCheckout(tx, pi)
+	switch {
+	case err != nil:
+		return "", 0, err
+	case found && co.kind == "new":
+		out, userID, err = s.applyFirstPayment(tx, pi, co)
+	// Task 16 adds: case found && co.kind == "upgrade": out, userID, err = s.applyUpgradePaid(tx, pi, co)
+	default:
+		sub, serr := subByProviderRef(tx, pi.periodic())
+		switch {
+		case serr == nil:
+			out, userID, err = s.applyRenewal(tx, pi, sub)
+		case errors.Is(serr, ErrNotFound):
+			log.Warn().Int64("invoice", pi.inv.ID).Str("email", pi.inv.Customer.Email).Msg("billing: paid invoice matches nothing")
+			return "unmatched", 0, nil
+		default:
+			return "", 0, serr
+		}
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	return out, userID, tx.Commit()
+}
+
+// matchCheckout finds the checkout a paid invoice belongs to: our token in the custom field; an upgrade invoice we
+// created; else the newest pending new checkout of the invoice's customer email whose offer item code is on it.
+func (s *Service) matchCheckout(tx *sql.Tx, pi paidInvoice) (checkoutRow, bool, error) {
+	if tok := strings.TrimSpace(pi.inv.CustomField(s.pay.cfg.CheckoutFieldID)); tok != "" {
+		co, err := checkoutByToken(tx, tok)
+		if err == nil {
+			return co, true, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return co, false, err
+		}
+	}
+	co, err := scanCheckout(tx.QueryRow(`SELECT `+checkoutCols+` FROM checkouts WHERE provider_invoice_id = ? AND kind = 'upgrade'`, pi.inv.ID))
+	if err == nil {
+		return co, true, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return co, false, err
+	}
+	if pi.inv.PeriodicInvoice != nil {
+		if _, err := subByProviderRef(tx, pi.periodic()); err == nil {
+			return co, false, nil // a renewal
+		}
+	}
+	rows, err := tx.Query(`SELECT c.id, o.item_code FROM checkouts c JOIN users u ON u.id = c.user_id
+		JOIN plan_offers o ON o.plan_id = c.plan_id AND o.kind = CASE WHEN c.trial = 1 THEN 'trial' ELSE c.period END
+		WHERE u.email = ? AND c.kind = 'new' AND c.status IN ('pending', 'expired') ORDER BY c.id DESC LIMIT 5`,
+		strings.ToLower(strings.TrimSpace(pi.inv.Customer.Email)))
+	if err != nil {
+		return co, false, err
+	}
+	var pick int64
+	for rows.Next() {
+		var id int64
+		var code string
+		if err := rows.Scan(&id, &code); err != nil {
+			rows.Close()
+			return co, false, err
+		}
+		if pick == 0 && pi.inv.HasItemCode(code) {
+			pick = id
+		}
+	}
+	rows.Close()
+	if pick == 0 {
+		return co, false, nil
+	}
+	co, err = scanCheckout(tx.QueryRow(`SELECT `+checkoutCols+` FROM checkouts WHERE id = ?`, pick))
+	return co, err == nil, err
+}
+
+// applyCancelledInvoice fails the pending checkout the cancelled invoice belongs to ("cancelled") and marks its payment
+// row failed; anything else (our own cancel of an open renewal invoice) changes nothing.
+func (s *Service) applyCancelledInvoice(inv fapi.Invoice) (string, error) {
+	now := s.nowMs()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE checkouts SET status = 'failed', failure = 'Payment not completed', updated_at = ?
+		WHERE status = 'pending' AND (provider_invoice_id = ? OR token = ?)`, now, inv.ID, inv.CustomField(s.pay.cfg.CheckoutFieldID))
+	if err != nil {
+		return "", err
+	}
+	n, _ := res.RowsAffected()
+	if _, err := tx.Exec(`UPDATE payments SET status = 'failed', updated_at = ? WHERE provider_invoice_id = ? AND status = 'pending'`,
+		now, inv.ID); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	if n == 0 {
+		return "ignored", nil
+	}
+	return "cancelled", nil
+}
+
+// ReturnCheckout is the thank-you page (POST /api/me/checkout/{token}/return {path}): the order is looked up by its
+// public path (order-conversion → number → GET /invoices/?number=) and processed like a webhook (Decision 5).
+func (s *Service) ReturnCheckout(p Principal, token, path string) (CheckoutView, error) {
+	if err := s.requirePayments(false); err != nil {
+		return CheckoutView{}, err
+	}
+	if _, err := s.CheckoutStatus(p, token); err != nil {
+		return CheckoutView{}, err
+	}
+	path = strings.TrimSpace(path)
+	if path == "" || len(path) > 200 {
+		return CheckoutView{}, &FieldError{Field: "path"}
+	}
+	outcome, status, ext, perr := s.processPath(path)
+	s.recordProviderEvent("return", ext, status, outcome, perr)
+	if perr != nil {
+		log.Warn().Err(perr).Msg("billing: return page lookup failed; the webhook or the reconcile will catch it")
+	}
+	return s.CheckoutStatus(p, token)
+}
+
+// processPath resolves a thank-you path to an invoice and processes it.
+func (s *Service) processPath(path string) (outcome string, status int, ext string, err error) {
+	ctx, cancel := fapiCtx()
+	defer cancel()
+	o, err := s.pay.fapi.OrderByPath(ctx, path)
+	if errors.Is(err, fapi.ErrNotFound) {
+		return "unknown_order", 200, path, nil
+	}
+	if err != nil {
+		return "", 502, path, providerErr("order by path", err)
+	}
+	list, err := s.pay.fapi.ListInvoices(ctx, fapi.InvoiceQuery{Number: o.Number.String(), Limit: 5})
+	if err != nil {
+		return "", 502, path, providerErr("invoice by number", err)
+	}
+	if len(list) == 0 {
+		return "unknown_invoice", 200, path, nil
+	}
+	id := list[0].ID
+	out, err := s.processInvoice(id)
+	if err != nil {
+		return "", 500, strconv.FormatInt(id, 10), err
+	}
+	return out, 200, strconv.FormatInt(id, 10), nil
+}

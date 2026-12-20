@@ -38,6 +38,7 @@ func (s *Service) Handler() http.Handler {
 	session("POST /api/me/checkout/quote", s.handleQuote)
 	session("POST /api/me/checkout", s.handleCreateCheckout)
 	session("GET /api/me/checkout/{token}", s.handleCheckoutStatus)
+	session("POST /api/me/checkout/{token}/return", s.handleCheckoutReturn)
 	auth("GET /api/me/state", s.handleGetState)
 	session("PUT /api/me/state/{key}", s.handlePutState)
 	session("GET /api/me/extension-codes", s.handleListCodes)

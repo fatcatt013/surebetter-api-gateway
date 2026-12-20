@@ -17,6 +17,7 @@ func (s *Service) SetBrevoWebhookSecret(secret string) { s.brevoSecret = strings
 func (s *Service) HooksHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/hooks/brevo", s.handleBrevoHook)
+	mux.HandleFunc("POST /api/hooks/fapi/{channel}", s.handleFAPIHook)
 	return mux
 }
 
