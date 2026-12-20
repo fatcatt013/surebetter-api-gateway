@@ -115,7 +115,7 @@ func (s *Service) webhookHealth(q querier) (WebhookHealth, error) {
 		return h, err
 	}
 	h.LastTestAt = nullable(test)
-	err := q.QueryRow(`SELECT at, channel, status, outcome FROM provider_events WHERE channel IN ` + webhookChannels + ` ORDER BY id DESC LIMIT 1`).
+	err := q.QueryRow(`SELECT at, channel, status, outcome FROM provider_events WHERE channel IN `+webhookChannels+` ORDER BY id DESC LIMIT 1`).
 		Scan(&at, &h.LastChannel, &h.LastStatus, &h.LastOutcome)
 	if errors.Is(err, sql.ErrNoRows) {
 		return h, nil
