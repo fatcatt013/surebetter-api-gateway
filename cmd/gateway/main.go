@@ -1132,6 +1132,9 @@ func main() {
 	// Email outbox: sends queued mail, retries with backoff, prunes old rows hourly.
 	mailerDone := make(chan struct{})
 	go func() { acc.RunMailer(ctx); close(mailerDone) }()
+	// Billing: FAPI writes queued by state changes (suspend, cancel invoice, template edits) every 10 s; the reconcile.
+	billingDone := make(chan struct{})
+	go func() { acc.RunBilling(ctx, 10*time.Second); close(billingDone) }()
 
 	// Telegram bot and the bots' auto mode: hook the arb hub before the bridge starts feeding it
 	tg := setupTelegram(ctx, cfg, hub, rdb, acc, tgOut)
@@ -1178,6 +1181,11 @@ func main() {
 	case <-mailerDone:
 	case <-time.After(25 * time.Second):
 		log.Warn().Msg("mailer did not stop in 25 s")
+	}
+	select {
+	case <-billingDone:
+	case <-time.After(25 * time.Second):
+		log.Warn().Msg("billing did not stop in 25 s")
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
