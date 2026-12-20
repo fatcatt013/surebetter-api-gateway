@@ -41,7 +41,7 @@ type PaymentRow struct {
 
 // PaymentTiles are the tiles of #a-payments.
 type PaymentTiles struct {
-	Collected  int64 `json:"collected"` // paid in the range, before refunds
+	Collected  int64 `json:"collected"` // paid in the range, before refunds; unmatched payments are not revenue (review 3, minor 4)
 	Refunded   int64 `json:"refunded"`  // refunds done in the range that moved money (not FAPI-only credit notes)
 	FailedOpen int   `json:"failed_open"`
 	PastDue    int   `json:"past_due"` // effective past due (graceFor), the same definition as the customers list
@@ -150,7 +150,7 @@ func (s *Service) ListPayments(f PaymentFilter) (PaymentPage, error) {
 	}
 	rows.Close()
 	err = s.db.QueryRow(`SELECT
-		(SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status IN `+paidStatuses+` AND COALESCE(paid_at, created_at) >= ?),
+		(SELECT COALESCE(SUM(amount), 0) FROM payments WHERE status IN `+paidStatuses+` AND flag <> 'unmatched' AND COALESCE(paid_at, created_at) >= ?),
 		(SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE status = 'done' AND kind <> 'fapi' AND updated_at >= ?),
 		(SELECT COUNT(*) FROM payments p JOIN subscriptions s ON s.id = p.subscription_id WHERE p.status = 'failed' AND s.ended_at IS NULL)`,
 		from, from).Scan(&page.Tiles.Collected, &page.Tiles.Refunded, &page.Tiles.FailedOpen)

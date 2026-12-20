@@ -552,3 +552,35 @@ func TestReview3M3_ItemCodeUniqueAcrossPlans(t *testing.T) {
 		t.Fatalf("Pro mapped again with its own code: %v", err)
 	}
 }
+
+// Minor 4: an unmatched payment stored on an account is not a purchase: it does not make the first plan "not first"
+// for the withdrawal, does not burn the trial, and is not counted as collected revenue.
+func TestReview3M4_UnmatchedPaymentIsNoPurchase(t *testing.T) {
+	e := newBillingEnv(t)
+	e.mapOffers(t)
+	e.s.SetMailer(LogMailer{})
+	p := e.customer(t, "m4@example.com")
+	e.s.db.Exec(`UPDATE users SET email_verified_at = 1, provider_client_id = 4242 WHERE id = ?`, p.UserID)
+	stray := paidInv(9401, 0, 4242, 700)
+	stray.inv.PeriodicInvoice = nil
+	if out, _, err := e.s.applyPaid(stray); err != nil || out != "unmatched" {
+		t.Fatalf("stray: %q %v", out, err)
+	}
+	if ok, err := e.s.trialEligible(e.s.db, p.UserID, p.Email); err != nil || !ok {
+		t.Fatalf("trial eligible %v %v after an unmatched payment", ok, err)
+	}
+	page, err := e.s.ListPayments(PaymentFilter{Range: "all"})
+	if err != nil || page.Tiles.Collected != 0 {
+		t.Fatalf("collected %d %v: an unmatched payment is not revenue", page.Tiles.Collected, err)
+	}
+	e.clk.advance(time.Hour)
+	st, err := e.s.CreateCheckout(p, CheckoutInput{Plan: "live", Period: PeriodMonthly, Consent: true, Billing: testBilling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.payCheckout(t, st)
+	v, err := e.s.WithdrawalQuote(p)
+	if err != nil || !v.Eligible {
+		t.Fatalf("withdrawal %+v %v: the first real purchase may be withdrawn", v, err)
+	}
+}

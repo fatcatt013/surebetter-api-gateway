@@ -58,9 +58,9 @@ func (s *Service) withdrawal(q querier, userID int64, email string) (WithdrawalV
 		v.paymentID).Scan(&v.started); err != nil {
 		return v, err
 	}
-	var earlier bool
+	var earlier bool // an unmatched payment stored on the account is no purchase (review 3, minor 4)
 	if err := q.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments p JOIN users u ON u.id = p.user_id
-		WHERE p.id <> ? AND p.status NOT IN ('failed', 'cancelled') AND p.created_at < ? AND (u.id = ? OR (u.deleted_at IS NOT NULL AND u.deleted_email = ?)))`,
+		WHERE p.id <> ? AND p.status NOT IN ('failed', 'cancelled') AND p.flag <> 'unmatched' AND p.created_at < ? AND (u.id = ? OR (u.deleted_at IS NOT NULL AND u.deleted_email = ?)))`,
 		v.paymentID, v.PaidAt, userID, email).Scan(&earlier); err != nil {
 		return v, err
 	}
