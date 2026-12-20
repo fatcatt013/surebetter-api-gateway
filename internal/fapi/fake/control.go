@@ -25,9 +25,10 @@ type OrderInput struct {
 
 // OrderResult is the created, paid first invoice and where the browser goes next.
 type OrderResult struct {
-	InvoiceID int64  `json:"invoice_id"`
-	Path      string `json:"path"`
-	Redirect  string `json:"redirect"`
+	InvoiceID  int64  `json:"invoice_id"`
+	DocumentID int64  `json:"document_id,omitempty"` // a proforma's tax document
+	Path       string `json:"path"`
+	Redirect   string `json:"redirect"`
 }
 
 // CreateOrder is a customer paying form formPath: client by email, a paid invoice with the form's item (minus a
@@ -80,12 +81,27 @@ func (s *Server) CreateOrder(formPath string, in OrderInput) (OrderResult, error
 		s.periodics[p.ID] = p
 		inv.PeriodicInvoice, tmpl.PeriodicInvoice = i64p(p.ID), i64p(p.ID)
 	}
+	var child *invoice
+	if f.Proforma {
+		inv.Type = "proforma"
+	}
 	s.markPaid(inv)
+	if f.Proforma {
+		child = s.newInvoice(client, s.copyItems(items), false)
+		child.Parent, child.Paid, child.PaidOn = i64p(inv.ID), true, inv.PaidOn
+		child.Customer, child.CustomFields, child.PeriodicInvoice = inv.Customer, inv.CustomFields, inv.PeriodicInvoice
+	}
 	res := OrderResult{InvoiceID: inv.ID, Path: *inv.Path}
+	if child != nil {
+		res.DocumentID = child.ID
+	}
 	if s.cfg.ThankYouURL != "" {
 		res.Redirect = s.cfg.ThankYouURL + "?path=" + url.QueryEscape(*inv.Path)
 	}
 	s.mu.Unlock()
+	if child != nil {
+		s.send("paid", s.cfg.PaidURL, url.Values{"id": {i64s(child.ID)}})
+	}
 	s.send("paid", s.cfg.PaidURL, url.Values{"id": {i64s(inv.ID)}})
 	return res, nil
 }

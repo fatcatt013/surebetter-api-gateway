@@ -32,6 +32,9 @@ type Form struct {
 	FullItemCode string `json:"full_item_code"`
 	FullItemName string `json:"full_item_name"`
 	FullPrice    int64  `json:"full_price"`
+	// Proforma: the form issues a proforma; when it is paid FAPI issues its tax document (type invoice, parent = the
+	// proforma) and the "paid" webhook comes for the tax document first, then for the proforma (the worst order).
+	Proforma bool `json:"proforma"`
 }
 
 // Config sets up the fake. The *URL fields are where it sends webhooks ("" = not sent; Notify sees them anyway).

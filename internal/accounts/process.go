@@ -53,6 +53,17 @@ func (s *Service) processInvoice(id int64) (string, error) {
 	if !inv.Paid {
 		return "not_paid", nil
 	}
+	// A proforma's tax document is processed as its proforma (review 2, C2): the payment row is always keyed on the
+	// proforma (FAPI's payment record, our custom field), whichever webhook comes first.
+	if inv.Parent != nil && *inv.Parent != 0 && inv.Type != "proforma" {
+		parent, err := s.pay.fapi.Invoice(ctx, *inv.Parent)
+		if err != nil && !errors.Is(err, fapi.ErrNotFound) {
+			return "", providerErr("fetch parent invoice", err)
+		}
+		if err == nil && parent.Type == "proforma" && parent.Paid && !parent.Cancelled && !parent.CreditNote {
+			inv = parent
+		}
+	}
 	docID, docNo, err := s.taxDocument(ctx, inv)
 	if err != nil {
 		return "", providerErr("tax document", err)
@@ -76,14 +87,19 @@ func (s *Service) applyPaid(pi paidInvoice) (string, int64, error) {
 		return "", 0, err
 	}
 	defer tx.Rollback()
-	// A proforma's tax document (or the proforma a document belongs to) was applied with the first one (review C2).
-	var parent int64
+	// A proforma's tax document (or the proforma a document belongs to) was applied with the first one (review C2);
+	// the proforma's known child too, whichever of the two was recorded (review 2, C2).
+	var parent, child int64
 	if pi.inv.Parent != nil {
 		parent = *pi.inv.Parent
 	}
+	if pi.docID != 0 && pi.docID != pi.inv.ID {
+		child = pi.docID
+	}
 	var twin bool
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE status NOT IN ('failed', 'pending') AND provider_invoice_id <> ?
-		AND (provider_document_id = ? OR provider_invoice_id = ?))`, pi.inv.ID, pi.inv.ID, parent).Scan(&twin); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM payments WHERE status NOT IN ('failed', 'pending', 'cancelled') AND provider_invoice_id <> ?
+		AND (provider_document_id = ? OR provider_invoice_id = ? OR (? <> 0 AND (provider_invoice_id = ? OR provider_document_id = ?))))`,
+		pi.inv.ID, pi.inv.ID, parent, child, child, child).Scan(&twin); err != nil {
 		return "", 0, err
 	} else if twin {
 		return "duplicate", 0, nil
